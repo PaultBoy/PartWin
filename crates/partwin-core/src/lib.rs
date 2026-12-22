@@ -4,6 +4,7 @@ pub mod engine;
 pub mod error;
 pub mod journal;
 pub mod partition;
+pub mod physical;
 
 pub use block::{BlockDevice, ImageDevice};
 pub use disk::{DiskInfo, enumerate_disks};
@@ -11,3 +12,4 @@ pub use engine::{CreatePartitionOptions, DiskEngine};
 pub use error::{Error, Result};
 pub use journal::{Journal, WriteSession, recover_journal};
 pub use partition::{GptTable, MbrTable, PartitionInfo, PartitionTable};
+pub use physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
