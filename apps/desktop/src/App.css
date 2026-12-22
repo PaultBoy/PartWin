@@ -18,7 +18,7 @@ body {
 }
 
 .app {
-  max-width: 1000px;
+  max-width: 1080px;
   margin: 0 auto;
   padding: 28px 24px 48px;
 }
@@ -64,6 +64,31 @@ button:disabled {
   cursor: default;
 }
 
+button.small {
+  padding: 4px 10px;
+  font-size: 0.82rem;
+}
+
+button.primary {
+  border-color: #3350c4;
+  background-color: #2b3f9e;
+}
+
+button.primary:hover:not(:disabled) {
+  border-color: #6d8bff;
+  background-color: #354cb8;
+}
+
+button.danger {
+  border-color: #7d3a3a;
+  background-color: #3a1f1f;
+}
+
+button.danger:hover:not(:disabled) {
+  border-color: #d66a6a;
+  background-color: #4a2626;
+}
+
 .error {
   padding: 12px 16px;
   border: 1px solid #7d3a3a;
@@ -95,8 +120,9 @@ button:disabled {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
-  gap: 12px;
+  gap: 16px;
   margin-bottom: 12px;
+  flex-wrap: wrap;
 }
 
 .disk-header h2 {
@@ -115,6 +141,19 @@ button:disabled {
   margin: 4px 0 0;
   color: #9aa3ad;
   font-size: 0.85rem;
+}
+
+.disk-actions {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.button-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 .count {
@@ -138,7 +177,7 @@ td {
   text-align: left;
   padding: 8px 10px;
   border-top: 1px solid #262c35;
-  vertical-align: top;
+  vertical-align: middle;
 }
 
 th {
@@ -151,4 +190,125 @@ th {
   color: #7f8894;
   font-size: 0.78rem;
   font-family: Consolas, "Cascadia Mono", monospace;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background-color: rgba(5, 7, 10, 0.72);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  z-index: 10;
+}
+
+.modal {
+  width: min(520px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  border: 1px solid #2f3742;
+  border-radius: 12px;
+  background-color: #1a1e24;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.5);
+}
+
+.modal-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 18px;
+  border-bottom: 1px solid #262c35;
+}
+
+.modal-header h2 {
+  margin: 0;
+  font-size: 1.05rem;
+}
+
+.icon-button {
+  border: none;
+  background: transparent;
+  padding: 2px 8px;
+  font-size: 1.3rem;
+  line-height: 1;
+  color: #9aa3ad;
+}
+
+.icon-button:hover:not(:disabled) {
+  background-color: transparent;
+  border-color: transparent;
+  color: #e8eaed;
+}
+
+.modal-body {
+  padding: 16px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.modal-footer {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 18px;
+  border-top: 1px solid #262c35;
+}
+
+.warning-box {
+  padding: 12px 14px;
+  border: 1px solid #7d5a2a;
+  border-radius: 8px;
+  background-color: #2a2115;
+  color: #ffd9a0;
+  font-size: 0.88rem;
+}
+
+.field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.field label {
+  font-size: 0.86rem;
+  color: #c3cad2;
+}
+
+.field input[type="text"],
+.field input[type="number"],
+.field select {
+  border: 1px solid #2f3742;
+  border-radius: 6px;
+  padding: 8px 10px;
+  font: inherit;
+  color: #e8eaed;
+  background-color: #14161a;
+}
+
+.field input:disabled,
+.field select:disabled {
+  opacity: 0.6;
+}
+
+.size-input {
+  display: flex;
+  gap: 8px;
+}
+
+.size-input input {
+  flex: 1;
+  min-width: 0;
+}
+
+.size-input select {
+  width: 92px;
+}
+
+.hint {
+  margin: 0;
+  color: #9aa3ad;
+  font-size: 0.82rem;
 }

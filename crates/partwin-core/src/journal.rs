@@ -191,6 +191,19 @@ fn validate_io(sector_size: u32, offset: u64, len: usize) -> Result<()> {
     Ok(())
 }
 
+/// Default journal location for operations on a physical disk.
+///
+/// Uses `%LOCALAPPDATA%\\PartWin\\journals` when available, falling back to the
+/// system temporary directory.
+pub fn default_journal_path(disk_index: u32) -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("PartWin")
+        .join("journals")
+        .join(format!("physical-disk-{disk_index}.journal"))
+}
+
 /// Replays a leftover journal file after a crash: restores all recorded regions
 /// in reverse order, flushes the device and removes the journal file.
 ///

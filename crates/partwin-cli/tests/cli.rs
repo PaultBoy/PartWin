@@ -1,0 +1,166 @@
+use std::fs::OpenOptions;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use partwin_core::partition::table::TableModel;
+use partwin_core::ImageDevice;
+
+const MIB: u64 = 1024 * 1024;
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+fn temp_image(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join("partwin-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!(
+        "cli-{name}-{}-{}.img",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_file(&path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    file.set_len(64 * MIB).unwrap();
+    file.sync_all().unwrap();
+    path
+}
+
+fn cleanup(path: &Path) {
+    let _ = std::fs::remove_file(path);
+    let mut journal = path.as_os_str().to_os_string();
+    journal.push(".partwin.journal");
+    let _ = std::fs::remove_file(PathBuf::from(journal));
+}
+
+fn partwin(args: &[&str]) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_partwin"))
+        .args(args)
+        .output()
+        .expect("run partwin")
+}
+
+fn read_table(path: &Path) -> TableModel {
+    let mut device = ImageDevice::open(path, 512).unwrap();
+    TableModel::read_from(&mut device).unwrap()
+}
+
+fn stdout(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).to_string()
+}
+
+fn stderr(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stderr).to_string()
+}
+
+#[test]
+fn cli_gpt_operations_on_image() {
+    let path = temp_image("gpt");
+    let path_str = path.to_str().unwrap();
+
+    let out = partwin(&["format", "--image", path_str, "--scheme", "gpt", "--yes"]);
+    assert!(out.status.success(), "format failed: {}", stderr(&out));
+    assert!(matches!(read_table(&path), TableModel::Gpt(_)));
+
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "4M", "--name", "Datos", "--yes",
+    ]);
+    assert!(out.status.success(), "create failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0].name.as_deref(), Some("Datos"));
+    assert_eq!(partitions[0].offset_bytes, MIB);
+    assert_eq!(partitions[0].size_bytes, 4 * MIB);
+
+    let out = partwin(&[
+        "resize", "--image", path_str, "--partition", "1", "--size", "8M", "--yes",
+    ]);
+    assert!(out.status.success(), "resize failed: {}", stderr(&out));
+    assert_eq!(read_table(&path).partitions(512)[0].size_bytes, 8 * MIB);
+
+    let out = partwin(&[
+        "move", "--image", path_str, "--partition", "1", "--delta", "+1M", "--yes",
+    ]);
+    assert!(out.status.success(), "move failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    assert_eq!(partitions[0].offset_bytes, 2 * MIB);
+    assert_eq!(partitions[0].size_bytes, 8 * MIB);
+
+    let out = partwin(&["list", "--image", path_str]);
+    assert!(out.status.success(), "list failed: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("GPT"), "list output missing GPT: {text}");
+    assert!(text.contains("Datos"), "list output missing name: {text}");
+    assert!(
+        text.contains("8.00 MiB"),
+        "list output missing size: {text}"
+    );
+
+    let out = partwin(&["delete", "--image", path_str, "--partition", "1", "--yes"]);
+    assert!(out.status.success(), "delete failed: {}", stderr(&out));
+    assert!(read_table(&path).partitions(512).is_empty());
+
+    cleanup(&path);
+}
+
+#[test]
+fn cli_mbr_operations_and_validation() {
+    let path = temp_image("mbr");
+    let path_str = path.to_str().unwrap();
+
+    let out = partwin(&["format", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(out.status.success(), "format mbr failed: {}", stderr(&out));
+
+    let out = partwin(&[
+        "create",
+        "--image",
+        path_str,
+        "--size",
+        "2M",
+        "--mbr-type",
+        "0x83",
+        "--yes",
+    ]);
+    assert!(out.status.success(), "create mbr failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0].type_id, "0x83");
+    assert_eq!(partitions[0].size_bytes, 2 * MIB);
+
+    // Destructive commands without --yes must fail and leave the table intact.
+    let out = partwin(&["delete", "--image", path_str, "--partition", "1"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--yes"));
+    assert_eq!(read_table(&path).partitions(512).len(), 1);
+
+    // Exactly one device selector is required.
+    let out = partwin(&[
+        "create", "--image", path_str, "--disk", "0", "--size", "1M", "--yes",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("exactamente uno"));
+
+    // Invalid sizes and GUIDs are rejected before touching the image.
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "4Q", "--yes",
+    ]);
+    assert!(!out.status.success());
+    let out = partwin(&[
+        "create",
+        "--image",
+        path_str,
+        "--size",
+        "1M",
+        "--gpt-type",
+        "not-a-guid",
+        "--yes",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("GUID"));
+    assert_eq!(read_table(&path).partitions(512).len(), 1);
+
+    cleanup(&path);
+}

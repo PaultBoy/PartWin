@@ -14,10 +14,11 @@ Gestor de particiones para Windows escrito en Rust.
 
 ## Estado
 
-- Lectura de discos físicos (GPT/MBR), comando `partwin list` y UI Tauri básica.
+- Lectura de discos físicos (GPT/MBR) y UI Tauri.
 - Capa de escritura sobre discos físicos (`PhysicalDiskDevice`): acceso raw con `FILE_FLAG_NO_BUFFERING`, bloqueo y desmontaje de los volúmenes del disco antes de escribir (`FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`) y liberación al cerrar. Los discos con volúmenes en uso o del sistema se rechazan de forma segura.
 - Motor de operaciones probado sobre imágenes de disco (`ImageDevice`) y sobre discos físicos virtuales (VHD): formateo GPT/MBR, creación, eliminación, redimensionado y movimiento de particiones, con journal de escritura y recuperación (`WriteSession`, `recover_journal`).
-- Pendiente: redimensionado a nivel de sistema de archivos, actualización de los campos de arranque de los sistemas de archivos al mover particiones, recuperación redo para movimientos con solapamiento y exposición de las operaciones en CLI/UI.
+- Operaciones expuestas en la CLI (`list`, `format`, `create`, `delete`, `resize`, `move`) y en la UI de escritorio (botones por disco y por partición con diálogo de confirmación).
+- Pendiente: redimensionado a nivel de sistema de archivos, actualización de los campos de arranque de los sistemas de archivos al mover particiones y recuperación redo para movimientos con solapamiento.
 
 ## Arquitectura
 
@@ -28,8 +29,37 @@ Gestor de particiones para Windows escrito en Rust.
   - `journal`: write-ahead journal con rollback automático al soltar la sesión y recuperación tras un cierre inesperado.
   - `engine`: operaciones sobre particiones (crear, eliminar, redimensionar, mover) con validación de invariantes antes de cada escritura.
   - `partition`: modelos y serialización de GPT y MBR.
-- `crates/partwin-cli`: utilidades de línea de comandos (`partwin list`).
+- `crates/partwin-cli`: línea de comandos (`partwin`) para listar y operar sobre discos físicos o imágenes de disco.
 - `apps/desktop`: interfaz de escritorio Tauri 2 + React + TypeScript. Consume `partwin-core` a través de comandos Tauri.
+
+## Uso de la CLI
+
+Las operaciones que modifican la tabla de particiones son destructivas y requieren `--yes`; sobre discos físicos hay que ejecutar como administrador.
+
+```sh
+# Listar discos físicos
+partwin list
+
+# Formatear el disco 1 como GPT (reemplaza la tabla de particiones)
+partwin format --disk 1 --scheme gpt --yes
+
+# Crear una partición de 4 GiB en el primer espacio libre
+partwin create --disk 1 --size 4G --name Datos --yes
+
+# Redimensionar y mover (desplazamiento con signo)
+partwin resize --disk 1 --partition 1 --size 8G --yes
+partwin move --disk 1 --partition 1 --delta +1G --yes
+
+# Eliminar la entrada de la partición
+partwin delete --disk 1 --partition 1 --yes
+
+# Las mismas operaciones sobre una imagen de disco (sin tocar discos físicos)
+partwin format --image disco.img --scheme gpt --yes
+partwin create --image disco.img --size 256M --name Datos --yes
+partwin list --image disco.img
+```
+
+Los tamaños aceptan sufijos binarios `K`, `M`, `G` y `T` (por ejemplo `512M`, `4G`).
 
 ## Desarrollo
 
