@@ -1459,6 +1459,26 @@ pub fn format_partition_filesystem(
     label: &str,
     quick: bool,
 ) -> Result<()> {
+    format_partition_filesystem_with_options(
+        disk_index,
+        partition_number,
+        filesystem,
+        label,
+        quick,
+        false,
+    )
+}
+
+/// Formats a partition, optionally allowing a forced volume dismount when
+/// Windows reports the volume is in use.
+pub fn format_partition_filesystem_with_options(
+    disk_index: u32,
+    partition_number: u32,
+    filesystem: &str,
+    label: &str,
+    quick: bool,
+    force_dismount: bool,
+) -> Result<()> {
     let fs_name = match filesystem.to_ascii_lowercase().as_str() {
         "ntfs" => "NTFS",
         "fat32" => "FAT32",
@@ -1503,7 +1523,7 @@ pub fn format_partition_filesystem(
             "no se encontró un volumen de Windows para la partición {partition_number}; puede requerir actualizar la tabla o asignar una letra"
         ))
     })?;
-    crate::fs::format::format_volume(&volume.path, fs_name, label, quick, 0)
+    crate::fs::format::format_volume(&volume.path, fs_name, label, quick, 0, force_dismount)
 }
 fn find_volume_for_partition(disk_index: u32, partition_number: u32) -> Result<VolumeInfo> {
     let partition_offset = {

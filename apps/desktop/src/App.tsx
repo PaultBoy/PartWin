@@ -179,6 +179,7 @@ function App() {
   const [fsName, setFsName] = useState("ntfs");
   const [fsLabel, setFsLabel] = useState("");
   const [fsQuick, setFsQuick] = useState(true);
+  const [fsForceDismount, setFsForceDismount] = useState(false);
   const [driveLetterValue, setDriveLetterValue] = useState("");
   const [direction, setDirection] = useState<"forward" | "backward">("forward");
 
@@ -245,6 +246,7 @@ function App() {
       setFsName("ntfs");
       setFsLabel("");
       setFsQuick(true);
+      setFsForceDismount(false);
     }
     if (next.kind === "letter") {
       setDriveLetterValue("");
@@ -308,6 +310,7 @@ function App() {
           filesystem: fsName,
           label: fsLabel.trim(),
           quick: fsQuick,
+          forceDismount: fsForceDismount,
         };
         break;
       case "edit": {
@@ -831,6 +834,19 @@ function App() {
                     />
                     Formateo rápido
                   </label>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={fsForceDismount}
+                      onChange={(event) => setFsForceDismount(event.currentTarget.checked)}
+                      disabled={busy}
+                    />
+                    Forzar desmontaje si el volumen está en uso
+                  </label>
+                  <p className="hint">
+                    El desmontaje forzado puede interrumpir programas que estén usando el volumen.
+                    No usar en el volumen del sistema.
+                  </p>
                 </>
               )}
 

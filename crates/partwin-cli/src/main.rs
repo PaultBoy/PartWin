@@ -225,6 +225,9 @@ struct MkfsArgs {
     /// Formateo completo (por defecto rápido)
     #[arg(long)]
     full: bool,
+    /// Si el volumen está en uso, intentar desmontaje forzado (puede interrumpir programas)
+    #[arg(long)]
+    force_dismount: bool,
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
@@ -1029,12 +1032,13 @@ fn mkfs_command(args: MkfsArgs) -> Result<(), String> {
     require_yes(args.yes, "formatear la partición con un sistema de archivos")?;
     match target {
         Target::Disk(index) => {
-            service::format_partition_filesystem(
+            service::format_partition_filesystem_with_options(
                 index,
                 partition,
                 &args.fs,
                 &args.label,
                 !args.full,
+                args.force_dismount,
             )
             .map_err(|err| err.to_string())?;
         }

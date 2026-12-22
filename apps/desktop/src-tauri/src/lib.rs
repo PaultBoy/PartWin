@@ -217,13 +217,15 @@ fn format_partition_filesystem(
     filesystem: String,
     label: String,
     quick: bool,
+    force_dismount: Option<bool>,
 ) -> Result<(), String> {
-    service::format_partition_filesystem(
+    service::format_partition_filesystem_with_options(
         disk_index,
         partition_number,
         &filesystem,
         &label,
         quick,
+        force_dismount.unwrap_or(false),
     )
     .map_err(error_message)
 }

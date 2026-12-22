@@ -80,6 +80,7 @@ pub fn format_volume(
     label: &str,
     quick: bool,
     cluster_size: u32,
+    force_dismount: bool,
 ) -> Result<()> {
     let drive = to_wide(volume_path.trim_end_matches('\\'));
     let fs = to_wide(filesystem);
@@ -101,6 +102,8 @@ pub fn format_volume(
     let format_ex: FormatExFn = unsafe { std::mem::transmute(procedure) };
 
     let mut last_error: Option<String> = None;
+    let mut force_attempted = false;
+    let mut force_error: Option<String> = None;
     for attempt in 0..8 {
         {
             let mut state = STATE
@@ -142,6 +145,14 @@ pub fn format_volume(
         drop(state);
         last_error = Some(message);
         if lock_failure && attempt < 7 {
+            if force_dismount && !force_attempted {
+                force_attempted = true;
+                if let Err(err) = force_dismount_volume(volume_path) {
+                    force_error = Some(err.to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                continue;
+            }
             if attempt == 2 {
                 let _ = try_dismount_volume(volume_path);
             }
@@ -151,10 +162,14 @@ pub fn format_volume(
         break;
     }
 
-    Err(Error::Operation(format!(
+    let mut message = format!(
         "el formateo falló: {}",
         last_error.unwrap_or_else(|| "error desconocido de FormatEx".into())
-    )))
+    );
+    if let Some(force_error) = force_error {
+        message.push_str(&format!("; desmontaje forzado falló: {force_error}"));
+    }
+    Err(Error::Operation(message))
 }
 
 /// Best-effort lock + dismount of a volume before formatting, used when
@@ -208,4 +223,78 @@ fn try_dismount_volume(volume_path: &str) -> bool {
         windows_sys::Win32::Foundation::CloseHandle(handle);
     }
     ok
+}
+/// Forced dismount used only when the caller explicitly requests it: first
+/// attempts `FSCTL_DISMOUNT_VOLUME` directly, then falls back to lock+dismount.
+fn force_dismount_volume(volume_path: &str) -> Result<()> {
+    let wide = to_wide(volume_path.trim_end_matches('\\'));
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::Operation(format!(
+            "no se pudo abrir el volumen para desmontarlo: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut returned = 0u32;
+    let mut dismounted = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_DISMOUNT_VOLUME,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    if dismounted == 0 {
+        let mut returned2 = 0u32;
+        let locked = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_LOCK_VOLUME,
+                null(),
+                0,
+                null_mut(),
+                0,
+                &mut returned2,
+                null_mut(),
+            )
+        };
+        if locked != 0 {
+            dismounted = unsafe {
+                DeviceIoControl(
+                    handle,
+                    FSCTL_DISMOUNT_VOLUME,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+        }
+    }
+    let error = std::io::Error::last_os_error();
+    unsafe {
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+    }
+    if dismounted == 0 {
+        return Err(Error::Operation(format!(
+            "FSCTL_DISMOUNT_VOLUME falló: {error}"
+        )));
+    }
+    Ok(())
 }
