@@ -39,12 +39,15 @@ Criterio de salida: matar el proceso durante un move solapado y reiniciar deja d
 
 ## P2 — Funciones de gestión de particiones
 
-1. **Formatear una partición con sistema de archivos** (L): NTFS/FAT32/exFAT sobre una partición (crear FS, etiqueta, asignar letra). Evaluar `fmifs.dll!FormatEx`/VDS de Windows para NTFS y FAT/exFAT en discos físicos, o implementar mkfs FAT32/exFAT y delegar NTFS en Windows. Probar sobre VHD con `Get-Volume`/`Get-Partition`.
-2. **Editar propiedades de partición** (M): cambiar tipo GPT/MBR, nombre/etiqueta, atributos GPT, flag activa MBR, ocultar/mostrar; selector de alineación (1 MiB/4K) en UI y CLI.
+1. **Formatear una partición con sistema de archivos** (L): NTFS/FAT32/exFAT sobre una partición (crear FS, etiqueta, formateo rápido/completo). Base implementada en Rust con `fmifs.dll!FormatEx` (cargado dinámicamente) y probada sobre VHD; pendiente de esta fase:
+   - **Desbloqueo/reintento de volúmenes en uso** (M): antes de `FormatEx`, intentar bloquear/desmontar el volumen (o reintentar tras liberar handles), y devolver un error claro si sigue en uso. Aplicable a reformateo de volúmenes montados.
+   - **Asignación manual de letra de unidad** (M): comando/API/UI para asignar, cambiar o liberar la letra de un volumen cuando Windows no la asigna automáticamente o el usuario la necesita (ver también ítem 5).
+2. **Editar propiedades de partición** (M): cambiar tipo GPT/MBR, nombre/etiqueta, atributos GPT, flag activa MBR, ocultar/mostrar; selector de alineación (1 MiB/4K) en UI y CLI. Base de edición GPT/MBR y alineación ya implementada; pendiente ocultar/mostrar y etiqueta de volumen.
 3. **Conversión MBR ↔ GPT** (XL): conversión sin pérdida de particiones primarias cuando los límites lo permitan (≤4 particiones, sin extendidas, tamaño ≤2 TiB para MBR); validar backups GPT, MBR protector, firmas y arranque. Advertir y bloquear casos no convertibles.
 4. **Particiones extendidas/lógicas MBR (EBR)** (XL): parseo, creación/eliminación y movimiento de particiones lógicas. Menor prioridad si el foco es UEFI/GPT.
+5. **Gestión de letras de unidad** (M): asignar/cambiar/liberar letras de volúmenes montados vía mount manager de Windows (`\DosDevices\X:`/`SetVolumeMountPoint` o APIs equivalentes), integrándolo con formateo y edición de particiones; para volúmenes del sistema o bloqueados, pasa a P6.
 
-Criterio de salida: crear partición + formatear + asignar letra desde UI/CLI en VHD, verificar con Windows; conversión MBR↔GPT probada en VHD con datos y rechazo seguro de casos límite.
+Criterio de salida: crear partición + formatear + etiqueta + letra desde UI/CLI en VHD, verificar con Windows; reformatear un volumen en uso con mensaje claro o desbloqueo exitoso; conversión MBR↔GPT probada en VHD con datos y rechazo seguro de casos límite.
 
 ## P3 — Usabilidad UI/CLI
 
@@ -75,6 +78,7 @@ Criterio de salida: clonar un VHD con NTFS/FAT/exFAT y arrancarlo/verificarlo; m
 
 1. **Servicio/agente de arranque** (XL): cola persistente de operaciones offline, programación de reinicio, entorno WinPE/USB con binario nativo pequeño (`partwin-agent`), comunicación de progreso y recuperación ante cortes.
 2. **Operaciones sobre disco del sistema** (XL): resize/move/clonado de particiones bloqueadas, con VSS para copias consistentes y manejo de BitLocker (desbloqueo/suspensión) como fase posterior.
+3. **Desbloqueo/desmontaje forzado offline** (L): formateo/reformateo y cambio de metadatos de volúmenes que Windows no permite bloquear/desmontar online (volumen del sistema/boot, handles del kernel, archivos en uso que no se liberan), ejecutados desde el agente WinPE o programando la operación para el próximo arranque.
 
 Criterio de salida: operación programada sobre partición del sistema en VHD/VM arrancada desde WinPE, con journal y rollback verificados.
 
