@@ -1,0 +1,135 @@
+use std::ffi::c_void;
+use std::sync::Mutex;
+
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+use crate::error::{Error, Result};
+use crate::physical::to_wide;
+
+type FormatCallback = unsafe extern "system" fn(u32, u32, *mut c_void) -> u8;
+type FormatExFn = unsafe extern "system" fn(
+    drive_name: *const u16,
+    media_type: i32,
+    file_system_name: *const u16,
+    label: *const u16,
+    quick_format: u8,
+    cluster_size: u32,
+    callback: FormatCallback,
+);
+
+#[derive(Default)]
+struct CallbackState {
+    finished: bool,
+    success: bool,
+    error: Option<String>,
+    last_packet: u32,
+}
+
+static STATE: Mutex<CallbackState> = Mutex::new(CallbackState {
+    finished: false,
+    success: false,
+    error: None,
+    last_packet: 0,
+});
+
+unsafe extern "system" fn format_callback(
+    packet_type: u32,
+    packet_length: u32,
+    packet_data: *mut c_void,
+) -> u8 {
+    if let Ok(mut state) = STATE.lock() {
+        state.last_packet = packet_type;
+        match packet_type {
+            // FmIfsFinished
+            11 => {
+                state.finished = true;
+                if !packet_data.is_null() && packet_length >= 1 {
+                    state.success = unsafe { *(packet_data as *const u8) } != 0;
+                }
+            }
+            // Error packet types reported by fmifs.
+            3 => state.error = Some("sistema de archivos incompatible".into()),
+            5 => state.error = Some("medio incompatible".into()),
+            6 => state.error = Some("acceso denegado".into()),
+            7 => state.error = Some("medio protegido contra escritura".into()),
+            8 => state.error = Some("no se pudo bloquear el volumen".into()),
+            9 => state.error = Some("no se puede hacer formateo rápido".into()),
+            10 => state.error = Some("error de E/S".into()),
+            12 => state.error = Some("etiqueta inválida".into()),
+            _ => {}
+        }
+    }
+    // Return TRUE to continue the operation.
+    1
+}
+
+/// Formats a mounted Windows volume using `fmifs.dll!FormatEx`.
+///
+/// `volume_path` is a volume GUID path (`\\?\Volume{...}\`) or a drive root.
+/// `filesystem` should be one of `NTFS`, `FAT32` or `exFAT`.
+pub fn format_volume(
+    volume_path: &str,
+    filesystem: &str,
+    label: &str,
+    quick: bool,
+    cluster_size: u32,
+) -> Result<()> {
+    {
+        let mut state = STATE
+            .lock()
+            .map_err(|_| Error::Operation("format callback state is poisoned".into()))?;
+        *state = CallbackState::default();
+    }
+
+    let drive = to_wide(volume_path.trim_end_matches('\\'));
+    let fs = to_wide(filesystem);
+    let label = to_wide(label);
+
+    // Resolve FormatEx dynamically because fmifs.lib is not shipped in all SDKs.
+    let library_name = to_wide("fmifs.dll");
+    let library = unsafe { LoadLibraryW(library_name.as_ptr()) };
+    if library.is_null() {
+        return Err(Error::Operation("no se pudo cargar fmifs.dll".into()));
+    }
+    let Some(procedure) =
+        (unsafe { GetProcAddress(library, c"FormatEx".as_ptr() as *const u8) })
+    else {
+        return Err(Error::Operation(
+            "FormatEx no está disponible en fmifs.dll".into(),
+        ));
+    };
+    let format_ex: FormatExFn = unsafe { std::mem::transmute(procedure) };
+
+    // FMIFS_MEDIA_TYPE::FmMediaFixed = 12.
+    unsafe {
+        format_ex(
+            drive.as_ptr(),
+            12,
+            fs.as_ptr(),
+            label.as_ptr(),
+            u8::from(quick),
+            cluster_size,
+            format_callback,
+        );
+    }
+
+    let state = STATE
+        .lock()
+        .map_err(|_| Error::Operation("format callback state is poisoned".into()))?;
+    if !state.finished {
+        return Err(Error::Operation(format!(
+            "FormatEx no informó finalización (último paquete {})",
+            state.last_packet
+        )));
+    }
+    if !state.success {
+        return Err(Error::Operation(format!(
+            "el formateo falló: {}",
+            state
+                .error
+                .clone()
+                .unwrap_or_else(|| "error desconocido de FormatEx".into())
+        )));
+    }
+    Ok(())
+}

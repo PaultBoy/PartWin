@@ -210,6 +210,24 @@ fn edit_partition(
         .map_err(error_message)
 }
 
+#[tauri::command]
+fn format_partition_filesystem(
+    disk_index: u32,
+    partition_number: u32,
+    filesystem: String,
+    label: String,
+    quick: bool,
+) -> Result<(), String> {
+    service::format_partition_filesystem(
+        disk_index,
+        partition_number,
+        &filesystem,
+        &label,
+        quick,
+    )
+    .map_err(error_message)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -221,7 +239,8 @@ pub fn run() {
             resize_partition,
             move_partition,
             recover_journals,
-            edit_partition
+            edit_partition,
+            format_partition_filesystem
         ])
         .run(tauri::generate_context!())
         .expect("error while running PartWin");

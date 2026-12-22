@@ -1450,3 +1450,58 @@ pub fn edit_physical_partition(
         engine.update_partition_metadata(partition_number, update)
     })
 }
+/// Formats a partition on a physical disk with NTFS, FAT32 or exFAT using the
+/// Windows format engine. The partition must currently have a Windows volume.
+pub fn format_partition_filesystem(
+    disk_index: u32,
+    partition_number: u32,
+    filesystem: &str,
+    label: &str,
+    quick: bool,
+) -> Result<()> {
+    let fs_name = match filesystem.to_ascii_lowercase().as_str() {
+        "ntfs" => "NTFS",
+        "fat32" => "FAT32",
+        "exfat" => "exFAT",
+        other => {
+            return Err(Error::Operation(format!(
+                "sistema de archivos no soportado: {other}"
+            )));
+        }
+    };
+    let _ = recover_disk_journal(disk_index)?;
+    let partition_offset = {
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+        let sector_size = reader.sector_size();
+        let table = TableModel::read_from(&mut reader)?;
+        table
+            .partitions(sector_size)
+            .into_iter()
+            .find(|partition| partition.number == partition_number)
+            .ok_or_else(|| {
+                Error::Operation(format!("la partición {partition_number} no existe"))
+            })?
+            .offset_bytes
+    };
+
+    let mut volume = None;
+    for attempt in 0..10 {
+        let volumes = volumes_on_disk(disk_index)?;
+        if let Some(found) = volumes
+            .into_iter()
+            .find(|v| v.starting_offset == partition_offset as i64)
+        {
+            volume = Some(found);
+            break;
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    let volume = volume.ok_or_else(|| {
+        Error::Operation(format!(
+            "no se encontró un volumen de Windows para la partición {partition_number}; puede requerir actualizar la tabla o asignar una letra"
+        ))
+    })?;
+    crate::fs::format::format_volume(&volume.path, fs_name, label, quick, 0)
+}

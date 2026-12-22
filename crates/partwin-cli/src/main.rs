@@ -39,6 +39,8 @@ enum Command {
     Recover(RecoverArgs),
     /// Edita metadatos de una partición (nombre/tipo/atributos GPT; tipo/activa MBR)
     Edit(EditArgs),
+    /// Formatea una partición con NTFS, FAT32 o exFAT
+    Mkfs(MkfsArgs),
 }
 
 #[derive(Args)]
@@ -206,6 +208,30 @@ struct EditArgs {
 }
 
 #[derive(Args)]
+struct MkfsArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Número de partición
+    #[arg(long)]
+    partition: u32,
+    /// Sistema de archivos: ntfs, fat32 o exfat
+    #[arg(long, value_parser = ["ntfs", "fat32", "exfat"])]
+    fs: String,
+    /// Etiqueta del volumen
+    #[arg(long, default_value = "")]
+    label: String,
+    /// Formateo completo (por defecto rápido)
+    #[arg(long)]
+    full: bool,
+    /// Confirma la operación destructiva
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
 struct RecoverArgs {
     /// Número de disco físico cuyo journal se quiere recuperar
     #[arg(long)]
@@ -233,6 +259,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Move(args) => move_command(args),
         Command::Recover(args) => recover_command(args),
         Command::Edit(args) => edit_command(args),
+        Command::Mkfs(args) => mkfs_command(args),
     }
 }
 
@@ -959,4 +986,45 @@ fn parse_u64_hex(text: &str) -> Result<u64, String> {
         trimmed.parse::<u64>()
     };
     parsed.map_err(|_| format!("valor numérico inválido: '{text}'"))
+}
+fn mkfs_command(args: MkfsArgs) -> Result<(), String> {
+    let target = args.device.resolve()?;
+    let partition = args.partition;
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        find_partition(&disk, partition)?;
+        let mode = if args.full { "completo" } else { "rápido" };
+        println!(
+            "[dry-run] Se formatearía la partición {partition} de {} como {} (etiqueta '{}', formateo {mode}); no se realizaron cambios.",
+            disk.path,
+            args.fs.to_uppercase(),
+            args.label
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "formatear la partición con un sistema de archivos")?;
+    match target {
+        Target::Disk(index) => {
+            service::format_partition_filesystem(
+                index,
+                partition,
+                &args.fs,
+                &args.label,
+                !args.full,
+            )
+            .map_err(|err| err.to_string())?;
+        }
+        Target::Image(_) => {
+            return Err(
+                "el formateo con sistema de archivos sobre imágenes todavía no está soportado; usá un disco físico (o un VHD montado)"
+                    .into(),
+            );
+        }
+    }
+    println!(
+        "Partición {partition} formateada como {} (etiqueta '{}').",
+        args.fs.to_uppercase(),
+        args.label
+    );
+    Ok(())
 }

@@ -39,7 +39,8 @@ type DialogState =
   | { kind: "delete"; disk: Disk; partition: Partition }
   | { kind: "resize"; disk: Disk; partition: Partition }
   | { kind: "move"; disk: Disk; partition: Partition }
-  | { kind: "edit"; disk: Disk; partition: Partition };
+  | { kind: "edit"; disk: Disk; partition: Partition }
+  | { kind: "format-fs"; disk: Disk; partition: Partition };
 
 const GPT_TYPES = [
   { id: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", label: "Datos básicos (Microsoft)" },
@@ -107,6 +108,8 @@ function dialogTitle(dialog: DialogState): string {
       return `Mover partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
     case "edit":
       return `Editar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+    case "format-fs":
+      return `Formatear partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
   }
 }
 
@@ -124,6 +127,8 @@ function confirmLabel(dialog: DialogState): string {
       return "Mover";
     case "edit":
       return "Guardar cambios";
+    case "format-fs":
+      return "Formatear";
   }
 }
 
@@ -166,6 +171,9 @@ function App() {
   const [editAttributes, setEditAttributes] = useState("0x0");
   const [editMbrType, setEditMbrType] = useState("0x07");
   const [editActive, setEditActive] = useState(false);
+  const [fsName, setFsName] = useState("ntfs");
+  const [fsLabel, setFsLabel] = useState("");
+  const [fsQuick, setFsQuick] = useState(true);
   const [direction, setDirection] = useState<"forward" | "backward">("forward");
 
   const refresh = useCallback(async () => {
@@ -227,6 +235,11 @@ function App() {
       setEditMbrType(next.partition.typeId);
       setEditActive(next.partition.active === true);
     }
+    if (next.kind === "format-fs") {
+      setFsName("ntfs");
+      setFsLabel("");
+      setFsQuick(true);
+    }
     setDialog(next);
   };
 
@@ -264,6 +277,16 @@ function App() {
         };
         break;
       }
+      case "format-fs":
+        command = "format_partition_filesystem";
+        args = {
+          diskIndex: dialog.disk.index,
+          partitionNumber: dialog.partition.number,
+          filesystem: fsName,
+          label: fsLabel.trim(),
+          quick: fsQuick,
+        };
+        break;
       case "edit": {
         command = "edit_partition";
         if (dialog.disk.scheme === "gpt") {
@@ -488,6 +511,14 @@ function App() {
                             <button
                               type="button"
                               className="small danger"
+                              onClick={() => openDialog({ kind: "format-fs", disk, partition })}
+                              disabled={busy}
+                            >
+                              Formatear FS
+                            </button>
+                            <button
+                              type="button"
+                              className="small danger"
                               onClick={() => openDialog({ kind: "delete", disk, partition })}
                               disabled={busy}
                             >
@@ -702,6 +733,50 @@ function App() {
                       Windows puede asignar otra letra de unidad al volumen movido.
                     </p>
                   </div>
+                </>
+              )}
+
+              {dialog.kind === "format-fs" && (
+                <>
+                  <div className="warning-box">
+                    <strong>Atención:</strong> se formateará la partición {dialog.partition.number} (
+                    {formatSize(dialog.partition.sizeBytes)}) del disco {dialog.disk.index}. Todos los
+                    datos de esa partición se perderán. Esta acción no se puede deshacer.
+                  </div>
+                  <div className="field">
+                    <label htmlFor="fs-select">Sistema de archivos</label>
+                    <select
+                      id="fs-select"
+                      value={fsName}
+                      onChange={(event) => setFsName(event.currentTarget.value)}
+                      disabled={busy}
+                    >
+                      <option value="ntfs">NTFS</option>
+                      <option value="fat32">FAT32</option>
+                      <option value="exfat">exFAT</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="fs-label">Etiqueta del volumen</label>
+                    <input
+                      id="fs-label"
+                      type="text"
+                      maxLength={32}
+                      value={fsLabel}
+                      onChange={(event) => setFsLabel(event.currentTarget.value)}
+                      disabled={busy}
+                      placeholder="Datos"
+                    />
+                  </div>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={fsQuick}
+                      onChange={(event) => setFsQuick(event.currentTarget.checked)}
+                      disabled={busy}
+                    />
+                    Formateo rápido
+                  </label>
                 </>
               )}
 
