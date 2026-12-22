@@ -1466,11 +1466,14 @@ pub fn format_partition_filesystem(
         label,
         quick,
         false,
+        false,
     )
+    .map(|_| ())
 }
 
-/// Formats a partition, optionally allowing a forced volume dismount when
-/// Windows reports the volume is in use.
+/// Formats a partition, optionally forcing a dismount or coordinating the
+/// closure of applications holding handles on the volume via Restart Manager.
+/// Returns the names of applications/services closed, if any.
 pub fn format_partition_filesystem_with_options(
     disk_index: u32,
     partition_number: u32,
@@ -1478,7 +1481,8 @@ pub fn format_partition_filesystem_with_options(
     label: &str,
     quick: bool,
     force_dismount: bool,
-) -> Result<()> {
+    close_handles: bool,
+) -> Result<Vec<String>> {
     let fs_name = match filesystem.to_ascii_lowercase().as_str() {
         "ntfs" => "NTFS",
         "fat32" => "FAT32",
@@ -1490,42 +1494,41 @@ pub fn format_partition_filesystem_with_options(
         }
     };
     let _ = recover_disk_journal(disk_index)?;
-    let partition_offset = {
-        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
-        let sector_size = reader.sector_size();
-        let table = TableModel::read_from(&mut reader)?;
-        table
-            .partitions(sector_size)
-            .into_iter()
-            .find(|partition| partition.number == partition_number)
-            .ok_or_else(|| {
-                Error::Operation(format!("la partición {partition_number} no existe"))
-            })?
-            .offset_bytes
-    };
+    let volume = find_volume_for_partition(disk_index, partition_number)?;
 
-    let mut volume = None;
-    for attempt in 0..10 {
-        let volumes = volumes_on_disk(disk_index)?;
-        if let Some(found) = volumes
-            .into_iter()
-            .find(|v| v.starting_offset == partition_offset as i64)
-        {
-            volume = Some(found);
-            break;
-        }
-        if attempt < 9 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
+    let mut closed_apps = Vec::new();
+    if close_handles {
+        closed_apps = crate::fs::handles::close_volume_handle_holders(&volume.path)?;
+        if !closed_apps.is_empty() {
+            std::thread::sleep(std::time::Duration::from_millis(300));
         }
     }
-    let volume = volume.ok_or_else(|| {
-        Error::Operation(format!(
-            "no se encontró un volumen de Windows para la partición {partition_number}; puede requerir actualizar la tabla o asignar una letra"
-        ))
-    })?;
-    crate::fs::format::format_volume(&volume.path, fs_name, label, quick, 0, force_dismount)
-}
-fn find_volume_for_partition(disk_index: u32, partition_number: u32) -> Result<VolumeInfo> {
+
+    match crate::fs::format::format_volume(
+        &volume.path,
+        fs_name,
+        label,
+        quick,
+        0,
+        force_dismount,
+    ) {
+        Ok(()) => Ok(closed_apps),
+        Err(err) => {
+            let mut message = err.to_string();
+            if message.contains("bloquear")
+                && let Ok(holders) =
+                    crate::fs::handles::list_volume_handle_holders(&volume.path)
+                && !holders.is_empty()
+            {
+                message.push_str(&format!(
+                    "; procesos que usan el volumen: {} (podés usar --close-handles o cerrarlos manualmente)",
+                    holders.join(", ")
+                ));
+            }
+            Err(Error::Operation(message))
+        }
+    }
+}fn find_volume_for_partition(disk_index: u32, partition_number: u32) -> Result<VolumeInfo> {
     let partition_offset = {
         let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
         let sector_size = reader.sector_size();

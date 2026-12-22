@@ -228,6 +228,9 @@ struct MkfsArgs {
     /// Si el volumen está en uso, intentar desmontaje forzado (puede interrumpir programas)
     #[arg(long)]
     force_dismount: bool,
+    /// Cerrar aplicaciones que usan el volumen mediante Restart Manager
+    #[arg(long)]
+    close_handles: bool,
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
@@ -1032,15 +1035,19 @@ fn mkfs_command(args: MkfsArgs) -> Result<(), String> {
     require_yes(args.yes, "formatear la partición con un sistema de archivos")?;
     match target {
         Target::Disk(index) => {
-            service::format_partition_filesystem_with_options(
+            let closed = service::format_partition_filesystem_with_options(
                 index,
                 partition,
                 &args.fs,
                 &args.label,
                 !args.full,
                 args.force_dismount,
+                args.close_handles,
             )
             .map_err(|err| err.to_string())?;
+            if !closed.is_empty() {
+                println!("Aplicaciones cerradas: {}.", closed.join(", "));
+            }
         }
         Target::Image(_) => {
             return Err(

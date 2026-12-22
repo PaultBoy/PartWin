@@ -1,5 +1,6 @@
 pub mod exfat;
 pub mod format;
+pub mod handles;
 pub mod fat;
 pub mod ntfs;
 pub mod volume;

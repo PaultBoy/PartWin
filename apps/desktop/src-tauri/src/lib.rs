@@ -218,7 +218,8 @@ fn format_partition_filesystem(
     label: String,
     quick: bool,
     force_dismount: Option<bool>,
-) -> Result<(), String> {
+    close_handles: Option<bool>,
+) -> Result<Vec<String>, String> {
     service::format_partition_filesystem_with_options(
         disk_index,
         partition_number,
@@ -226,6 +227,7 @@ fn format_partition_filesystem(
         &label,
         quick,
         force_dismount.unwrap_or(false),
+        close_handles.unwrap_or(false),
     )
     .map_err(error_message)
 }

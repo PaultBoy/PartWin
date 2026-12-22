@@ -180,6 +180,7 @@ function App() {
   const [fsLabel, setFsLabel] = useState("");
   const [fsQuick, setFsQuick] = useState(true);
   const [fsForceDismount, setFsForceDismount] = useState(false);
+  const [fsCloseHandles, setFsCloseHandles] = useState(false);
   const [driveLetterValue, setDriveLetterValue] = useState("");
   const [direction, setDirection] = useState<"forward" | "backward">("forward");
 
@@ -247,6 +248,7 @@ function App() {
       setFsLabel("");
       setFsQuick(true);
       setFsForceDismount(false);
+      setFsCloseHandles(false);
     }
     if (next.kind === "letter") {
       setDriveLetterValue("");
@@ -311,6 +313,7 @@ function App() {
           label: fsLabel.trim(),
           quick: fsQuick,
           forceDismount: fsForceDismount,
+          closeHandles: fsCloseHandles,
         };
         break;
       case "edit": {
@@ -393,7 +396,10 @@ function App() {
 
     setBusy(true);
     try {
-      await invoke(command, args);
+      const result = await invoke<unknown>(command, args);
+      if (dialog.kind === "format-fs" && Array.isArray(result) && result.length > 0) {
+        setRecoveryNotice(`Formateo completado. Aplicaciones cerradas: ${result.join(", ")}.`);
+      }
       setDialog(null);
       await refresh();
     } catch (err) {
@@ -846,6 +852,20 @@ function App() {
                   <p className="hint">
                     El desmontaje forzado puede interrumpir programas que estén usando el volumen.
                     No usar en el volumen del sistema.
+                  </p>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={fsCloseHandles}
+                      onChange={(event) => setFsCloseHandles(event.currentTarget.checked)}
+                      disabled={busy}
+                    />
+                    Cerrar aplicaciones que usan el volumen (Restart Manager)
+                  </label>
+                  <p className="hint">
+                    Intenta cerrar Explorer, antivirus, indexador o aplicaciones que tengan abierto
+                    el volumen antes de formatear. Puede perder cambios sin guardar en esas
+                    aplicaciones.
                   </p>
                 </>
               )}
