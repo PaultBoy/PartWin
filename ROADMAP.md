@@ -1,0 +1,95 @@
+# PartWin — Roadmap
+
+Este documento prioriza el trabajo pendiente por **impacto** (valor para el usuario y riesgo de datos) y **esfuerzo** relativo (S < 1 día, M = 1–3 días, L = 1–2 semanas, XL > 2 semanas). Las fases están ordenadas por dependencias: cada una deja una base verificable para la siguiente.
+
+## Estado de partida
+
+Ya funcionan sobre imágenes y discos físicos virtuales (VHD): lectura GPT/MBR, creación/eliminación/formateo de tabla, movimiento de particiones, journal de tabla con recuperación, bloqueo/desmontaje de volúmenes, resize online NTFS, shrink/grow acotado de FAT16/FAT32/exFAT, fixups de metadatos al mover (NTFS/FAT/exFAT), CLI y UI Tauri básica.
+
+## Resumen de prioridades
+
+| Fase | Objetivo | Impacto | Esfuerzo | Depende de |
+| --- | --- | --- | --- | --- |
+| P0 | Endurecimiento y quick wins de seguridad | Alto | S–M | — |
+| P1 | Operaciones crash-safe (redo/resume de copias) | Alto | L | — |
+| P2 | Funciones de gestión de particiones | Alto | L–XL | P1 (parcial) |
+| P3 | Usabilidad UI/CLI y trabajos en cola | Alto | M–L | P1, P2 |
+| P4 | Profundidad de sistemas de archivos | Medio | L–XL | P0, P1 |
+| P5 | Clonado, migración y backup | Alto | XL | P1, P2 |
+| P6 | Agente offline para particiones del sistema | Alto | XL | P1, P2 |
+| P7 | Distribución y calidad de producto | Medio | M | P3 |
+
+## P0 — Endurecimiento y quick wins (hacer primero)
+
+1. **Rechazar resize de sistemas de archivos no reconocidos** (M): hoy un sistema desconocido se trata como “sin FS” y permite resize solo de tabla. Detectar al menos BitLocker (`-FVE-FS-`), ReFS, ext4 y firmas desconocidas no vacías, y exigir un flag explícito `--table-only` para operar sobre ellos. Impacto alto en prevención de pérdida de datos; esfuerzo bajo.
+2. **Recuperación automática de journals al iniciar** (M): al abrir la app o listar discos, buscar journals pendientes en `%LOCALAPPDATA%\PartWin\journals`, replay con `recover_journal` y avisar al usuario. Añadir comando CLI `partwin recover --disk N`.
+3. **CI en GitHub Actions** (S): `cargo test`, `cargo clippy -D warnings`, `npm run build` y `cargo check -p partwin-desktop` en Windows.
+4. **Flags de seguridad en CLI** (S): `--dry-run` (validar y describir la operación sin escribir), salida `--json` para `list`, y prohibir operaciones destructivas si falta `--yes` (ya existe).
+
+Criterio de salida: tests unitarios para la detección de FS desconocidos, CI verde, journal de prueba recuperado al inicio.
+
+## P1 — Operaciones crash-safe
+
+1. **Redo log para movimientos solapados** (L): antes de copiar, persistir un plan (`MovePlan`) con offset origen/destino/tamaño/progreso; escribir progreso por chunks; al reiniciar, continuar la copia y conmutar la tabla, o finalizar de forma idempotente. Diseñar también la idempotencia de la escritura de tabla primaria/backup.
+2. **Motor de copia común** (M): extraer la copia por chunks (con dirección según solapamiento) a un módulo reutilizable por move, clone y agente offline.
+3. **Journal completo de metadatos de sistemas de archivos** (M): revisar que todas las escrituras de boot sectors/FSInfo/bitmap pasen por `WriteSession` (ya ocurre en su mayoría) y cubrir con tests de fallo inyectado (fallo en write N, rollback y recuperación).
+4. **Pruebas de inyección de fallos/crash** (M): dispositivo wrapper que falla tras N escrituras y tests de recuperación para cada operación.
+
+Criterio de salida: matar el proceso durante un move solapado y reiniciar deja datos y tabla consistentes; tests de fallo inyectado verdes.
+
+## P2 — Funciones de gestión de particiones
+
+1. **Formatear una partición con sistema de archivos** (L): NTFS/FAT32/exFAT sobre una partición (crear FS, etiqueta, asignar letra). Evaluar `fmifs.dll!FormatEx`/VDS de Windows para NTFS y FAT/exFAT en discos físicos, o implementar mkfs FAT32/exFAT y delegar NTFS en Windows. Probar sobre VHD con `Get-Volume`/`Get-Partition`.
+2. **Editar propiedades de partición** (M): cambiar tipo GPT/MBR, nombre/etiqueta, atributos GPT, flag activa MBR, ocultar/mostrar; selector de alineación (1 MiB/4K) en UI y CLI.
+3. **Conversión MBR ↔ GPT** (XL): conversión sin pérdida de particiones primarias cuando los límites lo permitan (≤4 particiones, sin extendidas, tamaño ≤2 TiB para MBR); validar backups GPT, MBR protector, firmas y arranque. Advertir y bloquear casos no convertibles.
+4. **Particiones extendidas/lógicas MBR (EBR)** (XL): parseo, creación/eliminación y movimiento de particiones lógicas. Menor prioridad si el foco es UEFI/GPT.
+
+Criterio de salida: crear partición + formatear + asignar letra desde UI/CLI en VHD, verificar con Windows; conversión MBR↔GPT probada en VHD con datos y rechazo seguro de casos límite.
+
+## P3 — Usabilidad UI/CLI
+
+1. **Cola de operaciones y “Aplicar todo”** (L): acumular cambios (con vista previa) y ejecutarlos en una transacción con rollback; mostrar progreso y permitir cancelar durante copias largas (requiere progreso desde `engine`/servicio).
+2. **Diálogos de operación completos** (M): selector de tipo de partición, alineación, letra de unidad, etiqueta; mensajes de error localizados y ayuda contextual; estado de journals pendientes.
+3. **CLI para automatización** (M): `--json`, `--dry-run`, `recover`, `--table-only`, códigos de salida documentados.
+4. **Imágenes de disco en la UI** (S–M): abrir imágenes para probar operaciones sin administrador.
+
+Criterio de salida: tarea larga con barra de progreso y cancelación; cola de dos operaciones con rollback verificado.
+
+## P4 — Profundidad de sistemas de archivos
+
+1. **Extender FAT/allocation bitmap para ampliar más allá del slack** (XL): mover la región de datos, extender FAT(s)/bitmap y actualizar boot/backup/FSInfo/checksums; requiere el motor de copia crash-safe de P1.
+2. **Shrink con reubicación de archivos/clusters** (XL): NTFS (mover archivos al final vía `FSCTL_MOVE_FILE` o implementación offline), FAT/exFAT (mover clusters y actualizar FAT/bitmap).
+3. **FAT12 resize** (M).
+4. **Soporte adicional**: detección/negativa segura para ReFS/BitLocker (P0); soporte real de resize/clonado ReFS o BitLocker es XL y se decide según demanda.
+5. **Preservar letra de unidad al mover particiones MBR** (M–L): reasignar la letra original tras el cambio de GUID de volumen (mount manager/`SetVolumeMountPoint`), o documentar y ofrecer reasignación guiada.
+
+## P5 — Clonado, migración y backup
+
+1. **Copiar/clonar partición** (L): origen → espacio libre o destino con verificación de checksums, fixups de FS/boot, reutilizando el motor de copia y el journal redo.
+2. **Clonar disco / migrar a otro disco** (XL): copiar tabla y particiones, manejar discos de distinto tamaño, actualizar firmas/identificadores, BCD/arranque en Windows (posiblemente con soporte de agente/BCD tools), verificar arrancabilidad.
+3. **Backup/restore de particiones o imágenes de disco** (XL): formato propio o compatibilidad con imágenes sector a sector; compresión opcional.
+
+Criterio de salida: clonar un VHD con NTFS/FAT/exFAT y arrancarlo/verificarlo; migración de disco con datos verificados por checksum.
+
+## P6 — Agente offline para particiones del sistema
+
+1. **Servicio/agente de arranque** (XL): cola persistente de operaciones offline, programación de reinicio, entorno WinPE/USB con binario nativo pequeño (`partwin-agent`), comunicación de progreso y recuperación ante cortes.
+2. **Operaciones sobre disco del sistema** (XL): resize/move/clonado de particiones bloqueadas, con VSS para copias consistentes y manejo de BitLocker (desbloqueo/suspensión) como fase posterior.
+
+Criterio de salida: operación programada sobre partición del sistema en VHD/VM arrancada desde WinPE, con journal y rollback verificados.
+
+## P7 — Distribución y calidad de producto
+
+1. **Empaquetado release de Tauri** (M): instalador MSI/NSIS, iconos propios, firma de código, versión y changelog.
+2. **Documentación de usuario** (M): guía de la CLI/UI, escenarios de recuperación, advertencias de seguridad y matriz de compatibilidad.
+3. **Observabilidad y soporte** (M): logs opcionales, exportación de diagnóstico, tests de hardware real y pruebas de regresión por versión.
+
+## No objetivos por ahora
+
+- Volúmenes dinámicos de Windows y Storage Spaces.
+- Soporte completo de ReFS/BitLocker/Linux más allá de detección y rechazo seguro.
+- Recuperación de particiones borradas o borrado seguro (se evaluará como módulo separado).
+
+## Regla transversal
+
+Toda fase debe mantener: operaciones destructivas con confirmación explícita, journal y rollback o compensación documentada, tests sobre imagen/VHD y actualización del README/estado.

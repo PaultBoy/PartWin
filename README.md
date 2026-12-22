@@ -19,7 +19,11 @@ Gestor de particiones para Windows escrito en Rust.
 - Motor de operaciones probado sobre imágenes de disco (`ImageDevice`) y sobre discos físicos virtuales (VHD): formateo GPT/MBR, creación, eliminación, redimensionado y movimiento de particiones, con journal de escritura y recuperación (`WriteSession`, `recover_journal`).
 - Operaciones expuestas en la CLI (`list`, `format`, `create`, `delete`, `resize`, `move`) y en la UI de escritorio (botones por disco y por partición con diálogo de confirmación).
 - Capa de sistemas de archivos: detección y parseo de NTFS, FAT12/FAT16/FAT32 y exFAT. Redimensionado online de NTFS mediante `FSCTL_SHRINK_VOLUME`, `FSCTL_EXTEND_VOLUME` e `IOCTL_DISK_GROW_PARTITION` (con compensación si falla la actualización de la tabla). Reducción de FAT16/FAT32 (boot sector, boot sector de respaldo y FSInfo) y de exFAT (ambas regiones de arranque, checksums, `ClusterCount`/`VolumeLength` y `DataLength` de la allocation bitmap) tras verificar que los clusters finales estén libres. Ampliación de FAT16/FAT32 y exFAT dentro de la capacidad ya reservada en las tablas FAT y en la allocation bitmap (actualizando sectores de arranque, FSInfo, checksums y limpiando los bits de los nuevos clusters); si se necesita extender las tablas, se rechaza con un error claro. Al mover una partición se actualizan los metadatos que dependen de la posición: sectores ocultos en NTFS/FAT (primario y respaldo en FAT32) y `PartitionOffset` más checksums de ambas regiones de arranque en exFAT.
-- Pendiente: extender las tablas FAT/allocation bitmap para ampliar FAT16/FAT32/exFAT más allá de su capacidad inicial (requiere reubicar la región de datos), redimensionar FAT12, mover archivos al final del volumen durante un shrink NTFS, conservación de la letra de unidad en movimientos de particiones MBR y recuperación redo para movimientos con solapamiento.
+- Pendiente: ver [ROADMAP.md](ROADMAP.md) para la priorización detallada (endurecimiento, crash-safety/redo, formateo de particiones, conversión MBR/GPT, clonado, agente offline, etc.).
+
+## Roadmap
+
+La priorización por impacto/esfuerzo y los criterios de salida están en [ROADMAP.md](ROADMAP.md).
 
 ## Arquitectura
 
