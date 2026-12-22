@@ -424,6 +424,152 @@ fn gpt_move_updates_ntfs_hidden_sectors_in_primary_and_backup() {
     cleanup(&paths);
 }
 
+fn fat32_boot_sector(hidden_sectors: u32) -> Vec<u8> {
+    let mut sector = vec![0u8; 512];
+    sector[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+    sector[3..11].copy_from_slice(b"MSWIN4.1");
+    sector[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+    sector[0x0D] = 8;
+    sector[0x0E..0x10].copy_from_slice(&32u16.to_le_bytes());
+    sector[0x10] = 2;
+    sector[0x15] = 0xF8;
+    sector[0x1C..0x20].copy_from_slice(&hidden_sectors.to_le_bytes());
+    sector[0x20..0x24].copy_from_slice(&1_000_000u32.to_le_bytes());
+    sector[0x24..0x28].copy_from_slice(&1000u32.to_le_bytes());
+    sector[0x2C..0x30].copy_from_slice(&2u32.to_le_bytes());
+    sector[0x30..0x32].copy_from_slice(&1u16.to_le_bytes());
+    sector[0x32..0x34].copy_from_slice(&6u16.to_le_bytes());
+    sector[0x43..0x47].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+    sector[0x52..0x5A].copy_from_slice(b"FAT32   ");
+    sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+    sector
+}
+
+fn exfat_boot_region(partition_offset: u64) -> Vec<u8> {
+    let bps = 512usize;
+    let mut boot = vec![0u8; bps];
+    boot[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+    boot[3..11].copy_from_slice(b"EXFAT   ");
+    boot[0x40..0x48].copy_from_slice(&partition_offset.to_le_bytes());
+    let volume_length = 2048u64 + 100_000u64 * 8;
+    boot[0x48..0x50].copy_from_slice(&volume_length.to_le_bytes());
+    boot[0x50..0x54].copy_from_slice(&24u32.to_le_bytes());
+    boot[0x54..0x58].copy_from_slice(&1024u32.to_le_bytes());
+    boot[0x58..0x5C].copy_from_slice(&2048u32.to_le_bytes());
+    boot[0x5C..0x60].copy_from_slice(&100_000u32.to_le_bytes());
+    boot[0x60..0x64].copy_from_slice(&4u32.to_le_bytes());
+    boot[0x64..0x68].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+    boot[0x6C] = 9;
+    boot[0x6D] = 3;
+    boot[0x6E] = 1;
+    boot[510..512].copy_from_slice(&[0x55, 0xAA]);
+
+    let mut region = vec![0u8; 24 * bps];
+    region[..bps].copy_from_slice(&boot);
+    partwin_core::fs::exfat::write_boot_region_checksum(&mut region[..12 * bps], bps).unwrap();
+    let primary = region[..12 * bps].to_vec();
+    region[12 * bps..].copy_from_slice(&primary);
+    region
+}
+
+#[test]
+fn gpt_move_updates_fat32_hidden_sectors_in_primary_and_backup() {
+    let paths = test_paths("gpt-move-fat32");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+
+    let initial_lba;
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("FAT32"))
+            .unwrap();
+        initial_lba = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].as_ref().unwrap().first_lba,
+            _ => panic!("expected GPT"),
+        };
+        engine.commit().unwrap();
+    }
+
+    let boot = fat32_boot_sector(initial_lba as u32);
+    dev.write_at(initial_lba * SECTOR as u64, &boot).unwrap();
+    // FAT32 backup boot sector at relative sector 6.
+    dev.write_at((initial_lba + 6) * SECTOR as u64, &boot)
+        .unwrap();
+    dev.flush().unwrap();
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(1, MIB as i64).unwrap();
+        engine.commit().unwrap();
+    }
+
+    let new_lba = initial_lba + MIB / SECTOR as u64;
+    for relative_sector in [0u64, 6] {
+        let mut sector = vec![0u8; SECTOR as usize];
+        dev.read_at((new_lba + relative_sector) * SECTOR as u64, &mut sector)
+            .unwrap();
+        let parsed = partwin_core::fs::fat::parse_boot_sector(&sector).unwrap();
+        assert_eq!(parsed.hidden_sectors, new_lba as u32);
+        assert_eq!(parsed.total_sectors(), 1_000_000);
+        assert_eq!(parsed.volume_id, 0x1234_5678);
+    }
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn gpt_move_updates_exfat_partition_offset_and_checksums() {
+    let paths = test_paths("gpt-move-exfat");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+
+    let initial_lba;
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("exFAT"))
+            .unwrap();
+        initial_lba = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].as_ref().unwrap().first_lba,
+            _ => panic!("expected GPT"),
+        };
+        engine.commit().unwrap();
+    }
+
+    let region = exfat_boot_region(initial_lba);
+    dev.write_at(initial_lba * SECTOR as u64, &region).unwrap();
+    dev.flush().unwrap();
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(1, MIB as i64).unwrap();
+        engine.commit().unwrap();
+    }
+
+    let new_lba = initial_lba + MIB / SECTOR as u64;
+    let mut moved_region = vec![0u8; 24 * 512];
+    dev.read_at(new_lba * SECTOR as u64, &mut moved_region)
+        .unwrap();
+    let primary = &moved_region[..12 * 512];
+    let backup = &moved_region[12 * 512..];
+    partwin_core::fs::exfat::verify_boot_region_checksum(primary, 512).unwrap();
+    partwin_core::fs::exfat::verify_boot_region_checksum(backup, 512).unwrap();
+    let primary_boot = partwin_core::fs::exfat::parse_boot_sector(&primary[..512]).unwrap();
+    let backup_boot = partwin_core::fs::exfat::parse_boot_sector(&backup[..512]).unwrap();
+    assert_eq!(primary_boot.partition_offset, new_lba);
+    assert_eq!(backup_boot.partition_offset, new_lba);
+    assert_eq!(primary_boot.volume_serial, 0x1122_3344);
+    assert!(partwin_core::fs::exfat::same_volume(
+        &primary_boot,
+        &backup_boot
+    ));
+
+    drop(dev);
+    cleanup(&paths);
+}
+
 fn ntfs_boot_sector(hidden_sectors: u32) -> Vec<u8> {
     let mut sector = vec![0u8; 512];
     sector[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);

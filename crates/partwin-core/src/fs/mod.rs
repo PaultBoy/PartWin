@@ -1,3 +1,5 @@
+pub mod exfat;
+pub mod fat;
 pub mod ntfs;
 pub mod volume;
 
@@ -31,10 +33,10 @@ pub fn detect(boot_sector: &[u8]) -> FilesystemKind {
     if ntfs::parse_boot_sector(boot_sector).is_ok() {
         return FilesystemKind::Ntfs;
     }
-    if is_exfat(boot_sector) {
+    if exfat::parse_boot_sector(boot_sector).is_ok() {
         return FilesystemKind::ExFat;
     }
-    if is_fat(boot_sector) {
+    if fat::parse_boot_sector(boot_sector).is_ok() {
         return FilesystemKind::Fat;
     }
     FilesystemKind::Raw
@@ -57,43 +59,48 @@ pub fn read_partition_boot_sector(
     Ok(buffer)
 }
 
-fn is_exfat(boot_sector: &[u8]) -> bool {
-    boot_sector.len() >= 512
-        && &boot_sector[3..11] == b"EXFAT   "
-        && boot_sector[510..512] == [0x55, 0xAA]
-}
-
-fn is_fat(boot_sector: &[u8]) -> bool {
-    if boot_sector.len() < 512 || boot_sector[510..512] != [0x55, 0xAA] {
-        return false;
-    }
-    if boot_sector[0] != 0xEB && boot_sector[0] != 0xE9 {
-        return false;
-    }
-    let bytes_per_sector = u16::from_le_bytes([boot_sector[11], boot_sector[12]]);
-    if !(512..=4096).contains(&bytes_per_sector) || !bytes_per_sector.is_power_of_two() {
-        return false;
-    }
-    let sectors_per_cluster = boot_sector[13];
-    if sectors_per_cluster == 0 || !sectors_per_cluster.is_power_of_two() {
-        return false;
-    }
-    let reserved_sectors = u16::from_le_bytes([boot_sector[14], boot_sector[15]]);
-    let fat_count = boot_sector[16];
-    if reserved_sectors == 0 || !(1..=2).contains(&fat_count) {
-        return false;
-    }
-    &boot_sector[82..90] == b"FAT32   "
-        || &boot_sector[54..62] == b"FAT16   "
-        || &boot_sector[54..62] == b"FAT12   "
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn detects_ntfs_fat_exfat_and_raw() {
+    fn fat32_boot_sector() -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0..3].copy_from_slice(&[0xEB, 0x58, 0x90]);
+        sector[3..11].copy_from_slice(b"MSWIN4.1");
+        sector[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        sector[0x0D] = 8;
+        sector[0x0E..0x10].copy_from_slice(&32u16.to_le_bytes());
+        sector[0x10] = 2;
+        sector[0x15] = 0xF8;
+        sector[0x20..0x24].copy_from_slice(&1_000_000u32.to_le_bytes());
+        sector[0x24..0x28].copy_from_slice(&1000u32.to_le_bytes());
+        sector[0x2C..0x30].copy_from_slice(&2u32.to_le_bytes());
+        sector[0x30..0x32].copy_from_slice(&1u16.to_le_bytes());
+        sector[0x32..0x34].copy_from_slice(&6u16.to_le_bytes());
+        sector[0x52..0x5A].copy_from_slice(b"FAT32   ");
+        sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sector
+    }
+
+    fn exfat_boot_sector() -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        sector[3..11].copy_from_slice(b"EXFAT   ");
+        let volume_length = 2048u64 + 100_000u64 * 8;
+        sector[0x48..0x50].copy_from_slice(&volume_length.to_le_bytes());
+        sector[0x50..0x54].copy_from_slice(&24u32.to_le_bytes());
+        sector[0x54..0x58].copy_from_slice(&1024u32.to_le_bytes());
+        sector[0x58..0x5C].copy_from_slice(&2048u32.to_le_bytes());
+        sector[0x5C..0x60].copy_from_slice(&100_000u32.to_le_bytes());
+        sector[0x60..0x64].copy_from_slice(&4u32.to_le_bytes());
+        sector[0x6C] = 9;
+        sector[0x6D] = 3;
+        sector[0x6E] = 1;
+        sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sector
+    }
+
+    fn ntfs_boot_sector() -> [u8; 512] {
         let mut ntfs = [0u8; 512];
         ntfs[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
         ntfs[3..11].copy_from_slice(b"NTFS    ");
@@ -105,23 +112,14 @@ mod tests {
         ntfs[0x40] = 0xF6;
         ntfs[0x44] = 1;
         ntfs[510..512].copy_from_slice(&[0x55, 0xAA]);
-        assert_eq!(detect(&ntfs), FilesystemKind::Ntfs);
+        ntfs
+    }
 
-        let mut fat32 = [0u8; 512];
-        fat32[0] = 0xEB;
-        fat32[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
-        fat32[0x0D] = 8;
-        fat32[0x0E..0x10].copy_from_slice(&32u16.to_le_bytes());
-        fat32[0x10] = 2;
-        fat32[82..90].copy_from_slice(b"FAT32   ");
-        fat32[510..512].copy_from_slice(&[0x55, 0xAA]);
-        assert_eq!(detect(&fat32), FilesystemKind::Fat);
-
-        let mut exfat = [0u8; 512];
-        exfat[3..11].copy_from_slice(b"EXFAT   ");
-        exfat[510..512].copy_from_slice(&[0x55, 0xAA]);
-        assert_eq!(detect(&exfat), FilesystemKind::ExFat);
-
+    #[test]
+    fn detects_ntfs_fat_exfat_and_raw() {
+        assert_eq!(detect(&ntfs_boot_sector()), FilesystemKind::Ntfs);
+        assert_eq!(detect(&fat32_boot_sector()), FilesystemKind::Fat);
+        assert_eq!(detect(&exfat_boot_sector()), FilesystemKind::ExFat);
         assert_eq!(detect(&[0u8; 512]), FilesystemKind::Raw);
     }
 }

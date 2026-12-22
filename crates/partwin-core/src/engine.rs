@@ -624,12 +624,15 @@ fn mbr_occupied(model: &MbrModel, exclude: Option<usize>) -> Vec<(u64, u64)> {
 }
 
 /// After moving raw partition data to its new location, updates filesystem
-/// metadata that embeds the partition's start sector.
+/// metadata that embeds the partition's start location.
 ///
-/// NTFS stores the number of hidden sectors preceding the volume in both its
-/// primary and backup boot sectors. Both copies are validated and patched
-/// before the partition table is switched to the new location. Other
-/// filesystems are left untouched for now.
+/// - NTFS: hidden sectors in the primary and backup boot sectors.
+/// - FAT12/16: hidden sectors in the primary boot sector.
+/// - FAT32: hidden sectors in the primary and backup boot sectors.
+/// - exFAT: partition offset in both boot regions and their boot checksums.
+///
+/// All copies are validated before the partition table is switched to the new
+/// location.
 fn patch_moved_filesystem_boot_sectors(
     session: &mut WriteSession<'_>,
     device_sector_size: u32,
@@ -649,15 +652,56 @@ fn patch_moved_filesystem_boot_sectors(
 
     let mut first_sector = vec![0u8; device_sector_size as usize];
     session.read_at(new_offset_bytes, &mut first_sector)?;
-    let Ok(primary) = fs::ntfs::parse_boot_sector(&first_sector[..512]) else {
-        return Ok(());
-    };
+    let boot512 = &first_sector[..512];
 
-    let hidden_sectors = u32::try_from(new_first_lba).unwrap_or(0);
-    fs::ntfs::set_hidden_sectors(&mut first_sector[..512], hidden_sectors)?;
-    session.write_raw(new_offset_bytes, &first_sector)?;
+    if let Ok(primary) = fs::ntfs::parse_boot_sector(boot512) {
+        return patch_moved_ntfs(
+            session,
+            dss,
+            new_offset_bytes,
+            partition_size_bytes,
+            &primary,
+            &mut first_sector,
+        );
+    }
+    if let Ok(primary) = fs::exfat::parse_boot_sector(boot512) {
+        return patch_moved_exfat(
+            session,
+            dss,
+            new_offset_bytes,
+            partition_size_bytes,
+            &primary,
+        );
+    }
+    if let Ok(primary) = fs::fat::parse_boot_sector(boot512) {
+        return patch_moved_fat(
+            session,
+            dss,
+            new_offset_bytes,
+            partition_size_bytes,
+            &primary,
+            &mut first_sector,
+        );
+    }
 
+    // Keep the destination LBA available for future filesystem fixups.
+    let _ = new_first_lba;
+    Ok(())
+}
+
+fn patch_moved_ntfs(
+    session: &mut WriteSession<'_>,
+    dss: u64,
+    new_offset_bytes: u64,
+    partition_size_bytes: u64,
+    primary: &fs::ntfs::NtfsBootSector,
+    first_sector: &mut [u8],
+) -> Result<()> {
     let bytes_per_sector = primary.bytes_per_sector as u64;
+    let hidden_sectors = u32::try_from(new_offset_bytes / bytes_per_sector).unwrap_or(0);
+    fs::ntfs::set_hidden_sectors(&mut first_sector[..512], hidden_sectors)?;
+    session.write_raw(new_offset_bytes, first_sector)?;
+
     if partition_size_bytes < bytes_per_sector * 2 {
         return Err(Error::Operation(
             "NTFS partition is too small to contain a backup boot sector".into(),
@@ -676,19 +720,122 @@ fn patch_moved_filesystem_boot_sectors(
             "NTFS backup boot sector at the end of the partition is invalid: {err}"
         ))
     })?;
-    if !fs::ntfs::same_volume(&primary, &backup) {
+    if !fs::ntfs::same_volume(primary, &backup) {
         return Err(Error::Operation(
             "NTFS backup boot sector does not match the primary boot sector".into(),
         ));
     }
-    fs::ntfs::set_hidden_sectors(&mut backup_buffer[within..within + 512], hidden_sectors)?;
+    fs::ntfs::set_hidden_sectors(
+        &mut backup_buffer[within..within + 512],
+        hidden_sectors,
+    )?;
     session.write_raw(aligned_start, &backup_buffer)?;
 
-    // Make both boot sectors durable before the partition table points at them.
     session.flush_device()?;
     Ok(())
 }
 
+fn patch_region(
+    session: &mut WriteSession<'_>,
+    device_sector_size: u64,
+    abs_offset: u64,
+    len: usize,
+    patch: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let aligned_start = abs_offset / device_sector_size * device_sector_size;
+    let within = (abs_offset - aligned_start) as usize;
+    let total_len = (within + len).div_ceil(device_sector_size as usize)
+        * device_sector_size as usize;
+    let mut buffer = vec![0u8; total_len];
+    session.read_at(aligned_start, &mut buffer)?;
+    patch(&mut buffer[within..within + len])?;
+    session.write_raw(aligned_start, &buffer)?;
+    Ok(())
+}
+
+fn patch_moved_fat(
+    session: &mut WriteSession<'_>,
+    dss: u64,
+    new_offset_bytes: u64,
+    partition_size_bytes: u64,
+    primary: &fs::fat::FatBootSector,
+    first_sector: &mut [u8],
+) -> Result<()> {
+    let bytes_per_sector = primary.bytes_per_sector as u64;
+    let hidden_sectors = u32::try_from(new_offset_bytes / bytes_per_sector)
+        .map_err(|_| Error::Operation("FAT hidden sectors exceed the 32-bit field".into()))?;
+    fs::fat::set_hidden_sectors(&mut first_sector[..512], hidden_sectors)?;
+    session.write_raw(new_offset_bytes, first_sector)?;
+
+    if let Some(backup_sector) = primary.backup_boot_sector_sector() {
+        let backup_offset = new_offset_bytes + backup_sector * bytes_per_sector;
+        if backup_offset + 512 <= new_offset_bytes + partition_size_bytes {
+            patch_region(session, dss, backup_offset, 512, |buffer| {
+                let backup = fs::fat::parse_boot_sector(buffer).map_err(|err| {
+                    Error::Operation(format!(
+                        "FAT32 backup boot sector is invalid: {err}"
+                    ))
+                })?;
+                if !fs::fat::same_volume(primary, &backup) {
+                    return Err(Error::Operation(
+                        "FAT32 backup boot sector does not match the primary boot sector"
+                            .into(),
+                    ));
+                }
+                fs::fat::set_hidden_sectors(buffer, hidden_sectors)
+            })?;
+        }
+    }
+
+    session.flush_device()?;
+    Ok(())
+}
+
+fn patch_moved_exfat(
+    session: &mut WriteSession<'_>,
+    dss: u64,
+    new_offset_bytes: u64,
+    partition_size_bytes: u64,
+    primary: &fs::exfat::ExfatBootSector,
+) -> Result<()> {
+    let bps = primary.bytes_per_sector() as usize;
+    let region_len = 24 * bps;
+    if partition_size_bytes < region_len as u64 {
+        return Err(Error::Operation(
+            "exFAT partition is too small for the boot regions".into(),
+        ));
+    }
+    if !region_len.is_multiple_of(dss as usize) {
+        return Err(Error::Operation(
+            "exFAT boot region is not aligned to the device sector size".into(),
+        ));
+    }
+
+    let mut region = vec![0u8; region_len];
+    session.read_at(new_offset_bytes, &mut region)?;
+    let (primary_region, backup_region) = region.split_at_mut(12 * bps);
+
+    fs::exfat::verify_boot_region_checksum(primary_region, bps)?;
+    fs::exfat::verify_boot_region_checksum(backup_region, bps)?;
+    let backup_boot = fs::exfat::parse_boot_sector(&backup_region[..512]).map_err(|err| {
+        Error::Operation(format!("exFAT backup boot sector is invalid: {err}"))
+    })?;
+    if !fs::exfat::same_volume(primary, &backup_boot) {
+        return Err(Error::Operation(
+            "exFAT backup boot sector does not match the primary boot sector".into(),
+        ));
+    }
+
+    let new_partition_offset = new_offset_bytes / bps as u64;
+    fs::exfat::set_partition_offset(&mut primary_region[..512], new_partition_offset)?;
+    fs::exfat::set_partition_offset(&mut backup_region[..512], new_partition_offset)?;
+    fs::exfat::write_boot_region_checksum(primary_region, bps)?;
+    fs::exfat::write_boot_region_checksum(backup_region, bps)?;
+
+    session.write_raw(new_offset_bytes, &region)?;
+    session.flush_device()?;
+    Ok(())
+}
 fn copy_partition_data(
     session: &mut WriteSession<'_>,
     sector_size: u32,
