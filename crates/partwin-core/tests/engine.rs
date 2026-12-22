@@ -40,6 +40,10 @@ fn new_image(paths: &TestPaths, size_bytes: u64) -> ImageDevice {
 fn cleanup(paths: &TestPaths) {
     let _ = std::fs::remove_file(&paths.image);
     let _ = std::fs::remove_file(&paths.journal);
+    let _ = std::fs::remove_file(paths.journal.with_extension("move"));
+    let _ = std::fs::remove_file(paths.journal.with_extension("movechunk"));
+    let _ = std::fs::remove_file(paths.journal.with_extension("move.tmp"));
+    let _ = std::fs::remove_file(paths.journal.with_extension("movechunk.tmp"));
 }
 
 fn format_gpt(dev: &mut ImageDevice, paths: &TestPaths) {
@@ -633,6 +637,145 @@ fn rejects_no_space_and_reserved_mbr_disks() {
     let result = engine.create_partition(&CreatePartitionOptions::new(MIB));
     assert!(result.is_err());
     engine.rollback().unwrap();
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+struct FailingDevice<'a> {
+    inner: &'a mut ImageDevice,
+    writes_left: usize,
+}
+
+impl partwin_core::BlockDevice for FailingDevice<'_> {
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> partwin_core::Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> partwin_core::Result<()> {
+        if self.writes_left == 0 {
+            return Err(partwin_core::Error::Operation(
+                "injected write failure".into(),
+            ));
+        }
+        self.writes_left -= 1;
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&mut self) -> partwin_core::Result<()> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn move_resumes_after_mid_copy_failure() {
+    let paths = test_paths("move-crash-mid");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    let initial_lba;
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("Crash"))
+            .unwrap();
+        initial_lba = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].as_ref().unwrap().first_lba,
+            _ => panic!("expected GPT"),
+        };
+        engine.commit().unwrap();
+    }
+    let partition_lbas = 4 * 1024 * 1024 / SECTOR as u64;
+    write_pattern(&mut dev, initial_lba, partition_lbas);
+
+    {
+        let mut failing = FailingDevice {
+            inner: &mut dev,
+            writes_left: 1,
+        };
+        let mut engine = DiskEngine::open(&mut failing, Some(paths.journal.clone())).unwrap();
+        let err = engine.move_partition(1, MIB as i64).unwrap_err();
+        assert!(err.to_string().contains("injected write failure"));
+        // Engine dropped without commit: table journal is rolled back, move plan remains.
+    }
+
+    let (move_path, staging_path) = partwin_core::move_plan::move_paths(&paths.journal);
+    assert!(move_path.exists(), "move plan must remain after failure");
+    assert!(staging_path.exists(), "staged chunk must remain after failure");
+
+    assert_eq!(partwin_core::recover_journal(&mut dev, &paths.journal).unwrap(), 0);
+    assert!(partwin_core::recover_move_plan(&mut dev, &paths.journal).unwrap());
+    assert!(!move_path.exists());
+    assert!(!staging_path.exists());
+
+    let new_lba = initial_lba + MIB / SECTOR as u64;
+    {
+        let engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let entry = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].clone().unwrap(),
+            _ => panic!("expected GPT"),
+        };
+        assert_eq!(entry.first_lba, new_lba);
+        assert_eq!(entry.last_lba, new_lba + partition_lbas - 1);
+        engine.rollback().unwrap();
+    }
+    assert_pattern(&mut dev, new_lba, initial_lba, partition_lbas);
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn move_recovery_after_crash_before_commit() {
+    let paths = test_paths("move-crash-before-commit");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    let initial_lba;
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("Crash2"))
+            .unwrap();
+        initial_lba = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].as_ref().unwrap().first_lba,
+            _ => panic!("expected GPT"),
+        };
+        engine.commit().unwrap();
+    }
+    let partition_lbas = 4 * 1024 * 1024 / SECTOR as u64;
+    write_pattern(&mut dev, initial_lba, partition_lbas);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(1, MIB as i64).unwrap();
+        // Simulate a crash before engine.commit().
+    }
+
+    let (move_path, staging_path) = partwin_core::move_plan::move_paths(&paths.journal);
+    assert!(move_path.exists());
+    assert!(!staging_path.exists());
+    assert_eq!(partwin_core::recover_journal(&mut dev, &paths.journal).unwrap(), 0);
+    assert!(partwin_core::recover_move_plan(&mut dev, &paths.journal).unwrap());
+    assert!(!move_path.exists());
+
+    let new_lba = initial_lba + MIB / SECTOR as u64;
+    {
+        let engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let entry = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].clone().unwrap(),
+            _ => panic!("expected GPT"),
+        };
+        assert_eq!(entry.first_lba, new_lba);
+        engine.rollback().unwrap();
+    }
+    assert_pattern(&mut dev, new_lba, initial_lba, partition_lbas);
 
     drop(dev);
     cleanup(&paths);

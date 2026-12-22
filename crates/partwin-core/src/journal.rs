@@ -134,6 +134,10 @@ impl<'a> WriteSession<'a> {
         self.device.read_at(offset, buf)
     }
 
+    pub(crate) fn device_mut(&mut self) -> &mut dyn BlockDevice {
+        self.device
+    }
+
     /// Journaled write: records the original bytes before modifying the device.
     pub fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
         validate_io(self.device.sector_size(), offset, buf.len())?;
@@ -216,11 +220,12 @@ pub fn pending_journal_paths() -> Result<Vec<(u32, PathBuf)>> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err.into()),
     };
-    let mut pending = Vec::new();
+    let mut disks: Vec<u32> = Vec::new();
     for entry in entries {
         let entry = entry?;
         let path = entry.path();
-        if path.extension().and_then(|ext| ext.to_str()) != Some("journal") {
+        let extension = path.extension().and_then(|ext| ext.to_str());
+        if !matches!(extension, Some("journal") | Some("move")) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
@@ -232,12 +237,16 @@ pub fn pending_journal_paths() -> Result<Vec<(u32, PathBuf)>> {
         let Ok(index) = index_text.parse::<u32>() else {
             continue;
         };
-        pending.push((index, path));
+        if !disks.contains(&index) {
+            disks.push(index);
+        }
     }
-    pending.sort_by_key(|(index, _)| *index);
-    Ok(pending)
+    disks.sort_unstable();
+    Ok(disks
+        .into_iter()
+        .map(|index| (index, default_journal_path(index)))
+        .collect())
 }
-
 /// Replays a leftover journal file after a crash: restores all recorded regions
 /// in reverse order, flushes the device and removes the journal file.
 ///

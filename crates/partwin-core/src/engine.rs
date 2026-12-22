@@ -1,16 +1,16 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
 use crate::fs;
 use crate::journal::WriteSession;
+use crate::move_plan::{self, MovePlan};
 use crate::partition::gpt::GptEntry;
 use crate::partition::mbr::MbrEntry;
 use crate::partition::table::{
     self, DEFAULT_ALIGNMENT_BYTES, DEFAULT_MBR_TYPE, GptModel, MbrModel, TableModel,
 };
 
-const COPY_CHUNK_BYTES: usize = 1024 * 1024;
 
 /// Parameters for creating a new partition.
 #[derive(Debug, Clone)]
@@ -54,7 +54,7 @@ impl CreatePartitionOptions {
     }
 }
 
-struct MovePlan {
+struct MovePlanLba {
     index: usize,
     old_first: u64,
     old_last: u64,
@@ -62,7 +62,7 @@ struct MovePlan {
     new_last: u64,
 }
 
-impl MovePlan {
+impl MovePlanLba {
     fn sector_count(&self) -> u64 {
         self.old_last - self.old_first + 1
     }
@@ -78,6 +78,8 @@ pub struct DiskEngine<'a> {
     session: WriteSession<'a>,
     sector_size: u32,
     total_sectors: u64,
+    journal_path: Option<PathBuf>,
+    move_plan_journal: Option<PathBuf>,
     pub table: TableModel,
 }
 
@@ -92,11 +94,14 @@ impl<'a> DiskEngine<'a> {
         }
         let table = TableModel::read_from(device)?;
         let total_sectors = size_bytes / sector_size as u64;
+        let journal_for_move = journal_path.clone();
         let session = WriteSession::begin(device, journal_path)?;
         Ok(Self {
             session,
             sector_size,
             total_sectors,
+            journal_path: journal_for_move,
+            move_plan_journal: None,
             table,
         })
     }
@@ -386,13 +391,30 @@ impl<'a> DiskEngine<'a> {
         }
 
         let plan = self.plan_move(number, delta_bytes_i128 / ss as i128)?;
-
-        copy_partition_data(
-            &mut self.session,
-            self.sector_size,
+        let Some(journal_path) = self.journal_path.clone() else {
+            return Err(Error::Operation(
+                "moving a partition requires a journal path for crash-safe redo".into(),
+            ));
+        };
+        let (move_path, staging_path) = move_plan::move_paths(&journal_path);
+        let _ = std::fs::remove_file(&staging_path);
+        let chunk_size = ((1024 * 1024 / self.sector_size as usize).max(1)
+            * self.sector_size as usize) as u64;
+        let mut copy_plan = MovePlan::new(
+            plan.index as u32,
             plan.old_first,
+            plan.old_last,
             plan.new_first,
-            plan.sector_count(),
+            plan.new_last,
+            self.sector_size,
+            chunk_size,
+        )?;
+        copy_plan.save_atomic(&move_path)?;
+        move_plan::run_move_copy(
+            self.session.device_mut(),
+            &mut copy_plan,
+            &move_path,
+            &staging_path,
         )?;
 
         let sector_size = self.sector_size as u64;
@@ -412,28 +434,17 @@ impl<'a> DiskEngine<'a> {
             plan.new_first,
         )?;
 
-        let sector_count = plan.sector_count();
-        match &mut self.table {
-            TableModel::Gpt(model) => {
-                let entry = model.entries[plan.index]
-                    .as_mut()
-                    .expect("partition validated by plan_move");
-                entry.first_lba = plan.new_first;
-                entry.last_lba = plan.new_last;
-            }
-            TableModel::Mbr(model) => {
-                let entry = model.raw.entries[plan.index]
-                    .as_mut()
-                    .expect("partition validated by plan_move");
-                entry.start_lba = plan.new_first as u32;
-                entry.sector_count = sector_count as u32;
-            }
-        }
-
-        self.flush_table()
+        update_table_entry_after_move(
+            &mut self.table,
+            plan.index,
+            plan.new_first,
+            plan.new_last,
+        )?;
+        self.flush_table()?;
+        self.move_plan_journal = Some(journal_path);
+        Ok(())
     }
-
-    fn plan_move(&self, number: u32, delta_lbas: i128) -> Result<MovePlan> {
+    fn plan_move(&self, number: u32, delta_lbas: i128) -> Result<MovePlanLba> {
         let index = (number - 1) as usize;
 
         match &self.table {
@@ -472,7 +483,7 @@ impl<'a> DiskEngine<'a> {
                     }
                 }
 
-                Ok(MovePlan {
+                Ok(MovePlanLba {
                     index,
                     old_first,
                     old_last,
@@ -519,7 +530,7 @@ impl<'a> DiskEngine<'a> {
                     }
                 }
 
-                Ok(MovePlan {
+                Ok(MovePlanLba {
                     index,
                     old_first,
                     old_last,
@@ -538,10 +549,18 @@ impl<'a> DiskEngine<'a> {
 
     /// Flushes the device and removes the journal, making the changes permanent.
     pub fn commit(self) -> Result<()> {
-        self.session.commit()
+        let move_plan_journal = self.move_plan_journal.clone();
+        self.session.commit()?;
+        if let Some(journal_path) = move_plan_journal {
+            move_plan::remove_move_files(&journal_path);
+        }
+        Ok(())
     }
 
     /// Restores all journaled table sectors and discards the session.
+    ///
+    /// If a partition move completed its data copy, its redo plan is kept on
+    /// disk so a later recovery can finish the move safely.
     pub fn rollback(mut self) -> Result<()> {
         self.session.rollback()
     }
@@ -836,56 +855,78 @@ fn patch_moved_exfat(
     session.flush_device()?;
     Ok(())
 }
-fn copy_partition_data(
-    session: &mut WriteSession<'_>,
-    sector_size: u32,
-    old_first_lba: u64,
-    new_first_lba: u64,
-    sector_count: u64,
+
+fn update_table_entry_after_move(
+    table: &mut TableModel,
+    index: usize,
+    new_first: u64,
+    new_last: u64,
 ) -> Result<()> {
-    if old_first_lba == new_first_lba || sector_count == 0 {
-        return Ok(());
-    }
-
-    let ss = sector_size as u64;
-    let old_offset = old_first_lba
-        .checked_mul(ss)
-        .ok_or_else(|| Error::Operation("source offset overflow".into()))?;
-    let new_offset = new_first_lba
-        .checked_mul(ss)
-        .ok_or_else(|| Error::Operation("destination offset overflow".into()))?;
-    let size_bytes = sector_count
-        .checked_mul(ss)
-        .ok_or_else(|| Error::Operation("partition size overflow".into()))?;
-
-    let chunk_size = (COPY_CHUNK_BYTES / sector_size as usize).max(1) * sector_size as usize;
-    let mut buffer = vec![0u8; chunk_size];
-
-    if new_offset > old_offset {
-        // Moving toward the end: copy backwards so source sectors are read
-        // before they can be overwritten by the shifted destination.
-        let mut remaining = size_bytes;
-        while remaining > 0 {
-            let chunk = remaining.min(chunk_size as u64) as usize;
-            let src = old_offset + remaining - chunk as u64;
-            let dst = new_offset + remaining - chunk as u64;
-            session.read_at(src, &mut buffer[..chunk])?;
-            session.write_raw(dst, &buffer[..chunk])?;
-            remaining -= chunk as u64;
+    match table {
+        TableModel::Gpt(model) => {
+            let entry = model
+                .entries
+                .get_mut(index)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| {
+                    Error::Operation(format!("partition slot {} no longer exists", index + 1))
+                })?;
+            entry.first_lba = new_first;
+            entry.last_lba = new_last;
         }
-    } else {
-        // Moving toward the start: copy forwards.
-        let mut copied = 0u64;
-        while copied < size_bytes {
-            let chunk = (size_bytes - copied).min(chunk_size as u64) as usize;
-            let src = old_offset + copied;
-            let dst = new_offset + copied;
-            session.read_at(src, &mut buffer[..chunk])?;
-            session.write_raw(dst, &buffer[..chunk])?;
-            copied += chunk as u64;
+        TableModel::Mbr(model) => {
+            let entry = model
+                .raw
+                .entries
+                .get_mut(index)
+                .and_then(Option::as_mut)
+                .ok_or_else(|| {
+                    Error::Operation(format!("partition slot {} no longer exists", index + 1))
+                })?;
+            let start_lba = u32::try_from(new_first)
+                .map_err(|_| Error::Operation("moved MBR partition LBA is out of range".into()))?;
+            let sector_count = u32::try_from(new_last - new_first + 1)
+                .map_err(|_| Error::Operation("moved MBR partition size is out of range".into()))?;
+            entry.start_lba = start_lba;
+            entry.sector_count = sector_count;
         }
     }
-
-    session.flush_device()?;
     Ok(())
+}
+
+/// Completes an interrupted partition move whose redo plan is still on disk.
+///
+/// Callers must replay the pending table journal (`recover_journal`) first.
+/// Returns `true` when a pending move plan was found and completed.
+pub fn recover_move_plan(
+    device: &mut dyn BlockDevice,
+    journal_path: &Path,
+) -> Result<bool> {
+    let (move_path, staging_path) = move_plan::move_paths(journal_path);
+    if !move_path.exists() {
+        return Ok(false);
+    }
+    let mut plan = MovePlan::load(&move_path)?;
+    if plan.next_chunk < plan.total_chunks {
+        move_plan::run_move_copy(device, &mut plan, &move_path, &staging_path)?;
+    }
+
+    let mut engine = DiskEngine::open(device, Some(journal_path.to_path_buf()))?;
+    patch_moved_filesystem_boot_sectors(
+        &mut engine.session,
+        plan.sector_size,
+        plan.new_offset(),
+        plan.size_bytes(),
+        plan.new_first,
+    )?;
+    update_table_entry_after_move(
+        &mut engine.table,
+        plan.partition_index as usize,
+        plan.new_first,
+        plan.new_last,
+    )?;
+    engine.flush_table()?;
+    engine.commit()?;
+    move_plan::remove_move_files(journal_path);
+    Ok(true)
 }

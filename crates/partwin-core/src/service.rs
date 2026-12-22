@@ -1,5 +1,5 @@
 use crate::block::BlockDevice;
-use crate::engine::{CreatePartitionOptions, DiskEngine};
+use crate::engine::{CreatePartitionOptions, DiskEngine, recover_move_plan};
 use crate::error::{Error, Result};
 use crate::fs::{self, FilesystemKind};
 use crate::journal::{
@@ -12,6 +12,7 @@ fn open_writable(disk_index: u32) -> Result<(PhysicalDiskDevice, std::path::Path
     let journal_path = default_journal_path(disk_index);
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     recover_journal(&mut device, &journal_path)?;
+    recover_move_plan(&mut device, &journal_path)?;
     Ok((device, journal_path))
 }
 
@@ -115,6 +116,7 @@ pub fn resize_physical_partition_with_options(
     new_size_bytes: u64,
     table_only: bool,
 ) -> Result<()> {
+    let _ = recover_disk_journal(disk_index)?;
     let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
     let device_sector_size = reader.sector_size();
     if new_size_bytes == 0 || !new_size_bytes.is_multiple_of(device_sector_size as u64) {
@@ -1396,7 +1398,9 @@ pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
     for (disk_index, path) in pending {
         let outcome = (|| -> Result<usize> {
             let mut device = PhysicalDiskDevice::open(disk_index)?;
-            recover_journal(&mut device, &path)
+            let records = recover_journal(&mut device, &path)?;
+            let moved = recover_move_plan(&mut device, &path)?;
+            Ok(records + usize::from(moved))
         })();
         match outcome {
             Ok(restored_records) => results.push(JournalRecovery {
@@ -1417,12 +1421,14 @@ pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
 /// Replays a pending journal for one specific disk, if any.
 pub fn recover_disk_journal(disk_index: u32) -> Result<usize> {
     let path = default_journal_path(disk_index);
-    if !path.exists() {
+    let (move_path, _) = crate::move_plan::move_paths(&path);
+    if !path.exists() && !move_path.exists() {
         return Ok(0);
     }
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     let restored = recover_journal(&mut device, &path)?;
+    let moved = recover_move_plan(&mut device, &path)?;
     device.release_volume_locks();
     let _ = device.update_properties();
-    Ok(restored)
+    Ok(restored + usize::from(moved))
 }

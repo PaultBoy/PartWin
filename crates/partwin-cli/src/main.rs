@@ -10,6 +10,7 @@ use partwin_core::service;
 use partwin_core::{
     BlockDevice, CreatePartitionOptions, DiskEngine, DiskInfo, Error, ImageDevice, PartitionInfo,
     PartitionTable, PhysicalDiskDevice, WriteSession, enumerate_disks, recover_journal,
+    recover_move_plan,
 };
 
 #[derive(Parser)]
@@ -278,6 +279,7 @@ fn format_image(
     scheme: &str,
 ) -> Result<(), String> {
     recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
+    recover_move_plan(device, &journal_path).map_err(|err| err.to_string())?;
     let sector_size = device.sector_size();
     let size_bytes = device.size_bytes();
     if size_bytes == 0 || !size_bytes.is_multiple_of(sector_size as u64) {
@@ -437,6 +439,7 @@ fn resize_image_partition(
     table_only: bool,
 ) -> Result<(), String> {
     recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
+    recover_move_plan(device, &journal_path).map_err(|err| err.to_string())?;
     let sector_size = device.sector_size();
     let table = TableModel::read_from(device).map_err(|err| err.to_string())?;
     let partition = table
@@ -512,6 +515,7 @@ fn run_engine_op<T>(
     operation: impl FnOnce(&mut DiskEngine<'_>) -> partwin_core::Result<T>,
 ) -> Result<T, String> {
     recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
+    recover_move_plan(device, &journal_path).map_err(|err| err.to_string())?;
     let mut engine =
         DiskEngine::open(device, Some(journal_path)).map_err(|err| err.to_string())?;
     let value = operation(&mut engine).map_err(|err| err.to_string())?;

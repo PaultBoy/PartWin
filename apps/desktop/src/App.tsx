@@ -149,7 +149,7 @@ function App() {
               .map((recovery) =>
                 recovery.error
                   ? `Disco ${recovery.diskIndex}: no se pudo recuperar el journal (${recovery.error})`
-                  : `Disco ${recovery.diskIndex}: journal recuperado (${recovery.restoredRecords} regiones restauradas)`,
+                  : `Disco ${recovery.diskIndex}: journal recuperado (${recovery.restoredRecords} pasos restaurados)`,
               )
               .join(" · "),
           );
