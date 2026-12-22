@@ -208,6 +208,126 @@ fn verify_exfat_region(region: &[u8], bps: usize) -> (ExfatBootSector, ExfatBoot
     (primary, backup)
 }
 
+/// FAT32 grow on a scratch VHD.
+#[test]
+#[ignore = "requires an elevated process and a scratch disk with a mounted FAT32 volume"]
+fn fat32_grow_on_physical_disk() {
+    let (disk, _volume_root, marker) = env_disk_and_root();
+    let expected = "partwin-fat32";
+    assert_eq!(marker_content(&marker).as_deref(), Some(expected));
+
+    let initial = read_state(disk);
+    assert_eq!(initial.sector_size, 512);
+    assert_eq!(fs::detect(&initial.boot), FilesystemKind::Fat);
+    let fat = fs::fat::parse_boot_sector(&initial.boot).unwrap();
+    assert_eq!(fat.fat_type, FatType::Fat32);
+    let initial_free = fat_fsinfo(disk, &initial, &fat);
+    let old_clusters = fat.cluster_count().unwrap();
+    println!(
+        "initial: size={} total_sectors={} clusters={} fsinfo={:?}",
+        initial.size,
+        fat.total_sectors(),
+        old_clusters,
+        initial_free
+    );
+
+    // Windows-formatted FAT32 leaves only a few unused FAT entries of slack;
+    // grow within that slack (64 extra 512-byte clusters).
+    let grow_to = initial.size + 32 * 1024;
+    let new_total_sectors = grow_to / fat.bytes_per_sector as u64;
+    let new_clusters = fat.cluster_count_for_total(new_total_sectors).unwrap();
+    assert!(new_clusters > old_clusters);
+    service::resize_physical_partition(disk, 1, grow_to).expect("grow FAT32 partition");
+
+    let after = read_state(disk);
+    assert_eq!(after.size, grow_to);
+    let fat_after = fs::fat::parse_boot_sector(&after.boot).unwrap();
+    assert_eq!(fat_after.total_sectors(), new_total_sectors);
+    assert_eq!(fat_after.cluster_count(), Some(new_clusters));
+    let backup_sector = fat_after.backup_boot_sector_sector().unwrap();
+    let backup_offset =
+        after.offset + backup_sector * fat_after.bytes_per_sector as u64;
+    let backup_boot = fs::fat::parse_boot_sector(&read_raw(disk, backup_offset, 512)).unwrap();
+    assert!(fs::fat::same_volume(&fat_after, &backup_boot));
+    assert_eq!(backup_boot.total_sectors(), new_total_sectors);
+
+    let after_free = fat_fsinfo(disk, &after, &fat_after).unwrap();
+    if let Some(before) = initial_free
+        && before.free_count != 0xFFFF_FFFF
+    {
+        assert_eq!(
+            after_free.free_count,
+            before.free_count + (new_clusters - old_clusters)
+        );
+    }
+    assert!(
+        wait_for_marker(&marker, expected),
+        "FAT32 volume/marker not accessible after grow"
+    );
+    println!(
+        "after grow: size={} total_sectors={} clusters={:?} fsinfo={:?}",
+        after.size,
+        fat_after.total_sectors(),
+        fat_after.cluster_count(),
+        after_free
+    );
+
+    // Growing beyond the capacity of the existing FAT must fail cleanly.
+    let oversized = service::resize_physical_partition(disk, 1, 96 * MIB);
+    assert!(oversized.is_err());
+    assert_eq!(read_state(disk).size, grow_to);
+}
+
+/// exFAT grow on a scratch VHD.
+#[test]
+#[ignore = "requires an elevated process and a scratch disk with a mounted exFAT volume"]
+fn exfat_grow_on_physical_disk() {
+    let (disk, _volume_root, marker) = env_disk_and_root();
+    let expected = "partwin-exfat";
+    assert_eq!(marker_content(&marker).as_deref(), Some(expected));
+
+    let initial = read_state(disk);
+    assert_eq!(initial.sector_size, 512);
+    assert_eq!(fs::detect(&initial.boot), FilesystemKind::ExFat);
+    let boot = fs::exfat::parse_boot_sector(&initial.boot).unwrap();
+    let bps = boot.bytes_per_sector() as usize;
+    assert_eq!(bps, 512);
+    println!(
+        "initial exfat: size={} volume_length={} cluster_count={}",
+        initial.size, boot.volume_length, boot.cluster_count
+    );
+
+    // Grow within the capacity of the existing FAT and allocation bitmap.
+    let grow_to = 68 * MIB;
+    let new_total_sectors = grow_to / bps as u64;
+    let new_cluster_count = boot
+        .cluster_count_for_volume_length(new_total_sectors)
+        .unwrap();
+    assert!(new_cluster_count > boot.cluster_count);
+    service::resize_physical_partition(disk, 1, grow_to).expect("grow exFAT partition");
+
+    let after = read_state(disk);
+    assert_eq!(after.size, grow_to);
+    let boot_after = fs::exfat::parse_boot_sector(&after.boot).unwrap();
+    assert_eq!(boot_after.volume_length, new_total_sectors);
+    assert_eq!(boot_after.cluster_count, new_cluster_count);
+    let region = exfat_region(disk, after.offset, bps);
+    let (primary, backup) = verify_exfat_region(&region, bps);
+    assert_eq!(primary.volume_length, new_total_sectors);
+    assert_eq!(backup.volume_length, new_total_sectors);
+    assert_eq!(primary.cluster_count, new_cluster_count);
+    assert_eq!(backup.cluster_count, new_cluster_count);
+
+    assert!(
+        wait_for_marker(&marker, expected),
+        "exFAT volume/marker not accessible after grow"
+    );
+    println!(
+        "after grow: size={} volume_length={} cluster_count={}",
+        after.size, primary.volume_length, primary.cluster_count
+    );
+}
+
 /// exFAT shrink on a scratch VHD.
 ///
 /// Run elevated with `PARTWIN_TEST_DISK` and `PARTWIN_TEST_VOLUME_ROOT`
@@ -270,11 +390,25 @@ fn exfat_shrink_on_physical_disk() {
         after_shrink.size, primary.volume_length, primary.cluster_count
     );
 
-    // Growing exFAT is not supported and must leave the table untouched.
-    let grow = service::resize_physical_partition(disk, 1, 64 * MIB);
-    assert!(grow.is_err());
-    let after_grow_attempt = read_state(disk);
-    assert_eq!(after_grow_attempt.size, shrink_to);
+    // Growing back to the original size is possible within the existing
+    // FAT/allocation bitmap capacity.
+    service::resize_physical_partition(disk, 1, 64 * MIB).expect("grow exFAT back to 64 MiB");
+    let after_regrow = read_state(disk);
+    assert_eq!(after_regrow.size, 64 * MIB);
+    let boot_regrown = fs::exfat::parse_boot_sector(&after_regrow.boot).unwrap();
+    assert_eq!(boot_regrown.volume_length, 64 * MIB / 512);
+    assert_eq!(boot_regrown.cluster_count, boot.cluster_count);
+    let region = exfat_region(disk, after_regrow.offset, bps);
+    verify_exfat_region(&region, bps);
+    assert!(
+        wait_for_marker(&marker, expected),
+        "exFAT volume/marker not accessible after growing back"
+    );
+
+    // Growing beyond the capacity of the existing FAT must fail cleanly.
+    let oversized = service::resize_physical_partition(disk, 1, 96 * MIB);
+    assert!(oversized.is_err());
+    assert_eq!(read_state(disk).size, 64 * MIB);
     assert!(
         wait_for_marker(&marker, expected),
         "exFAT volume/marker not accessible after rejected grow"

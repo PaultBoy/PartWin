@@ -379,6 +379,18 @@ pub fn update_fsinfo_after_shrink(
     Ok(())
 }
 
+/// Updates a FAT32 FSInfo sector after growing the volume by
+/// `added_clusters` free clusters.
+pub fn update_fsinfo_after_grow(sector: &mut [u8], added_clusters: u32) -> Result<()> {
+    let info = parse_fsinfo(sector)
+        .ok_or_else(|| Error::InvalidTable("invalid FAT32 FSInfo sector".into()))?;
+    if info.free_count != 0xFFFF_FFFF {
+        let new_free = info.free_count.saturating_add(added_clusters);
+        sector[488..492].copy_from_slice(&new_free.to_le_bytes());
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
