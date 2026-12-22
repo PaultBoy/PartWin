@@ -1,0 +1,26 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/partwin-core",
+    "crates/partwin-cli",
+    "apps/desktop/src-tauri",
+]
+default-members = ["crates/partwin-core", "crates/partwin-cli"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["PaultBoy"]
+
+[workspace.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
+] }
+crc32fast = "1"
+clap = { version = "4", features = ["derive"] }
+serde = { version = "1", features = ["derive"] }
