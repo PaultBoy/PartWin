@@ -4,6 +4,8 @@ use super::PartitionInfo;
 use crate::error::{Error, Result};
 
 pub const GPT_SIGNATURE: &[u8; 8] = b"EFI PART";
+pub const DEFAULT_ENTRY_COUNT: u32 = 128;
+pub const DEFAULT_ENTRY_SIZE: u32 = 128;
 const HEADER_MIN_SIZE: u32 = 92;
 const ENTRY_MIN_SIZE: u32 = 128;
 const MAX_ENTRIES: u32 = 4096;
@@ -24,6 +26,27 @@ pub struct GptHeader {
     pub partition_entry_array_crc32: u32,
 }
 
+/// A single GPT partition entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GptEntry {
+    pub type_guid: [u8; 16],
+    pub unique_guid: [u8; 16],
+    pub first_lba: u64,
+    pub last_lba: u64,
+    pub attributes: u64,
+    pub name: String,
+}
+
+impl GptEntry {
+    pub fn type_id(&self) -> String {
+        format_guid(&self.type_guid)
+    }
+
+    pub fn unique_id(&self) -> String {
+        format_guid(&self.unique_guid)
+    }
+}
+
 fn read_u32(bytes: &[u8], offset: usize) -> u32 {
     u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
 }
@@ -32,7 +55,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(bytes[offset..offset + 8].try_into().unwrap())
 }
 
-fn crc32(bytes: &[u8]) -> u32 {
+pub fn crc32(bytes: &[u8]) -> u32 {
     let mut hasher = Hasher::new();
     hasher.update(bytes);
     hasher.finalize()
@@ -117,12 +140,9 @@ pub fn entry_array_len(header: &GptHeader) -> Result<usize> {
     Ok(len)
 }
 
-/// Parses the partition entry array and returns the non-empty partitions.
-pub fn parse_entries(
-    header: &GptHeader,
-    entries: &[u8],
-    sector_size: u32,
-) -> Result<Vec<PartitionInfo>> {
+/// Parses the raw partition entry array, returning `(slot_index, entry)` for
+/// each non-empty entry after validating the array CRC32.
+pub fn parse_raw_entries(header: &GptHeader, entries: &[u8]) -> Result<Vec<(usize, GptEntry)>> {
     let expected = entry_array_len(header)?;
     let entries = entries
         .get(..expected)
@@ -137,16 +157,16 @@ pub fn parse_entries(
     }
 
     let entry_size = header.size_of_partition_entry as usize;
-    let mut partitions = Vec::new();
+    let mut result = Vec::new();
 
-    for (index, entry) in entries.chunks_exact(entry_size).enumerate() {
-        let type_guid: [u8; 16] = entry[0..16].try_into().unwrap();
+    for (index, raw) in entries.chunks_exact(entry_size).enumerate() {
+        let type_guid: [u8; 16] = raw[0..16].try_into().unwrap();
         if type_guid.iter().all(|&b| b == 0) {
             continue;
         }
 
-        let first_lba = read_u64(entry, 32);
-        let last_lba = read_u64(entry, 40);
+        let first_lba = read_u64(raw, 32);
+        let last_lba = read_u64(raw, 40);
         if last_lba < first_lba {
             return Err(Error::InvalidTable(format!(
                 "GPT entry {} has an inverted LBA range",
@@ -154,28 +174,57 @@ pub fn parse_entries(
             )));
         }
 
-        let sector_size = sector_size as u64;
-        let offset_bytes = first_lba
-            .checked_mul(sector_size)
-            .ok_or_else(|| Error::InvalidTable("partition offset overflow".into()))?;
-        let size_bytes = (last_lba - first_lba + 1)
-            .checked_mul(sector_size)
-            .ok_or_else(|| Error::InvalidTable("partition size overflow".into()))?;
-
-        let type_id = format_guid(&type_guid);
-        let type_name = gpt_type_name(&type_id).map(str::to_owned);
-        let unique_guid: [u8; 16] = entry[16..32].try_into().unwrap();
-        let raw_name: Vec<u16> = entry[56..128]
+        let name_bytes = &raw[56..128];
+        let raw_name: Vec<u16> = name_bytes
             .as_chunks::<2>()
             .0
             .iter()
             .map(|pair| u16::from_le_bytes(*pair))
             .take_while(|&unit| unit != 0)
             .collect();
-        let name = if raw_name.is_empty() {
+
+        result.push((
+            index,
+            GptEntry {
+                type_guid,
+                unique_guid: raw[16..32].try_into().unwrap(),
+                first_lba,
+                last_lba,
+                attributes: read_u64(raw, 48),
+                name: String::from_utf16_lossy(&raw_name),
+            },
+        ));
+    }
+
+    Ok(result)
+}
+
+/// Parses the partition entry array and returns normalized partitions.
+pub fn parse_entries(
+    header: &GptHeader,
+    entries: &[u8],
+    sector_size: u32,
+) -> Result<Vec<PartitionInfo>> {
+    let raw_entries = parse_raw_entries(header, entries)?;
+    let mut partitions = Vec::with_capacity(raw_entries.len());
+
+    for (index, entry) in raw_entries {
+        let sector_size = sector_size as u64;
+        let offset_bytes = entry
+            .first_lba
+            .checked_mul(sector_size)
+            .ok_or_else(|| Error::InvalidTable("partition offset overflow".into()))?;
+        let size_bytes = (entry.last_lba - entry.first_lba + 1)
+            .checked_mul(sector_size)
+            .ok_or_else(|| Error::InvalidTable("partition size overflow".into()))?;
+
+        let type_id = entry.type_id();
+        let type_name = gpt_type_name(&type_id).map(str::to_owned);
+        let unique_id = entry.unique_id();
+        let name = if entry.name.is_empty() {
             None
         } else {
-            Some(String::from_utf16_lossy(&raw_name))
+            Some(entry.name)
         };
 
         partitions.push(PartitionInfo {
@@ -185,12 +234,118 @@ pub fn parse_entries(
             type_id,
             type_name,
             name,
-            unique_id: Some(format_guid(&unique_guid)),
-            attributes: Some(read_u64(entry, 48)),
+            unique_id: Some(unique_id),
+            attributes: Some(entry.attributes),
         });
     }
 
     Ok(partitions)
+}
+
+/// Serializes a fixed-size array of GPT partition slots into the on-disk entry
+/// array layout.
+pub fn serialize_entries(entries: &[Option<GptEntry>], entry_size: u32) -> Result<Vec<u8>> {
+    if entry_size < ENTRY_MIN_SIZE || !entry_size.is_multiple_of(8) {
+        return Err(Error::InvalidTable(format!(
+            "invalid GPT entry size {entry_size}"
+        )));
+    }
+    if entries.len() > MAX_ENTRIES as usize {
+        return Err(Error::InvalidTable(format!(
+            "too many GPT entries: {}",
+            entries.len()
+        )));
+    }
+
+    let entry_size = entry_size as usize;
+    let total_len = entries
+        .len()
+        .checked_mul(entry_size)
+        .ok_or_else(|| Error::InvalidTable("GPT entry array size overflow".into()))?;
+    if total_len > MAX_ENTRY_ARRAY_BYTES {
+        return Err(Error::InvalidTable("GPT entry array is too large".into()));
+    }
+
+    let mut array = vec![0u8; total_len];
+    for (index, slot) in entries.iter().enumerate() {
+        let Some(entry) = slot else {
+            continue;
+        };
+        if entry.last_lba < entry.first_lba {
+            return Err(Error::InvalidTable(format!(
+                "GPT entry {} has an inverted LBA range",
+                index + 1
+            )));
+        }
+        if entry.type_guid.iter().all(|&b| b == 0) {
+            return Err(Error::InvalidTable(format!(
+                "GPT entry {} has an empty type GUID",
+                index + 1
+            )));
+        }
+
+        let raw = &mut array[index * entry_size..(index + 1) * entry_size];
+        raw[0..16].copy_from_slice(&entry.type_guid);
+        raw[16..32].copy_from_slice(&entry.unique_guid);
+        raw[32..40].copy_from_slice(&entry.first_lba.to_le_bytes());
+        raw[40..48].copy_from_slice(&entry.last_lba.to_le_bytes());
+        raw[48..56].copy_from_slice(&entry.attributes.to_le_bytes());
+        for (i, unit) in entry.name.encode_utf16().take(36).enumerate() {
+            raw[56 + i * 2..58 + i * 2].copy_from_slice(&unit.to_le_bytes());
+        }
+    }
+
+    Ok(array)
+}
+
+/// Builds a sector-sized GPT header with a valid header CRC32.
+#[allow(clippy::too_many_arguments)]
+pub fn build_header_sector(
+    sector_size: usize,
+    revision: u32,
+    header_size: u32,
+    current_lba: u64,
+    backup_lba: u64,
+    first_usable_lba: u64,
+    last_usable_lba: u64,
+    disk_guid: [u8; 16],
+    partition_entry_lba: u64,
+    num_partition_entries: u32,
+    size_of_partition_entry: u32,
+    partition_entry_array_crc32: u32,
+) -> Result<Vec<u8>> {
+    if sector_size < 512 {
+        return Err(Error::InvalidTable("GPT sector is too small".into()));
+    }
+    if !(HEADER_MIN_SIZE..=sector_size as u32).contains(&header_size) {
+        return Err(Error::InvalidTable(format!(
+            "invalid GPT header size {header_size}"
+        )));
+    }
+
+    let mut sector = vec![0u8; sector_size];
+    sector[..8].copy_from_slice(GPT_SIGNATURE);
+    sector[8..12].copy_from_slice(&revision.to_le_bytes());
+    sector[12..16].copy_from_slice(&header_size.to_le_bytes());
+    // Bytes 16..20 (header CRC32) and 20..24 (reserved) stay zero for now.
+    sector[24..32].copy_from_slice(&current_lba.to_le_bytes());
+    sector[32..40].copy_from_slice(&backup_lba.to_le_bytes());
+    sector[40..48].copy_from_slice(&first_usable_lba.to_le_bytes());
+    sector[48..56].copy_from_slice(&last_usable_lba.to_le_bytes());
+    sector[56..72].copy_from_slice(&disk_guid);
+    sector[72..80].copy_from_slice(&partition_entry_lba.to_le_bytes());
+    sector[80..84].copy_from_slice(&num_partition_entries.to_le_bytes());
+    sector[84..88].copy_from_slice(&size_of_partition_entry.to_le_bytes());
+    sector[88..92].copy_from_slice(&partition_entry_array_crc32.to_le_bytes());
+
+    let mut hasher = Hasher::new();
+    hasher.update(&sector[..16]);
+    hasher.update(&[0u8; 4]);
+    hasher.update(&sector[20..header_size as usize]);
+    let header_crc = hasher.finalize();
+    sector[16..20].copy_from_slice(&header_crc.to_le_bytes());
+
+    Ok(sector)
 }
 
 /// Formats a 16-byte GUID stored in mixed-endian Windows layout.
@@ -202,6 +357,24 @@ pub fn format_guid(bytes: &[u8; 16]) -> String {
         "{data1:08X}-{data2:04X}-{data3:04X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
         bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
     )
+}
+
+/// Parses a canonical GUID string into the 16-byte mixed-endian layout.
+pub fn parse_guid(text: &str) -> Option<[u8; 16]> {
+    let trimmed = text.trim().trim_start_matches('{').trim_end_matches('}');
+    let hex: Vec<u8> = trimmed.bytes().filter(|&b| b != b'-').collect();
+    if hex.len() != 32 {
+        return None;
+    }
+    let mut raw = [0u8; 16];
+    for (i, byte) in raw.iter_mut().enumerate() {
+        let pair = std::str::from_utf8(&hex[i * 2..i * 2 + 2]).ok()?;
+        *byte = u8::from_str_radix(pair, 16).ok()?;
+    }
+    Some([
+        raw[3], raw[2], raw[1], raw[0], raw[5], raw[4], raw[7], raw[6], raw[8], raw[9], raw[10],
+        raw[11], raw[12], raw[13], raw[14], raw[15],
+    ])
 }
 
 fn gpt_type_name(guid: &str) -> Option<&'static str> {
@@ -341,5 +514,51 @@ mod tests {
         let header = parse_header(&sector).unwrap();
         array[100] ^= 0x01;
         assert!(parse_entries(&header, &array, 512).is_err());
+    }
+
+    #[test]
+    fn serializes_and_reparses_entries() {
+        let entries = vec![
+            Some(GptEntry {
+                type_guid: guid_bytes("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"),
+                unique_guid: guid_bytes("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"),
+                first_lba: 2048,
+                last_lba: 4095,
+                attributes: 1,
+                name: "Datos".to_string(),
+            }),
+            None,
+        ];
+        let array = serialize_entries(&entries, 128).unwrap();
+        let (mut sector, _) = build_table(128, &[entry(
+            "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7",
+            2048,
+            4095,
+            "",
+        )]);
+        // Patch the test header so its entry count/CRC matches the serialized array.
+        sector[80..84].copy_from_slice(&2u32.to_le_bytes());
+        sector[88..92].copy_from_slice(&crc32(&array).to_le_bytes());
+        let mut hasher = Hasher::new();
+        hasher.update(&sector[..16]);
+        hasher.update(&[0u8; 4]);
+        hasher.update(&sector[20..92]);
+        let header_crc = hasher.finalize();
+        sector[16..20].copy_from_slice(&header_crc.to_le_bytes());
+
+        let header = parse_header(&sector).unwrap();
+        let parsed = parse_raw_entries(&header, &array).unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].0, 0);
+        assert_eq!(parsed[0].1, entries[0].clone().unwrap());
+    }
+
+    #[test]
+    fn guid_roundtrip() {
+        let text = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+        let bytes = parse_guid(text).unwrap();
+        assert_eq!(bytes, guid_bytes(text));
+        assert_eq!(format_guid(&bytes), text);
+        assert!(parse_guid("not-a-guid").is_none());
     }
 }

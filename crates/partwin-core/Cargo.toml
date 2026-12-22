@@ -8,3 +8,4 @@ authors.workspace = true
 [dependencies]
 windows-sys.workspace = true
 crc32fast.workspace = true
+uuid.workspace = true

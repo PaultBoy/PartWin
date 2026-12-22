@@ -22,5 +22,6 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Ioctl",
 ] }
 crc32fast = "1"
+uuid = { version = "1", features = ["v4"] }
 clap = { version = "4", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }

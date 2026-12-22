@@ -5,33 +5,142 @@ const MBR_PARTITION_ENTRIES_OFFSET: usize = 446;
 const MBR_PARTITION_ENTRY_SIZE: usize = 16;
 const MBR_PARTITION_ENTRY_COUNT: usize = 4;
 
+/// A classic MBR primary partition entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MbrEntry {
+    pub boot_indicator: u8,
+    pub chs_start: [u8; 3],
+    pub partition_type: u8,
+    pub chs_end: [u8; 3],
+    pub start_lba: u32,
+    pub sector_count: u32,
+}
+
+impl MbrEntry {
+    /// Creates an LBA-addressed entry (CHS fields set to the conventional
+    /// "use LBA" sentinel).
+    pub fn new_lba(partition_type: u8, start_lba: u32, sector_count: u32) -> Self {
+        Self {
+            boot_indicator: 0,
+            chs_start: [0xFE, 0xFF, 0xFF],
+            partition_type,
+            chs_end: [0xFE, 0xFF, 0xFF],
+            start_lba,
+            sector_count,
+        }
+    }
+}
+
+/// Raw, writable view of an MBR sector.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MbrRaw {
+    pub boot_code: [u8; 440],
+    pub disk_signature: u32,
+    pub entries: [Option<MbrEntry>; MBR_PARTITION_ENTRY_COUNT],
+}
+
 /// Parses the MBR at LBA 0. Returns `None` if the boot signature is missing.
-pub fn parse_sector(sector: &[u8], sector_size: u32) -> Option<MbrTable> {
+pub fn parse_raw(sector: &[u8]) -> Option<MbrRaw> {
     if sector.len() < 512 || sector[510..512] != MBR_SIGNATURE {
         return None;
     }
 
+    let mut boot_code = [0u8; 440];
+    boot_code.copy_from_slice(&sector[..440]);
     let disk_signature = u32::from_le_bytes(sector[440..444].try_into().unwrap());
-    let mut partitions = Vec::new();
-    let sector_size = sector_size as u64;
 
-    for index in 0..MBR_PARTITION_ENTRY_COUNT {
+    let mut entries: [Option<MbrEntry>; MBR_PARTITION_ENTRY_COUNT] = [None; MBR_PARTITION_ENTRY_COUNT];
+    for (index, slot) in entries.iter_mut().enumerate() {
         let offset = MBR_PARTITION_ENTRIES_OFFSET + index * MBR_PARTITION_ENTRY_SIZE;
-        let entry = &sector[offset..offset + MBR_PARTITION_ENTRY_SIZE];
-        let partition_type = entry[4];
-        let start_lba = u32::from_le_bytes(entry[8..12].try_into().unwrap());
-        let sector_count = u32::from_le_bytes(entry[12..16].try_into().unwrap());
-
+        let raw = &sector[offset..offset + MBR_PARTITION_ENTRY_SIZE];
+        let partition_type = raw[4];
+        let sector_count = u32::from_le_bytes(raw[12..16].try_into().unwrap());
         if partition_type == 0 || sector_count == 0 {
             continue;
         }
 
+        *slot = Some(MbrEntry {
+            boot_indicator: raw[0],
+            chs_start: raw[1..4].try_into().unwrap(),
+            partition_type,
+            chs_end: raw[5..8].try_into().unwrap(),
+            start_lba: u32::from_le_bytes(raw[8..12].try_into().unwrap()),
+            sector_count,
+        });
+    }
+
+    Some(MbrRaw {
+        boot_code,
+        disk_signature,
+        entries,
+    })
+}
+
+/// Serializes an MBR into a full sector of `sector_size` bytes.
+pub fn serialize(raw: &MbrRaw, sector_size: usize) -> Vec<u8> {
+    let mut sector = vec![0u8; sector_size.max(512)];
+    sector[..440].copy_from_slice(&raw.boot_code);
+    sector[440..444].copy_from_slice(&raw.disk_signature.to_le_bytes());
+
+    for (index, slot) in raw.entries.iter().enumerate() {
+        let Some(entry) = slot else {
+            continue;
+        };
+        let offset = MBR_PARTITION_ENTRIES_OFFSET + index * MBR_PARTITION_ENTRY_SIZE;
+        let out = &mut sector[offset..offset + MBR_PARTITION_ENTRY_SIZE];
+        out[0] = entry.boot_indicator;
+        out[1..4].copy_from_slice(&entry.chs_start);
+        out[4] = entry.partition_type;
+        out[5..8].copy_from_slice(&entry.chs_end);
+        out[8..12].copy_from_slice(&entry.start_lba.to_le_bytes());
+        out[12..16].copy_from_slice(&entry.sector_count.to_le_bytes());
+    }
+
+    sector[510..512].copy_from_slice(&MBR_SIGNATURE);
+    sector
+}
+
+/// Builds a standard protective MBR used by GPT disks.
+pub fn protective_mbr(sector_size: usize, total_sectors: u64) -> Vec<u8> {
+    let count = total_sectors
+        .saturating_sub(1)
+        .min(u32::MAX as u64) as u32;
+    let raw = MbrRaw {
+        boot_code: [0u8; 440],
+        disk_signature: 0,
+        entries: [
+            Some(MbrEntry {
+                boot_indicator: 0,
+                chs_start: [0x00, 0x02, 0x00],
+                partition_type: 0xEE,
+                chs_end: [0xFF, 0xFF, 0xFF],
+                start_lba: 1,
+                sector_count: count,
+            }),
+            None,
+            None,
+            None,
+        ],
+    };
+    serialize(&raw, sector_size)
+}
+
+/// Parses the MBR at LBA 0 into normalized partitions.
+pub fn parse_sector(sector: &[u8], sector_size: u32) -> Option<MbrTable> {
+    let raw = parse_raw(sector)?;
+    let mut partitions = Vec::new();
+    let sector_size = sector_size as u64;
+
+    for (index, slot) in raw.entries.iter().enumerate() {
+        let Some(entry) = slot else {
+            continue;
+        };
         partitions.push(PartitionInfo {
             number: (index + 1) as u32,
-            offset_bytes: start_lba as u64 * sector_size,
-            size_bytes: sector_count as u64 * sector_size,
-            type_id: format!("0x{partition_type:02X}"),
-            type_name: type_name(partition_type).map(str::to_owned),
+            offset_bytes: entry.start_lba as u64 * sector_size,
+            size_bytes: entry.sector_count as u64 * sector_size,
+            type_id: format!("0x{:02X}", entry.partition_type),
+            type_name: type_name(entry.partition_type).map(str::to_owned),
             name: None,
             unique_id: None,
             attributes: None,
@@ -39,7 +148,7 @@ pub fn parse_sector(sector: &[u8], sector_size: u32) -> Option<MbrTable> {
     }
 
     Some(MbrTable {
-        disk_signature,
+        disk_signature: raw.disk_signature,
         partitions,
     })
 }
@@ -99,5 +208,33 @@ mod tests {
         let mut sector = build_mbr(&[(0x07, 2048, 100_000)]);
         sector[510] = 0;
         assert!(parse_sector(&sector, 512).is_none());
+    }
+
+    #[test]
+    fn roundtrips_through_serialize() {
+        let raw = MbrRaw {
+            boot_code: [0x90; 440],
+            disk_signature: 0xDEAD_BEEF,
+            entries: [
+                Some(MbrEntry::new_lba(0x07, 2048, 4096)),
+                None,
+                Some(MbrEntry::new_lba(0x83, 6144, 8192)),
+                None,
+            ],
+        };
+        let sector = serialize(&raw, 4096);
+        assert_eq!(sector.len(), 4096);
+        let parsed = parse_raw(&sector).unwrap();
+        assert_eq!(parsed, raw);
+    }
+
+    #[test]
+    fn protective_mbr_has_0xee_entry() {
+        let sector = protective_mbr(512, 1_000_000);
+        let raw = parse_raw(&sector).unwrap();
+        let entry = raw.entries[0].unwrap();
+        assert_eq!(entry.partition_type, 0xEE);
+        assert_eq!(entry.start_lba, 1);
+        assert_eq!(entry.sector_count, 999_999);
     }
 }

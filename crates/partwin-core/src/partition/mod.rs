@@ -1,5 +1,6 @@
 pub mod gpt;
 pub mod mbr;
+pub mod table;
 
 /// A partition entry normalized from any partition table format.
 #[derive(Debug, Clone, PartialEq, Eq)]

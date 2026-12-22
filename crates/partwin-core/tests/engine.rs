@@ -1,0 +1,427 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use partwin_core::partition::gpt::{self, GptEntry};
+use partwin_core::partition::table::TableModel;
+use partwin_core::{
+    BlockDevice, CreatePartitionOptions, DiskEngine, ImageDevice, WriteSession,
+};
+
+const SECTOR: u32 = 512;
+const MIB: u64 = 1024 * 1024;
+const IMAGE_SIZE: u64 = 64 * MIB;
+
+static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+struct TestPaths {
+    image: PathBuf,
+    journal: PathBuf,
+}
+
+fn test_paths(name: &str) -> TestPaths {
+    let dir = std::env::temp_dir().join("partwin-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let unique = format!(
+        "{name}-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    TestPaths {
+        image: dir.join(format!("{unique}.img")),
+        journal: dir.join(format!("{unique}.journal")),
+    }
+}
+
+fn new_image(paths: &TestPaths, size_bytes: u64) -> ImageDevice {
+    let _ = std::fs::remove_file(&paths.image);
+    ImageDevice::create(&paths.image, size_bytes, SECTOR).unwrap()
+}
+
+fn cleanup(paths: &TestPaths) {
+    let _ = std::fs::remove_file(&paths.image);
+    let _ = std::fs::remove_file(&paths.journal);
+}
+
+fn format_gpt(dev: &mut ImageDevice, paths: &TestPaths) {
+    let ss = dev.sector_size();
+    let total_sectors = dev.size_bytes() / ss as u64;
+    let table = TableModel::format_gpt(dev.size_bytes(), ss).unwrap();
+    let mut session = WriteSession::begin(dev, Some(paths.journal.clone())).unwrap();
+    table.validate(total_sectors, ss).unwrap();
+    table.write(&mut session, total_sectors, ss).unwrap();
+    session.commit().unwrap();
+}
+
+fn format_mbr(dev: &mut ImageDevice, paths: &TestPaths) {
+    let ss = dev.sector_size();
+    let total_sectors = dev.size_bytes() / ss as u64;
+    let table = TableModel::format_mbr();
+    let mut session = WriteSession::begin(dev, Some(paths.journal.clone())).unwrap();
+    table.validate(total_sectors, ss).unwrap();
+    table.write(&mut session, total_sectors, ss).unwrap();
+    session.commit().unwrap();
+}
+
+fn backup_gpt_entries(dev: &mut ImageDevice) -> Vec<(usize, GptEntry)> {
+    let ss = dev.sector_size();
+    let total_sectors = dev.size_bytes() / ss as u64;
+    let mut header_sector = vec![0u8; ss as usize];
+    dev.read_at((total_sectors - 1) * ss as u64, &mut header_sector)
+        .unwrap();
+    let header = gpt::parse_header(&header_sector).unwrap();
+    assert_eq!(header.current_lba, total_sectors - 1);
+    assert_eq!(header.backup_lba, 1);
+
+    let array_len = gpt::entry_array_len(&header).unwrap();
+    let mut array = vec![0u8; array_len];
+    dev.read_at(header.partition_entry_lba * ss as u64, &mut array)
+        .unwrap();
+    gpt::parse_raw_entries(&header, &array).unwrap()
+}
+
+fn pattern_sector(lba: u64, out: &mut [u8]) {
+    for (i, byte) in out.iter_mut().enumerate() {
+        *byte = ((lba as u32).wrapping_mul(31)
+            ^ (i as u32).wrapping_mul(17)
+            ^ 0x5A) as u8;
+    }
+    out[..8].copy_from_slice(&lba.to_le_bytes());
+}
+
+fn write_pattern(dev: &mut ImageDevice, start_lba: u64, sectors: u64) {
+    let ss = dev.sector_size() as usize;
+    let chunk_sectors = 256u64;
+    let mut buffer = vec![0u8; chunk_sectors as usize * ss];
+    let mut done = 0u64;
+    while done < sectors {
+        let count = (sectors - done).min(chunk_sectors);
+        for i in 0..count {
+            let lba = start_lba + done + i;
+            pattern_sector(
+                lba,
+                &mut buffer[i as usize * ss..(i as usize + 1) * ss],
+            );
+        }
+        dev.write_at((start_lba + done) * ss as u64, &buffer[..count as usize * ss])
+            .unwrap();
+        done += count;
+    }
+    dev.flush().unwrap();
+}
+
+fn assert_pattern(dev: &mut ImageDevice, start_lba: u64, origin_lba: u64, sectors: u64) {
+    let ss = dev.sector_size() as usize;
+    let chunk_sectors = 256u64;
+    let mut buffer = vec![0u8; chunk_sectors as usize * ss];
+    let mut expected = vec![0u8; ss];
+    let mut done = 0u64;
+    while done < sectors {
+        let count = (sectors - done).min(chunk_sectors);
+        dev.read_at((start_lba + done) * ss as u64, &mut buffer[..count as usize * ss])
+            .unwrap();
+        for i in 0..count {
+            let lba = start_lba + done + i;
+            pattern_sector(origin_lba + done + i, &mut expected);
+            assert_eq!(
+                &buffer[i as usize * ss..(i as usize + 1) * ss],
+                &expected[..],
+                "mismatch at sector {lba}"
+            );
+        }
+        done += count;
+    }
+}
+
+#[test]
+fn gpt_create_delete_and_rollback() {
+    let paths = test_paths("gpt-basic");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    assert!(backup_gpt_entries(&mut dev).is_empty());
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let first = engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("Datos"))
+            .unwrap();
+        assert_eq!(first, 1);
+        let second = engine
+            .create_partition(&CreatePartitionOptions::new(8 * MIB).with_name("Fotos"))
+            .unwrap();
+        assert_eq!(second, 2);
+        engine.commit().unwrap();
+    }
+    assert!(!paths.journal.exists());
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let partitions = engine.table.partitions(SECTOR);
+        assert_eq!(partitions.len(), 2);
+        assert_eq!(partitions[0].name.as_deref(), Some("Datos"));
+        assert_eq!(partitions[0].offset_bytes, MIB);
+        assert_eq!(partitions[0].size_bytes, 4 * MIB);
+        assert_eq!(partitions[1].name.as_deref(), Some("Fotos"));
+        assert_eq!(partitions[1].offset_bytes, 5 * MIB);
+        assert_eq!(partitions[1].size_bytes, 8 * MIB);
+
+        // Deleting partition 1 leaves partition 2 intact.
+        engine.delete_partition(1).unwrap();
+        engine.commit().unwrap();
+    }
+
+    let backup = backup_gpt_entries(&mut dev);
+    assert_eq!(backup.len(), 1);
+    assert_eq!(backup[0].0, 1);
+    assert_eq!(backup[0].1.name, "Fotos");
+
+    // Rollback restores a deleted partition.
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        assert_eq!(engine.table.partitions(SECTOR).len(), 1);
+        engine.delete_partition(2).unwrap();
+        assert_eq!(engine.table.partitions(SECTOR).len(), 0);
+        engine.rollback().unwrap();
+    }
+    {
+        let engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let partitions = engine.table.partitions(SECTOR);
+        assert_eq!(partitions.len(), 1);
+        assert_eq!(partitions[0].number, 2);
+        assert_eq!(partitions[0].name.as_deref(), Some("Fotos"));
+        engine.rollback().unwrap();
+    }
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn gpt_move_partition_overlapping_and_verify_backup() {
+    let paths = test_paths("gpt-move");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+
+    let partition_lbas = 4 * 1024 * 1024 / SECTOR as u64; // 4 MiB in 512-byte sectors
+    let initial_lba;
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let number = engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("Mover"))
+            .unwrap();
+        assert_eq!(number, 1);
+        let entry = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].clone().unwrap(),
+            _ => panic!("expected GPT"),
+        };
+        initial_lba = entry.first_lba;
+        assert_eq!(entry.first_lba, 2048);
+        engine.commit().unwrap();
+    }
+
+    write_pattern(&mut dev, initial_lba, partition_lbas);
+
+    // Move right by 1 MiB: destination overlaps 3 MiB of the source.
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(1, MIB as i64).unwrap();
+        engine.commit().unwrap();
+    }
+    let after_right = initial_lba + 2048;
+    assert_pattern(&mut dev, after_right, initial_lba, partition_lbas);
+    let entry = &backup_gpt_entries(&mut dev)[0].1;
+    assert_eq!(entry.first_lba, after_right);
+    assert_eq!(entry.last_lba, after_right + partition_lbas - 1);
+    assert_eq!(entry.name, "Mover");
+
+    // Move left by 1 MiB: destination overlaps 3 MiB of the source.
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(1, -(MIB as i64)).unwrap();
+        engine.commit().unwrap();
+    }
+    let after_left = initial_lba;
+    assert_pattern(&mut dev, after_left, initial_lba, partition_lbas);
+    let entry = &backup_gpt_entries(&mut dev)[0].1;
+    assert_eq!(entry.first_lba, after_left);
+    assert_eq!(entry.last_lba, after_left + partition_lbas - 1);
+    assert_eq!(entry.name, "Mover");
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn gpt_resize_and_overlap_rejections() {
+    let paths = test_paths("gpt-resize");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        assert_eq!(
+            engine
+                .create_partition(&CreatePartitionOptions::new(4 * MIB))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            engine
+                .create_partition(&CreatePartitionOptions::new(4 * MIB))
+                .unwrap(),
+            2
+        );
+
+        // Growing partition 1 into partition 2 must fail.
+        assert!(engine.resize_partition(1, 8 * MIB).is_err());
+
+        // Shrinking frees 2 MiB, then growing back succeeds.
+        engine.resize_partition(1, 2 * MIB).unwrap();
+        engine.resize_partition(1, 4 * MIB).unwrap();
+
+        // Moving partition 1 toward partition 2 must fail.
+        assert!(engine.move_partition(1, MIB as i64).is_err());
+        // Moving beyond the start of the usable area must fail.
+        assert!(engine.move_partition(1, -(2 * MIB as i64)).is_err());
+
+        // Resizing to an unaligned size must fail.
+        assert!(engine.resize_partition(1, MIB + 1).is_err());
+
+        engine.commit().unwrap();
+    }
+
+    {
+        let engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let partitions = engine.table.partitions(SECTOR);
+        assert_eq!(partitions[0].size_bytes, 4 * MIB);
+        assert_eq!(partitions[1].offset_bytes, 5 * MIB);
+        engine.rollback().unwrap();
+    }
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn mbr_create_move_resize_delete() {
+    let paths = test_paths("mbr-ops");
+    let mut dev = new_image(&paths, 32 * MIB);
+    format_mbr(&mut dev, &paths);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        assert_eq!(
+            engine
+                .create_partition(&CreatePartitionOptions::new(4 * MIB))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            engine
+                .create_partition(&CreatePartitionOptions::new(4 * MIB).with_mbr_type(0x83))
+                .unwrap(),
+            2
+        );
+        engine.commit().unwrap();
+    }
+
+    // Write data to the second partition and move it right by 1 MiB (overlap).
+    let second_lba = 5 * 1024 * 1024 / SECTOR as u64;
+    let second_lbas = 4 * 1024 * 1024 / SECTOR as u64;
+    write_pattern(&mut dev, second_lba, second_lbas);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(2, MIB as i64).unwrap();
+        engine.commit().unwrap();
+    }
+    let moved_lba = second_lba + 2048;
+    assert_pattern(&mut dev, moved_lba, second_lba, second_lbas);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let partitions = engine.table.partitions(SECTOR);
+        assert_eq!(partitions[1].offset_bytes, moved_lba * SECTOR as u64);
+        assert_eq!(partitions[1].size_bytes, 4 * MIB);
+        assert_eq!(partitions[1].type_id, "0x83");
+
+        // Grow partition 2 to 8 MiB, then shrink it to 2 MiB.
+        engine.resize_partition(2, 8 * MIB).unwrap();
+        assert_eq!(engine.table.partitions(SECTOR)[1].size_bytes, 8 * MIB);
+        engine.resize_partition(2, 2 * MIB).unwrap();
+        assert_eq!(engine.table.partitions(SECTOR)[1].size_bytes, 2 * MIB);
+
+        // Delete partition 1 and recreate it: slot 1 is reused.
+        engine.delete_partition(1).unwrap();
+        assert_eq!(
+            engine
+                .create_partition(&CreatePartitionOptions::new(2 * MIB))
+                .unwrap(),
+            1
+        );
+        engine.commit().unwrap();
+    }
+
+    // Verify the on-disk MBR directly.
+    let mut sector = vec![0u8; SECTOR as usize];
+    dev.read_at(0, &mut sector).unwrap();
+    let raw = partwin_core::partition::mbr::parse_raw(&sector).unwrap();
+    assert_eq!(raw.entries[0].unwrap().partition_type, 0x07);
+    assert_eq!(raw.entries[0].unwrap().start_lba, 2048);
+    assert_eq!(raw.entries[0].unwrap().sector_count, 4096);
+    assert_eq!(raw.entries[1].unwrap().partition_type, 0x83);
+    assert_eq!(raw.entries[1].unwrap().start_lba, moved_lba as u32);
+    assert_eq!(raw.entries[1].unwrap().sector_count, 4096);
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn rejects_no_space_and_reserved_mbr_disks() {
+    let paths = test_paths("errors");
+    let mut dev = new_image(&paths, 8 * MIB);
+    format_gpt(&mut dev, &paths);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        // The usable area cannot fit a 64 MiB partition.
+        assert!(
+            engine
+                .create_partition(&CreatePartitionOptions::new(64 * MIB))
+                .is_err()
+        );
+        // A non-sector-aligned size must be rejected.
+        assert!(
+            engine
+                .create_partition(&CreatePartitionOptions::new(MIB + 1))
+                .is_err()
+        );
+        engine.commit().unwrap();
+    }
+
+    drop(dev);
+    cleanup(&paths);
+
+    // Extended MBR partitions are rejected rather than corrupted.
+    let paths = test_paths("mbr-extended");
+    let mut dev = new_image(&paths, 32 * MIB);
+    let mut raw = partwin_core::partition::mbr::MbrRaw {
+        boot_code: [0u8; 440],
+        disk_signature: 0x11223344,
+        entries: [None; 4],
+    };
+    raw.entries[0] = Some(partwin_core::partition::mbr::MbrEntry::new_lba(
+        0x0F, 2048, 4096,
+    ));
+    let sector = partwin_core::partition::mbr::serialize(&raw, SECTOR as usize);
+    dev.write_at(0, &sector).unwrap();
+    dev.flush().unwrap();
+
+    let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+    let result = engine.create_partition(&CreatePartitionOptions::new(MIB));
+    assert!(result.is_err());
+    engine.rollback().unwrap();
+
+    drop(dev);
+    cleanup(&paths);
+}

@@ -5,6 +5,7 @@ use std::io;
 pub enum Error {
     Io(io::Error),
     InvalidTable(String),
+    Operation(String),
     Unsupported(String),
 }
 
@@ -13,6 +14,7 @@ impl fmt::Display for Error {
         match self {
             Error::Io(err) => write!(f, "I/O error: {err}"),
             Error::InvalidTable(msg) => write!(f, "invalid partition table: {msg}"),
+            Error::Operation(msg) => write!(f, "operation failed: {msg}"),
             Error::Unsupported(msg) => write!(f, "unsupported: {msg}"),
         }
     }
