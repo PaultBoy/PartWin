@@ -338,7 +338,7 @@ fn resize_image_partition(
     let kind = fs::detect(&boot);
     if kind != FilesystemKind::Raw {
         return Err(format!(
-            "redimensionar una partición con {} en una imagen todavía no está soportado; solo se pueden redimensionar particiones sin sistema de archivos o discos físicos (NTFS o reducción de FAT16/FAT32)",
+            "redimensionar una partición con {} en una imagen todavía no está soportado; solo se pueden redimensionar particiones sin sistema de archivos o discos físicos (NTFS, reducción de FAT16/FAT32 y exFAT)",
             kind.label()
         ));
     }

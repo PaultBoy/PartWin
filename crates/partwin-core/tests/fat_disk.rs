@@ -208,6 +208,79 @@ fn verify_exfat_region(region: &[u8], bps: usize) -> (ExfatBootSector, ExfatBoot
     (primary, backup)
 }
 
+/// exFAT shrink on a scratch VHD.
+///
+/// Run elevated with `PARTWIN_TEST_DISK` and `PARTWIN_TEST_VOLUME_ROOT`
+/// pointing to a mounted exFAT volume on that scratch disk containing
+/// `partwin-fs-marker.txt` with content `partwin-exfat`.
+#[test]
+#[ignore = "requires an elevated process and a scratch disk with a mounted exFAT volume"]
+fn exfat_shrink_on_physical_disk() {
+    let (disk, _volume_root, marker) = env_disk_and_root();
+    let expected = "partwin-exfat";
+    assert_eq!(marker_content(&marker).as_deref(), Some(expected));
+
+    let initial = read_state(disk);
+    assert_eq!(initial.sector_size, 512);
+    assert_eq!(fs::detect(&initial.boot), FilesystemKind::ExFat);
+    let boot = fs::exfat::parse_boot_sector(&initial.boot).unwrap();
+    let bps = boot.bytes_per_sector() as usize;
+    assert_eq!(bps, 512);
+    println!(
+        "initial exfat: offset={} size={} volume_length={} cluster_count={} heap_offset={} spc={}",
+        initial.offset,
+        initial.size,
+        boot.volume_length,
+        boot.cluster_count,
+        boot.cluster_heap_offset,
+        boot.sectors_per_cluster()
+    );
+    let initial_region = exfat_region(disk, initial.offset, bps);
+    verify_exfat_region(&initial_region, bps);
+
+    let shrink_to = 48 * MIB;
+    let new_total_sectors = shrink_to / bps as u64;
+    let new_cluster_count = boot
+        .cluster_count_for_volume_length(new_total_sectors)
+        .unwrap();
+    assert!(new_cluster_count < boot.cluster_count);
+
+    service::resize_physical_partition(disk, 1, shrink_to).expect("shrink exFAT partition");
+    let after_shrink = read_state(disk);
+    assert_eq!(after_shrink.size, shrink_to);
+    assert_eq!(after_shrink.offset, initial.offset);
+    let boot_after = fs::exfat::parse_boot_sector(&after_shrink.boot).unwrap();
+    assert_eq!(boot_after.volume_length, new_total_sectors);
+    assert_eq!(boot_after.cluster_count, new_cluster_count);
+    assert_eq!(boot_after.volume_serial, boot.volume_serial);
+
+    let region = exfat_region(disk, after_shrink.offset, bps);
+    let (primary, backup) = verify_exfat_region(&region, bps);
+    assert_eq!(primary.volume_length, new_total_sectors);
+    assert_eq!(backup.volume_length, new_total_sectors);
+    assert_eq!(primary.cluster_count, new_cluster_count);
+    assert_eq!(backup.cluster_count, new_cluster_count);
+
+    assert!(
+        wait_for_marker(&marker, expected),
+        "exFAT volume/marker not accessible after shrink"
+    );
+    println!(
+        "after shrink: size={} volume_length={} cluster_count={}",
+        after_shrink.size, primary.volume_length, primary.cluster_count
+    );
+
+    // Growing exFAT is not supported and must leave the table untouched.
+    let grow = service::resize_physical_partition(disk, 1, 64 * MIB);
+    assert!(grow.is_err());
+    let after_grow_attempt = read_state(disk);
+    assert_eq!(after_grow_attempt.size, shrink_to);
+    assert!(
+        wait_for_marker(&marker, expected),
+        "exFAT volume/marker not accessible after rejected grow"
+    );
+}
+
 /// exFAT move fixup on a scratch VHD.
 ///
 /// Run elevated with `PARTWIN_TEST_DISK` and `PARTWIN_TEST_VOLUME_ROOT`

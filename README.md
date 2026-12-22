@@ -18,8 +18,8 @@ Gestor de particiones para Windows escrito en Rust.
 - Capa de escritura sobre discos físicos (`PhysicalDiskDevice`): acceso raw con `FILE_FLAG_NO_BUFFERING`, bloqueo y desmontaje de los volúmenes del disco antes de escribir (`FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`) y liberación al cerrar. Los discos con volúmenes en uso o del sistema se rechazan de forma segura.
 - Motor de operaciones probado sobre imágenes de disco (`ImageDevice`) y sobre discos físicos virtuales (VHD): formateo GPT/MBR, creación, eliminación, redimensionado y movimiento de particiones, con journal de escritura y recuperación (`WriteSession`, `recover_journal`).
 - Operaciones expuestas en la CLI (`list`, `format`, `create`, `delete`, `resize`, `move`) y en la UI de escritorio (botones por disco y por partición con diálogo de confirmación).
-- Capa de sistemas de archivos: detección y parseo de NTFS, FAT12/FAT16/FAT32 y exFAT. Redimensionado online de NTFS mediante `FSCTL_SHRINK_VOLUME`, `FSCTL_EXTEND_VOLUME` e `IOCTL_DISK_GROW_PARTITION` (con compensación si falla la actualización de la tabla). Reducción de FAT16/FAT32 actualizando boot sector, boot sector de respaldo y FSInfo, tras verificar que los clusters finales estén libres. Al mover una partición se actualizan los metadatos que dependen de la posición: sectores ocultos en NTFS/FAT (primario y respaldo en FAT32) y `PartitionOffset` más checksums de ambas regiones de arranque en exFAT.
-- Pendiente: ampliar FAT16/FAT32 (requiere extender las tablas FAT), redimensionar exFAT y FAT12, mover archivos al final del volumen durante un shrink NTFS, conservación de la letra de unidad en movimientos de particiones MBR y recuperación redo para movimientos con solapamiento.
+- Capa de sistemas de archivos: detección y parseo de NTFS, FAT12/FAT16/FAT32 y exFAT. Redimensionado online de NTFS mediante `FSCTL_SHRINK_VOLUME`, `FSCTL_EXTEND_VOLUME` e `IOCTL_DISK_GROW_PARTITION` (con compensación si falla la actualización de la tabla). Reducción de FAT16/FAT32 (boot sector, boot sector de respaldo y FSInfo) y de exFAT (ambas regiones de arranque, checksums, ClusterCount/VolumeLength y `DataLength` de la allocation bitmap) tras verificar que los clusters finales estén libres. Al mover una partición se actualizan los metadatos que dependen de la posición: sectores ocultos en NTFS/FAT (primario y respaldo en FAT32) y `PartitionOffset` más checksums de ambas regiones de arranque en exFAT.
+- Pendiente: ampliar FAT16/FAT32/exFAT (requiere extender las tablas FAT/FAT32 o la FAT de exFAT y la allocation bitmap), redimensionar FAT12, mover archivos al final del volumen durante un shrink NTFS, conservación de la letra de unidad en movimientos de particiones MBR y recuperación redo para movimientos con solapamiento.
 
 ## Arquitectura
 
@@ -75,7 +75,7 @@ La lectura de discos físicos requiere ejecutar como administrador.
 
 Los tests `--ignored` de `tests/physical_disk.rs`, `tests/ntfs_disk.rs` y `tests/fat_disk.rs` requieren administrador y un disco scratch (por ejemplo un VHD) indicado por `PARTWIN_TEST_DISK`; son destructivos y no deben apuntarse a un disco con datos.
 
-El redimensionado NTFS requiere un volumen NTFS montado y accesible; el shrink solo procede si Windows puede reducir el sistema de archivos sin mover datos (si hay datos al final del volumen, se aborta sin cambios). El shrink FAT16/FAT32 requiere que todos los clusters recortados estén libres; ampliar FAT y redimensionar exFAT/FAT12 todavía no está soportado.
+El redimensionado NTFS requiere un volumen NTFS montado y accesible; el shrink solo procede si Windows puede reducir el sistema de archivos sin mover datos (si hay datos al final del volumen, se aborta sin cambios). El shrink FAT16/FAT32 y exFAT requiere que todos los clusters recortados estén libres; ampliar FAT/exFAT y redimensionar FAT12 todavía no está soportado.
 
 ## Licencia
 

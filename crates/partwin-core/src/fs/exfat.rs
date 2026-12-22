@@ -157,6 +157,44 @@ pub fn parse_boot_sector(sector: &[u8]) -> Result<ExfatBootSector> {
     })
 }
 
+impl ExfatBootSector {
+    pub fn cluster_count_for_volume_length(&self, total_sectors: u64) -> Option<u32> {
+        let heap_offset = self.cluster_heap_offset as u64;
+        if total_sectors < heap_offset {
+            return None;
+        }
+        let count =
+            (total_sectors - heap_offset) / self.sectors_per_cluster() as u64;
+        if count == 0 {
+            return None;
+        }
+        u32::try_from(count).ok()
+    }
+}
+
+/// Updates VolumeLength (in sectors) in an exFAT boot sector.
+pub fn set_volume_length(sector: &mut [u8], volume_length: u64) -> Result<()> {
+    if sector.len() < 512 {
+        return Err(Error::InvalidTable(
+            "exFAT boot sector is too small".into(),
+        ));
+    }
+    sector[VOLUME_LENGTH_OFFSET..VOLUME_LENGTH_OFFSET + 8]
+        .copy_from_slice(&volume_length.to_le_bytes());
+    Ok(())
+}
+
+/// Updates ClusterCount in an exFAT boot sector.
+pub fn set_cluster_count(sector: &mut [u8], cluster_count: u32) -> Result<()> {
+    if sector.len() < 512 {
+        return Err(Error::InvalidTable(
+            "exFAT boot sector is too small".into(),
+        ));
+    }
+    sector[0x5C..0x60].copy_from_slice(&cluster_count.to_le_bytes());
+    Ok(())
+}
+
 pub fn is_exfat_boot_sector(sector: &[u8]) -> bool {
     parse_boot_sector(sector).is_ok()
 }

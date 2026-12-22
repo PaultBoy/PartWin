@@ -137,9 +137,14 @@ pub fn resize_physical_partition(
             new_size_bytes,
             &boot,
         ),
-        FilesystemKind::ExFat => Err(Error::Unsupported(
-            "redimensionar particiones exFAT todavía no está soportado".into(),
-        )),
+        FilesystemKind::ExFat => resize_exfat_partition(
+            disk_index,
+            partition_number,
+            partition_offset_bytes,
+            old_size_bytes,
+            new_size_bytes,
+            &boot,
+        ),
         FilesystemKind::Raw => {
             if new_size_bytes == old_size_bytes {
                 return Ok(());
@@ -497,6 +502,348 @@ fn resize_fat_partition(
         .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
     if let Err(err) = device.grow_partition(partition_number, -shrink_bytes) {
         // Compensate: restore the original filesystem metadata.
+        let restore_result = (|| -> Result<()> {
+            let mut session = WriteSession::begin(&mut device, Some(journal_path.clone()))?;
+            for (offset, buffer) in &originals {
+                session.write_at(*offset, buffer)?;
+            }
+            session.commit()?;
+            Ok(())
+        })();
+        return match restore_result {
+            Ok(()) => Err(Error::Operation(format!(
+                "{err}; se restauraron los metadatos del sistema de archivos y la partición no cambió"
+            ))),
+            Err(restore_err) => Err(Error::Operation(format!(
+                "{err}; además falló la restauración de los metadatos del sistema de archivos: {restore_err}"
+            ))),
+        };
+    }
+
+    Ok(())
+}
+struct ExfatBitmap {
+    first_cluster: u32,
+    data_length: u64,
+    entry_offset: u64,
+}
+
+fn exfat_cluster_abs_offset(
+    partition_offset_bytes: u64,
+    boot: &fs::exfat::ExfatBootSector,
+    cluster: u32,
+) -> Result<u64> {
+    if cluster < 2 || cluster > boot.cluster_count + 1 {
+        return Err(Error::InvalidTable(format!(
+            "exFAT cluster {cluster} is outside the cluster heap"
+        )));
+    }
+    let bps = boot.bytes_per_sector() as u64;
+    let relative_sector = boot.cluster_heap_offset as u64
+        + (cluster - 2) as u64 * boot.sectors_per_cluster() as u64;
+    partition_offset_bytes
+        .checked_add(relative_sector.checked_mul(bps).ok_or_else(|| {
+            Error::Operation("exFAT cluster offset overflow".into())
+        })?)
+        .ok_or_else(|| Error::Operation("exFAT cluster offset overflow".into()))
+}
+
+fn exfat_fat_next(
+    device: &mut dyn BlockDevice,
+    partition_offset_bytes: u64,
+    boot: &fs::exfat::ExfatBootSector,
+    cluster: u32,
+) -> Result<Option<u32>> {
+    let bps = boot.bytes_per_sector() as u64;
+    let fat_start = partition_offset_bytes + boot.fat_offset as u64 * bps;
+    let entry_offset = fat_start + cluster as u64 * 4;
+    let bytes = read_device_bytes(device, entry_offset, 4)?;
+    let value = u32::from_le_bytes(bytes.try_into().unwrap());
+    if value == 0xFFFF_FFFF {
+        Ok(None)
+    } else if (2..=boot.cluster_count + 1).contains(&value) {
+        Ok(Some(value))
+    } else {
+        Err(Error::InvalidTable(format!(
+            "invalid exFAT FAT entry for cluster {cluster}: {value:#010x}"
+        )))
+    }
+}
+
+fn exfat_read_cluster(
+    device: &mut dyn BlockDevice,
+    partition_offset_bytes: u64,
+    boot: &fs::exfat::ExfatBootSector,
+    cluster: u32,
+) -> Result<Vec<u8>> {
+    let offset = exfat_cluster_abs_offset(partition_offset_bytes, boot, cluster)?;
+    let len = usize::try_from(boot.cluster_size_bytes())
+        .map_err(|_| Error::Operation("exFAT cluster is too large".into()))?;
+    read_device_bytes(device, offset, len)
+}
+
+fn find_exfat_primary_bitmap(
+    device: &mut dyn BlockDevice,
+    partition_offset_bytes: u64,
+    boot: &fs::exfat::ExfatBootSector,
+) -> Result<ExfatBitmap> {
+    let mut cluster = boot.root_cluster;
+    let mut visited = 0u32;
+    loop {
+        let cluster_offset = exfat_cluster_abs_offset(partition_offset_bytes, boot, cluster)?;
+        let data = exfat_read_cluster(device, partition_offset_bytes, boot, cluster)?;
+        for (index, entry) in data.as_chunks::<32>().0.iter().enumerate() {
+            if entry[0] == 0x00 {
+                break;
+            }
+            if entry[0] == 0x81 && (entry[1] & 1) == 0 {
+                let first_cluster = u32::from_le_bytes(entry[20..24].try_into().unwrap());
+                let data_length = u64::from_le_bytes(entry[24..32].try_into().unwrap());
+                if first_cluster < 2 || first_cluster > boot.cluster_count + 1 {
+                    return Err(Error::InvalidTable(
+                        "exFAT allocation bitmap starts outside the cluster heap".into(),
+                    ));
+                }
+                if data_length == 0 {
+                    return Err(Error::InvalidTable(
+                        "exFAT allocation bitmap is empty".into(),
+                    ));
+                }
+                return Ok(ExfatBitmap {
+                    first_cluster,
+                    data_length,
+                    entry_offset: cluster_offset + index as u64 * 32,
+                });
+            }
+        }
+        visited += 1;
+        if visited > boot.cluster_count {
+            return Err(Error::InvalidTable(
+                "exFAT root directory cluster chain loops".into(),
+            ));
+        }
+        match exfat_fat_next(device, partition_offset_bytes, boot, cluster)? {
+            Some(next) => cluster = next,
+            None => break,
+        }
+    }
+    Err(Error::InvalidTable(
+        "exFAT primary allocation bitmap entry not found in the root directory".into(),
+    ))
+}
+
+fn check_exfat_trailing_clusters_free(
+    device: &mut dyn BlockDevice,
+    partition_offset_bytes: u64,
+    boot: &fs::exfat::ExfatBootSector,
+    bitmap: &ExfatBitmap,
+    new_cluster_count: u32,
+    old_cluster_count: u32,
+) -> Result<()> {
+    if new_cluster_count >= old_cluster_count {
+        return Ok(());
+    }
+    // Bit index i in the allocation bitmap represents cluster i + 2.
+    let bit_start = new_cluster_count as u64;
+    let bit_end = old_cluster_count as u64; // exclusive
+    let byte_start = bit_start / 8;
+    let byte_end = bit_end.div_ceil(8);
+    if byte_end > bitmap.data_length {
+        return Err(Error::InvalidTable(
+            "exFAT allocation bitmap is smaller than the cluster count".into(),
+        ));
+    }
+
+    let mut stream_offset = 0u64;
+    let mut cluster = bitmap.first_cluster;
+    let mut visited = 0u32;
+    let mut covered_until = 0u64;
+    while stream_offset < byte_end {
+        let data = exfat_read_cluster(device, partition_offset_bytes, boot, cluster)?;
+        let cluster_end = stream_offset + data.len() as u64;
+        let range_start = byte_start.max(stream_offset);
+        let range_end = byte_end.min(cluster_end);
+        if range_start < range_end {
+            for global_byte in range_start..range_end {
+                let value = data[(global_byte - stream_offset) as usize];
+                if value == 0 {
+                    continue;
+                }
+                for bit in 0..8u64 {
+                    if (value >> bit) & 1 == 0 {
+                        continue;
+                    }
+                    let bit_index = global_byte * 8 + bit;
+                    if (bit_start..bit_end).contains(&bit_index) {
+                        let cluster_number = bit_index + 2;
+                        return Err(Error::Operation(format!(
+                            "no se puede reducir el volumen exFAT: el cluster {cluster_number} al final está asignado; mové o eliminá los datos antes de reducir"
+                        )));
+                    }
+                }
+            }
+        }
+        covered_until = cluster_end;
+        if cluster_end >= byte_end {
+            break;
+        }
+        stream_offset = cluster_end;
+        visited += 1;
+        if visited > boot.cluster_count {
+            return Err(Error::InvalidTable(
+                "exFAT allocation bitmap cluster chain loops".into(),
+            ));
+        }
+        match exfat_fat_next(device, partition_offset_bytes, boot, cluster)? {
+            Some(next) => cluster = next,
+            None => break,
+        }
+    }
+    if covered_until < byte_end {
+        return Err(Error::InvalidTable(
+            "exFAT allocation bitmap is truncated".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn resize_exfat_partition(
+    disk_index: u32,
+    partition_number: u32,
+    partition_offset_bytes: u64,
+    old_size_bytes: u64,
+    new_size_bytes: u64,
+    boot_sector: &[u8],
+) -> Result<()> {
+    let boot = fs::exfat::parse_boot_sector(boot_sector)?;
+    if new_size_bytes == old_size_bytes {
+        return Ok(());
+    }
+    if new_size_bytes > old_size_bytes {
+        return Err(Error::Unsupported(
+            "ampliar volúmenes exFAT todavía no está soportado; solo se puede reducir".into(),
+        ));
+    }
+    let bps = boot.bytes_per_sector() as u64;
+    if !new_size_bytes.is_multiple_of(bps) {
+        return Err(Error::Operation(format!(
+            "el tamaño nuevo debe ser un múltiplo de {bps} bytes"
+        )));
+    }
+    let new_total_sectors = new_size_bytes / bps;
+    if new_total_sectors >= boot.volume_length {
+        return Err(Error::Operation(
+            "el tamaño nuevo debe ser menor que el volumen actual".into(),
+        ));
+    }
+    let new_cluster_count = boot
+        .cluster_count_for_volume_length(new_total_sectors)
+        .ok_or_else(|| {
+            Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el sistema de archivos exFAT".into(),
+            )
+        })?;
+    if new_cluster_count > boot.cluster_count {
+        return Err(Error::Operation(
+            "el tamaño nuevo requiere más clusters que el volumen actual".into(),
+        ));
+    }
+    if boot.root_cluster > new_cluster_count + 1 {
+        return Err(Error::Operation(
+            "el directorio raíz exFAT quedaría fuera del volumen reducido".into(),
+        ));
+    }
+
+    let bitmap = {
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+        let bitmap = find_exfat_primary_bitmap(&mut reader, partition_offset_bytes, &boot)?;
+        check_exfat_trailing_clusters_free(
+            &mut reader,
+            partition_offset_bytes,
+            &boot,
+            &bitmap,
+            new_cluster_count,
+            boot.cluster_count,
+        )?;
+        bitmap
+    };
+    let new_bitmap_bytes = (new_cluster_count as u64).div_ceil(8);
+    if new_bitmap_bytes > bitmap.data_length {
+        return Err(Error::InvalidTable(
+            "exFAT allocation bitmap is smaller than required".into(),
+        ));
+    }
+
+    let mut device = PhysicalDiskDevice::open(disk_index)?;
+    let journal_path = default_journal_path(disk_index);
+    recover_journal(&mut device, &journal_path)?;
+    let mut originals: Vec<(u64, Vec<u8>)> = Vec::new();
+    let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
+
+    let region_len = 24 * bps as usize;
+    prepare_sector_patch(
+        &mut device,
+        partition_offset_bytes,
+        region_len,
+        |region| {
+            let bps_usize = bps as usize;
+            let (primary_region, backup_region) = region.split_at_mut(12 * bps_usize);
+            fs::exfat::verify_boot_region_checksum(primary_region, bps_usize)?;
+            fs::exfat::verify_boot_region_checksum(backup_region, bps_usize)?;
+            let primary = fs::exfat::parse_boot_sector(&primary_region[..512])?;
+            let backup = fs::exfat::parse_boot_sector(&backup_region[..512]).map_err(|err| {
+                Error::Operation(format!("sector de arranque de respaldo exFAT inválido: {err}"))
+            })?;
+            if !fs::exfat::same_volume(&primary, &backup) {
+                return Err(Error::Operation(
+                    "el sector de arranque de respaldo exFAT no coincide con el primario"
+                        .into(),
+                ));
+            }
+            if primary.volume_length != boot.volume_length
+                || primary.cluster_count != boot.cluster_count
+            {
+                return Err(Error::Operation(
+                    "el volumen exFAT cambió mientras se preparaba la operación".into(),
+                ));
+            }
+            fs::exfat::set_volume_length(&mut primary_region[..512], new_total_sectors)?;
+            fs::exfat::set_cluster_count(&mut primary_region[..512], new_cluster_count)?;
+            fs::exfat::set_volume_length(&mut backup_region[..512], new_total_sectors)?;
+            fs::exfat::set_cluster_count(&mut backup_region[..512], new_cluster_count)?;
+            fs::exfat::write_boot_region_checksum(primary_region, bps_usize)?;
+            fs::exfat::write_boot_region_checksum(backup_region, bps_usize)?;
+            Ok(())
+        },
+        &mut originals,
+        &mut patches,
+    )?;
+
+    if new_bitmap_bytes != bitmap.data_length {
+        prepare_sector_patch(
+            &mut device,
+            bitmap.entry_offset + 24,
+            8,
+            |buffer| {
+                buffer.copy_from_slice(&new_bitmap_bytes.to_le_bytes());
+                Ok(())
+            },
+            &mut originals,
+            &mut patches,
+        )?;
+    }
+
+    {
+        let mut session = WriteSession::begin(&mut device, Some(journal_path.clone()))?;
+        for (offset, buffer) in &patches {
+            session.write_at(*offset, buffer)?;
+        }
+        session.commit()?;
+    }
+
+    let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes)
+        .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
+    if let Err(err) = device.grow_partition(partition_number, -shrink_bytes) {
         let restore_result = (|| -> Result<()> {
             let mut session = WriteSession::begin(&mut device, Some(journal_path.clone()))?;
             for (offset, buffer) in &originals {

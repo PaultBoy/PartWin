@@ -501,10 +501,10 @@ function App() {
                     </div>
                     <p className="hint">
                       Tamaño actual: {formatSize(dialog.partition.sizeBytes)}. En NTFS se
-                      redimensiona el sistema de archivos online. En FAT16/FAT32 se puede reducir
-                      si el final del volumen está libre (ampliar todavía no está soportado).
-                      exFAT y FAT12 no soportan resize. En particiones sin sistema de archivos solo
-                      se ajusta la tabla.
+                      redimensiona el sistema de archivos online. En FAT16/FAT32 y exFAT se puede
+                      reducir si el final del volumen está libre (ampliar todavía no está
+                      soportado). FAT12 no soporta resize. En particiones sin sistema de archivos
+                      solo se ajusta la tabla.
                     </p>
                   </div>
                 </>
