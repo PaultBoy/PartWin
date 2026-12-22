@@ -1,9 +1,6 @@
 use partwin_core::partition::gpt;
-use partwin_core::partition::table::TableModel;
-use partwin_core::{
-    BlockDevice, CreatePartitionOptions, DiskEngine, DiskInfo, Error, PartitionInfo, PartitionTable,
-    PhysicalDiskDevice, WriteSession, default_journal_path, enumerate_disks, recover_journal,
-};
+use partwin_core::service;
+use partwin_core::{CreatePartitionOptions, DiskInfo, Error, PartitionInfo, PartitionTable, enumerate_disks};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -88,19 +85,6 @@ fn error_message(err: Error) -> String {
     }
 }
 
-fn with_disk_engine<T>(
-    disk_index: u32,
-    operation: impl FnOnce(&mut DiskEngine<'_>) -> partwin_core::Result<T>,
-) -> partwin_core::Result<T> {
-    let journal_path = default_journal_path(disk_index);
-    let mut device = PhysicalDiskDevice::open(disk_index)?;
-    recover_journal(&mut device, &journal_path)?;
-    let mut engine = DiskEngine::open(&mut device, Some(journal_path))?;
-    let value = operation(&mut engine)?;
-    engine.commit()?;
-    Ok(value)
-}
-
 #[tauri::command]
 fn list_disks() -> Result<Vec<DiskDto>, String> {
     enumerate_disks()
@@ -110,37 +94,7 @@ fn list_disks() -> Result<Vec<DiskDto>, String> {
 
 #[tauri::command]
 fn format_disk(disk_index: u32, scheme: String) -> Result<(), String> {
-    format_disk_inner(disk_index, &scheme).map_err(error_message)
-}
-
-fn format_disk_inner(disk_index: u32, scheme: &str) -> partwin_core::Result<()> {
-    let journal_path = default_journal_path(disk_index);
-    let mut device = PhysicalDiskDevice::open(disk_index)?;
-    recover_journal(&mut device, &journal_path)?;
-
-    let sector_size = device.sector_size();
-    let size_bytes = device.size_bytes();
-    if size_bytes == 0 || !size_bytes.is_multiple_of(sector_size as u64) {
-        return Err(Error::Operation(
-            "el tamaño del dispositivo no es un múltiplo del sector".into(),
-        ));
-    }
-    let total_sectors = size_bytes / sector_size as u64;
-    let table = match scheme {
-        "gpt" => TableModel::format_gpt(size_bytes, sector_size)?,
-        "mbr" => TableModel::format_mbr(),
-        other => {
-            return Err(Error::Operation(format!(
-                "esquema de particiones desconocido: {other}"
-            )));
-        }
-    };
-
-    let mut session = WriteSession::begin(&mut device, Some(journal_path))?;
-    table.validate(total_sectors, sector_size)?;
-    table.write(&mut session, total_sectors, sector_size)?;
-    session.commit()?;
-    Ok(())
+    service::format_physical_disk(disk_index, &scheme).map_err(error_message)
 }
 
 #[tauri::command]
@@ -165,18 +119,14 @@ fn create_partition(
     }
     options.mbr_type = mbr_type;
 
-    with_disk_engine(disk_index, |engine| {
-        engine.create_partition(&options).map(|_| ())
-    })
-    .map_err(error_message)
+    service::create_physical_partition(disk_index, &options)
+        .map(|_| ())
+        .map_err(error_message)
 }
 
 #[tauri::command]
 fn delete_partition(disk_index: u32, partition_number: u32) -> Result<(), String> {
-    with_disk_engine(disk_index, |engine| {
-        engine.delete_partition(partition_number)
-    })
-    .map_err(error_message)
+    service::delete_physical_partition(disk_index, partition_number).map_err(error_message)
 }
 
 #[tauri::command]
@@ -185,18 +135,14 @@ fn resize_partition(
     partition_number: u32,
     new_size_bytes: u64,
 ) -> Result<(), String> {
-    with_disk_engine(disk_index, |engine| {
-        engine.resize_partition(partition_number, new_size_bytes)
-    })
-    .map_err(error_message)
+    service::resize_physical_partition(disk_index, partition_number, new_size_bytes)
+        .map_err(error_message)
 }
 
 #[tauri::command]
 fn move_partition(disk_index: u32, partition_number: u32, delta_bytes: i64) -> Result<(), String> {
-    with_disk_engine(disk_index, |engine| {
-        engine.move_partition(partition_number, delta_bytes)
-    })
-    .map_err(error_message)
+    service::move_physical_partition(disk_index, partition_number, delta_bytes)
+        .map_err(error_message)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

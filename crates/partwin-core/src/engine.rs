@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
+use crate::fs;
 use crate::journal::WriteSession;
 use crate::partition::gpt::GptEntry;
 use crate::partition::mbr::MbrEntry;
@@ -365,6 +366,10 @@ impl<'a> DiskEngine<'a> {
     /// overwritten, so system partitions should only be moved offline with a
     /// backup. Non-overlapping moves leave the source intact until the table is
     /// switched.
+    ///
+    /// NTFS volumes have their hidden-sectors field updated in both the primary
+    /// and backup boot sectors before the table switch. FAT/exFAT relocation
+    /// fixups are not implemented yet.
     pub fn move_partition(&mut self, number: u32, delta_bytes: i64) -> Result<()> {
         let ss = self.sector_size as u64;
         let delta_bytes_i128 = delta_bytes as i128;
@@ -388,6 +393,23 @@ impl<'a> DiskEngine<'a> {
             plan.old_first,
             plan.new_first,
             plan.sector_count(),
+        )?;
+
+        let sector_size = self.sector_size as u64;
+        let new_offset_bytes = plan
+            .new_first
+            .checked_mul(sector_size)
+            .ok_or_else(|| Error::Operation("destination offset overflow".into()))?;
+        let moved_size_bytes = plan
+            .sector_count()
+            .checked_mul(sector_size)
+            .ok_or_else(|| Error::Operation("partition size overflow".into()))?;
+        patch_moved_filesystem_boot_sectors(
+            &mut self.session,
+            self.sector_size,
+            new_offset_bytes,
+            moved_size_bytes,
+            plan.new_first,
         )?;
 
         let sector_count = plan.sector_count();
@@ -599,6 +621,72 @@ fn mbr_occupied(model: &MbrModel, exclude: Option<usize>) -> Vec<(u64, u64)> {
             })
         })
         .collect()
+}
+
+/// After moving raw partition data to its new location, updates filesystem
+/// metadata that embeds the partition's start sector.
+///
+/// NTFS stores the number of hidden sectors preceding the volume in both its
+/// primary and backup boot sectors. Both copies are validated and patched
+/// before the partition table is switched to the new location. Other
+/// filesystems are left untouched for now.
+fn patch_moved_filesystem_boot_sectors(
+    session: &mut WriteSession<'_>,
+    device_sector_size: u32,
+    new_offset_bytes: u64,
+    partition_size_bytes: u64,
+    new_first_lba: u64,
+) -> Result<()> {
+    let dss = device_sector_size as u64;
+    if !new_offset_bytes.is_multiple_of(dss) {
+        return Err(Error::Operation(
+            "destination partition offset is not aligned to the device sector size".into(),
+        ));
+    }
+    if partition_size_bytes < dss * 2 {
+        return Ok(());
+    }
+
+    let mut first_sector = vec![0u8; device_sector_size as usize];
+    session.read_at(new_offset_bytes, &mut first_sector)?;
+    let Ok(primary) = fs::ntfs::parse_boot_sector(&first_sector[..512]) else {
+        return Ok(());
+    };
+
+    let hidden_sectors = u32::try_from(new_first_lba).unwrap_or(0);
+    fs::ntfs::set_hidden_sectors(&mut first_sector[..512], hidden_sectors)?;
+    session.write_raw(new_offset_bytes, &first_sector)?;
+
+    let bytes_per_sector = primary.bytes_per_sector as u64;
+    if partition_size_bytes < bytes_per_sector * 2 {
+        return Err(Error::Operation(
+            "NTFS partition is too small to contain a backup boot sector".into(),
+        ));
+    }
+    let backup_offset = new_offset_bytes + partition_size_bytes - bytes_per_sector;
+    let aligned_start = backup_offset / dss * dss;
+    let within = (backup_offset - aligned_start) as usize;
+    let read_len = (within as u64 + 512).div_ceil(dss) * dss;
+    let mut backup_buffer = vec![0u8; read_len as usize];
+    session.read_at(aligned_start, &mut backup_buffer)?;
+
+    let backup_slice = &backup_buffer[within..within + 512];
+    let backup = fs::ntfs::parse_boot_sector(backup_slice).map_err(|err| {
+        Error::Operation(format!(
+            "NTFS backup boot sector at the end of the partition is invalid: {err}"
+        ))
+    })?;
+    if !fs::ntfs::same_volume(&primary, &backup) {
+        return Err(Error::Operation(
+            "NTFS backup boot sector does not match the primary boot sector".into(),
+        ));
+    }
+    fs::ntfs::set_hidden_sectors(&mut backup_buffer[within..within + 512], hidden_sectors)?;
+    session.write_raw(aligned_start, &backup_buffer)?;
+
+    // Make both boot sectors durable before the partition table points at them.
+    session.flush_device()?;
+    Ok(())
 }
 
 fn copy_partition_data(

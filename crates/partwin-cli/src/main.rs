@@ -2,12 +2,13 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use partwin_core::fs::{self, FilesystemKind};
 use partwin_core::partition::gpt;
 use partwin_core::partition::table::TableModel;
+use partwin_core::service;
 use partwin_core::{
     BlockDevice, CreatePartitionOptions, DiskEngine, DiskInfo, Error, ImageDevice, PartitionInfo,
-    PartitionTable, PhysicalDiskDevice, WriteSession, default_journal_path, enumerate_disks,
-    recover_journal,
+    PartitionTable, WriteSession, enumerate_disks, recover_journal,
 };
 
 #[derive(Parser)]
@@ -195,32 +196,49 @@ fn format_command(args: FormatArgs) -> Result<(), String> {
     let target = args.device.resolve()?;
     require_yes(args.yes, "formatear el disco")?;
     let scheme = args.scheme.clone();
-    with_device(&target, |device, journal_path| {
-        recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
-        let sector_size = device.sector_size();
-        let size_bytes = device.size_bytes();
-        if size_bytes == 0 || !size_bytes.is_multiple_of(sector_size as u64) {
-            return Err("el tamaño del dispositivo no es un múltiplo del sector".into());
+
+    match target {
+        Target::Disk(index) => {
+            service::format_physical_disk(index, &scheme).map_err(|err| err.to_string())?;
         }
-        let total_sectors = size_bytes / sector_size as u64;
-        let table = match scheme.as_str() {
-            "gpt" => TableModel::format_gpt(size_bytes, sector_size),
-            "mbr" => Ok(TableModel::format_mbr()),
-            other => return Err(format!("esquema de particiones desconocido: {other}")),
+        Target::Image(path) => {
+            with_image(&path, |device, journal_path| {
+                format_image(device, journal_path, &scheme)
+            })?;
         }
-        .map_err(|err| err.to_string())?;
-        let mut session =
-            WriteSession::begin(device, Some(journal_path)).map_err(|err| err.to_string())?;
-        table
-            .validate(total_sectors, sector_size)
-            .map_err(|err| err.to_string())?;
-        table
-            .write(&mut session, total_sectors, sector_size)
-            .map_err(|err| err.to_string())?;
-        session.commit().map_err(|err| err.to_string())?;
-        Ok(())
-    })?;
+    }
     println!("Dispositivo formateado como {}.", args.scheme.to_uppercase());
+    Ok(())
+}
+
+fn format_image(
+    device: &mut ImageDevice,
+    journal_path: PathBuf,
+    scheme: &str,
+) -> Result<(), String> {
+    recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
+    let sector_size = device.sector_size();
+    let size_bytes = device.size_bytes();
+    if size_bytes == 0 || !size_bytes.is_multiple_of(sector_size as u64) {
+        return Err("el tamaño de la imagen no es un múltiplo del sector".into());
+    }
+    let total_sectors = size_bytes / sector_size as u64;
+    let table = match scheme {
+        "gpt" => TableModel::format_gpt(size_bytes, sector_size),
+        "mbr" => Ok(TableModel::format_mbr()),
+        other => return Err(format!("esquema de particiones desconocido: {other}")),
+    }
+    .map_err(|err| err.to_string())?;
+
+    let mut session =
+        WriteSession::begin(device, Some(journal_path)).map_err(|err| err.to_string())?;
+    table
+        .validate(total_sectors, sector_size)
+        .map_err(|err| err.to_string())?;
+    table
+        .write(&mut session, total_sectors, sector_size)
+        .map_err(|err| err.to_string())?;
+    session.commit().map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -247,11 +265,15 @@ fn create_command(args: CreateArgs) -> Result<(), String> {
     options.gpt_type_guid = gpt_type_guid;
     options.mbr_type = mbr_type;
 
-    let number = with_device(&target, |device, journal_path| {
-        run_engine_op(device, journal_path, |engine| {
-            engine.create_partition(&options)
-        })
-    })?;
+    let number = match target {
+        Target::Disk(index) => service::create_physical_partition(index, &options)
+            .map_err(|err| err.to_string())?,
+        Target::Image(path) => with_image(&path, |device, journal_path| {
+            run_engine_op(device, journal_path, |engine| {
+                engine.create_partition(&options)
+            })
+        })?,
+    };
     println!(
         "Partición {number} creada ({}).",
         format_size(size_bytes)
@@ -263,11 +285,15 @@ fn delete_command(args: DeleteArgs) -> Result<(), String> {
     let target = args.device.resolve()?;
     require_yes(args.yes, "eliminar una partición")?;
     let partition = args.partition;
-    with_device(&target, |device, journal_path| {
-        run_engine_op(device, journal_path, |engine| {
-            engine.delete_partition(partition)
-        })
-    })?;
+    match target {
+        Target::Disk(index) => service::delete_physical_partition(index, partition)
+            .map_err(|err| err.to_string())?,
+        Target::Image(path) => with_image(&path, |device, journal_path| {
+            run_engine_op(device, journal_path, |engine| {
+                engine.delete_partition(partition)
+            })
+        })?,
+    }
     println!("Partición {partition} eliminada.");
     Ok(())
 }
@@ -277,15 +303,52 @@ fn resize_command(args: ResizeArgs) -> Result<(), String> {
     let size_bytes = parse_size(&args.size)?;
     require_yes(args.yes, "redimensionar una partición")?;
     let partition = args.partition;
-    with_device(&target, |device, journal_path| {
-        run_engine_op(device, journal_path, |engine| {
-            engine.resize_partition(partition, size_bytes)
-        })
-    })?;
+    match target {
+        Target::Disk(index) => {
+            service::resize_physical_partition(index, partition, size_bytes)
+                .map_err(|err| err.to_string())?;
+        }
+        Target::Image(path) => with_image(&path, |device, journal_path| {
+            resize_image_partition(device, journal_path, partition, size_bytes)
+        })?,
+    }
     println!(
         "Partición {partition} redimensionada a {}.",
         format_size(size_bytes)
     );
+    Ok(())
+}
+
+fn resize_image_partition(
+    device: &mut ImageDevice,
+    journal_path: PathBuf,
+    partition_number: u32,
+    new_size_bytes: u64,
+) -> Result<(), String> {
+    recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
+    let sector_size = device.sector_size();
+    let table = TableModel::read_from(device).map_err(|err| err.to_string())?;
+    let partition = table
+        .partitions(sector_size)
+        .into_iter()
+        .find(|partition| partition.number == partition_number)
+        .ok_or_else(|| format!("la partición {partition_number} no existe"))?;
+    let boot = fs::read_partition_boot_sector(device, partition.offset_bytes)
+        .map_err(|err| err.to_string())?;
+    let kind = fs::detect(&boot);
+    if kind != FilesystemKind::Raw {
+        return Err(format!(
+            "redimensionar una partición con {} en una imagen todavía no está soportado; solo se pueden redimensionar particiones sin sistema de archivos o discos físicos con NTFS",
+            kind.label()
+        ));
+    }
+
+    let mut engine =
+        DiskEngine::open(device, Some(journal_path)).map_err(|err| err.to_string())?;
+    engine
+        .resize_partition(partition_number, new_size_bytes)
+        .map_err(|err| err.to_string())?;
+    engine.commit().map_err(|err| err.to_string())?;
     Ok(())
 }
 
@@ -294,11 +357,15 @@ fn move_command(args: MoveArgs) -> Result<(), String> {
     let delta_bytes = parse_signed_size(&args.delta)?;
     require_yes(args.yes, "mover una partición")?;
     let partition = args.partition;
-    with_device(&target, |device, journal_path| {
-        run_engine_op(device, journal_path, |engine| {
-            engine.move_partition(partition, delta_bytes)
-        })
-    })?;
+    match target {
+        Target::Disk(index) => service::move_physical_partition(index, partition, delta_bytes)
+            .map_err(|err| err.to_string())?,
+        Target::Image(path) => with_image(&path, |device, journal_path| {
+            run_engine_op(device, journal_path, |engine| {
+                engine.move_partition(partition, delta_bytes)
+            })
+        })?,
+    }
     println!(
         "Partición {partition} movida {}.",
         format_signed_size(delta_bytes)
@@ -306,22 +373,13 @@ fn move_command(args: MoveArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn with_device<T>(
-    target: &Target,
-    operation: impl FnOnce(&mut dyn BlockDevice, PathBuf) -> Result<T, String>,
+fn with_image<T>(
+    path: &Path,
+    operation: impl FnOnce(&mut ImageDevice, PathBuf) -> Result<T, String>,
 ) -> Result<T, String> {
-    match target {
-        Target::Disk(index) => {
-            let mut device = PhysicalDiskDevice::open(*index).map_err(describe_error)?;
-            operation(&mut device, default_journal_path(*index))
-        }
-        Target::Image(path) => {
-            let mut device = ImageDevice::open(path, 512).map_err(|err| err.to_string())?;
-            operation(&mut device, image_journal_path(path))
-        }
-    }
+    let mut device = ImageDevice::open(path, 512).map_err(|err| err.to_string())?;
+    operation(&mut device, image_journal_path(path))
 }
-
 fn image_journal_path(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".partwin.journal");

@@ -13,8 +13,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    DISK_EXTENT, DISK_GEOMETRY_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, VOLUME_DISK_EXTENTS,
+    DISK_EXTENT, DISK_GEOMETRY_EX, DISK_GROW_PARTITION, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
+    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_UPDATE_PROPERTIES,
+    VOLUME_DISK_EXTENTS,
 };
 
 use crate::block::BlockDevice;
@@ -31,7 +32,7 @@ pub struct VolumeInfo {
     pub length_bytes: i64,
 }
 
-fn to_wide(text: &str) -> Vec<u16> {
+pub(crate) fn to_wide(text: &str) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
     std::ffi::OsStr::new(text)
         .encode_wide()
@@ -45,7 +46,7 @@ fn wide_to_string(buffer: &[u16]) -> String {
 }
 
 /// Owns a Win32 `HANDLE` and closes it on drop.
-struct OwnedHandle(HANDLE);
+pub(crate) struct OwnedHandle(pub(crate) HANDLE);
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
@@ -370,6 +371,7 @@ pub struct PhysicalDiskDevice {
     disk_index: u32,
     sector_size: u32,
     size_bytes: u64,
+    writable: bool,
     // Kept alive to prevent the volumes from being remounted mid-operation.
     _volume_locks: Vec<OwnedHandle>,
 }
@@ -410,12 +412,160 @@ impl PhysicalDiskDevice {
             disk_index,
             sector_size,
             size_bytes,
+            writable: true,
             _volume_locks: volume_locks,
+        })
+    }
+
+    /// Opens the raw disk for writing without locking or dismounting volumes.
+    ///
+    /// Only safe for writes to sectors outside every mounted volume (for
+    /// example partition table metadata). Callers must not use this for
+    /// bulk data writes.
+    pub fn open_without_volume_locks(disk_index: u32) -> Result<Self> {
+        let path = format!(r"\\.\PhysicalDrive{disk_index}");
+        let wide = to_wide(&path);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ | GENERIC_WRITE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            return Err(Error::Operation(format!(
+                "cannot open {path} for writing: {err}. Administrator privileges are required."
+            )));
+        }
+        let handle = OwnedHandle(handle);
+        let (size_bytes, sector_size) = query_geometry(handle.0).map_err(|err| {
+            Error::Operation(format!("cannot query geometry of {path}: {err}"))
+        })?;
+        Ok(Self {
+            handle,
+            disk_index,
+            sector_size,
+            size_bytes,
+            writable: true,
+            _volume_locks: Vec::new(),
+        })
+    }
+
+    /// Opens the raw disk for reading without locking or dismounting volumes.
+    pub fn open_read_only(disk_index: u32) -> Result<Self> {
+        let path = format!(r"\\.\PhysicalDrive{disk_index}");
+        let wide = to_wide(&path);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            return Err(Error::Operation(format!(
+                "cannot open {path} for reading: {err}. Administrator privileges are required."
+            )));
+        }
+        let handle = OwnedHandle(handle);
+
+        let (size_bytes, sector_size) = query_geometry(handle.0).map_err(|err| {
+            Error::Operation(format!("cannot query geometry of {path}: {err}"))
+        })?;
+
+        Ok(Self {
+            handle,
+            disk_index,
+            sector_size,
+            size_bytes,
+            writable: false,
+            _volume_locks: Vec::new(),
         })
     }
 
     pub fn disk_index(&self) -> u32 {
         self.disk_index
+    }
+
+    /// Releases the volume lock handles so the filesystems can be remounted,
+    /// while keeping the raw disk handle open.
+    pub fn release_volume_locks(&mut self) {
+        self._volume_locks.clear();
+    }
+
+    /// Grows (positive delta) or shrinks (negative delta) a partition in place
+    /// through the Windows storage stack. The filesystem must already be
+    /// resized appropriately before shrinking the partition.
+    pub fn grow_partition(&mut self, partition_number: u32, bytes_to_grow: i64) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Operation(
+                "cannot resize a partition on a read-only disk handle".into(),
+            ));
+        }
+        let input = DISK_GROW_PARTITION {
+            PartitionNumber: partition_number,
+            BytesToGrow: bytes_to_grow,
+        };
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle.0,
+                IOCTL_DISK_GROW_PARTITION,
+                &input as *const DISK_GROW_PARTITION as *const c_void,
+                size_of::<DISK_GROW_PARTITION>() as u32,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Operation(format!(
+                "IOCTL_DISK_GROW_PARTITION failed for partition {partition_number}: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Asks Windows to invalidate its cached partition table for this disk so
+    /// that new or changed partitions are re-enumerated.
+    pub fn update_properties(&mut self) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Operation(
+                "cannot update properties on a read-only disk handle".into(),
+            ));
+        }
+        let mut returned = 0u32;
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle.0,
+                IOCTL_DISK_UPDATE_PROPERTIES,
+                null(),
+                0,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Operation(format!(
+                "IOCTL_DISK_UPDATE_PROPERTIES failed: {}",
+                io::Error::last_os_error()
+            )));
+        }
+        Ok(())
     }
 
     fn read_handle(&self, offset: u64, buffer: &mut [u8]) -> Result<()> {
@@ -490,8 +640,10 @@ impl PhysicalDiskDevice {
 
 impl Drop for PhysicalDiskDevice {
     fn drop(&mut self) {
-        unsafe {
-            FlushFileBuffers(self.handle.0);
+        if self.writable {
+            unsafe {
+                FlushFileBuffers(self.handle.0);
+            }
         }
     }
 }
@@ -542,6 +694,11 @@ impl BlockDevice for PhysicalDiskDevice {
     }
 
     fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        if !self.writable {
+            return Err(Error::Operation(
+                "cannot write to a disk opened read-only".into(),
+            ));
+        }
         validate_io(self.sector_size, self.size_bytes, offset, buf.len())?;
         if buf.is_empty() {
             return Ok(());
@@ -561,6 +718,9 @@ impl BlockDevice for PhysicalDiskDevice {
     }
 
     fn flush(&mut self) -> Result<()> {
+        if !self.writable {
+            return Ok(());
+        }
         let ok = unsafe { FlushFileBuffers(self.handle.0) };
         if ok == 0 {
             return Err(io::Error::last_os_error().into());

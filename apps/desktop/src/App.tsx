@@ -500,8 +500,10 @@ function App() {
                       </select>
                     </div>
                     <p className="hint">
-                      Tamaño actual: {formatSize(dialog.partition.sizeBytes)}. Solo se ajusta la
-                      tabla de particiones; el sistema de archivos debe redimensionarse aparte.
+                      Tamaño actual: {formatSize(dialog.partition.sizeBytes)}. En NTFS el sistema de
+                      archivos se redimensiona junto con la partición (con el volumen montado). En
+                      particiones sin sistema de archivos solo se ajusta la tabla; FAT/exFAT
+                      todavía no está soportado.
                     </p>
                   </div>
                 </>
@@ -550,8 +552,9 @@ function App() {
                     </select>
                     <p className="hint">
                       Inicio actual: {formatSize(dialog.partition.offsetBytes)}. Se copian los datos
-                      de la partición y luego se actualiza la tabla. No se actualizan todavía los
-                      campos internos del sistema de archivos.
+                      de la partición y luego se actualiza la tabla. En NTFS se actualizan los
+                      sectores ocultos de los boot sectors primario y de respaldo. En discos MBR
+                      Windows puede asignar otra letra de unidad al volumen movido.
                     </p>
                   </div>
                 </>

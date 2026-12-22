@@ -377,6 +377,72 @@ fn mbr_create_move_resize_delete() {
 }
 
 #[test]
+fn gpt_move_updates_ntfs_hidden_sectors_in_primary_and_backup() {
+    let paths = test_paths("gpt-move-ntfs");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+
+    let initial_lba;
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let number = engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("NTFS"))
+            .unwrap();
+        assert_eq!(number, 1);
+        initial_lba = match &engine.table {
+            TableModel::Gpt(model) => model.entries[0].as_ref().unwrap().first_lba,
+            _ => panic!("expected GPT"),
+        };
+        engine.commit().unwrap();
+    }
+
+    let boot = ntfs_boot_sector(initial_lba as u32);
+    dev.write_at(initial_lba * SECTOR as u64, &boot).unwrap();
+    let backup_offset = (initial_lba + (4 * MIB / SECTOR as u64) - 1) * SECTOR as u64;
+    dev.write_at(backup_offset, &boot).unwrap();
+    dev.flush().unwrap();
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(1, MIB as i64).unwrap();
+        engine.commit().unwrap();
+    }
+
+    let new_lba = initial_lba + MIB / SECTOR as u64;
+    let mut primary = vec![0u8; SECTOR as usize];
+    let mut backup = vec![0u8; SECTOR as usize];
+    dev.read_at(new_lba * SECTOR as u64, &mut primary).unwrap();
+    dev.read_at(backup_offset + MIB, &mut backup).unwrap();
+    for sector in [&primary, &backup] {
+        let parsed = partwin_core::fs::ntfs::parse_boot_sector(sector).unwrap();
+        assert_eq!(parsed.hidden_sectors, new_lba as u32);
+        assert_eq!(parsed.volume_serial, 0x1122_3344_5566_7788);
+        assert_eq!(parsed.total_sectors, 8000);
+    }
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+fn ntfs_boot_sector(hidden_sectors: u32) -> Vec<u8> {
+    let mut sector = vec![0u8; 512];
+    sector[0..3].copy_from_slice(&[0xEB, 0x52, 0x90]);
+    sector[3..11].copy_from_slice(b"NTFS    ");
+    sector[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+    sector[0x0D] = 8;
+    sector[0x15] = 0xF8;
+    sector[0x1C..0x20].copy_from_slice(&hidden_sectors.to_le_bytes());
+    sector[0x28..0x30].copy_from_slice(&8000u64.to_le_bytes());
+    sector[0x30..0x38].copy_from_slice(&100u64.to_le_bytes());
+    sector[0x38..0x40].copy_from_slice(&2u64.to_le_bytes());
+    sector[0x40] = 0xF6;
+    sector[0x44] = 1;
+    sector[0x48..0x50].copy_from_slice(&0x1122_3344_5566_7788u64.to_le_bytes());
+    sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+    sector
+}
+
+#[test]
 fn rejects_no_space_and_reserved_mbr_disks() {
     let paths = test_paths("errors");
     let mut dev = new_image(&paths, 8 * MIB);

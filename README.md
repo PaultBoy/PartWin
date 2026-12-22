@@ -18,7 +18,8 @@ Gestor de particiones para Windows escrito en Rust.
 - Capa de escritura sobre discos físicos (`PhysicalDiskDevice`): acceso raw con `FILE_FLAG_NO_BUFFERING`, bloqueo y desmontaje de los volúmenes del disco antes de escribir (`FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`) y liberación al cerrar. Los discos con volúmenes en uso o del sistema se rechazan de forma segura.
 - Motor de operaciones probado sobre imágenes de disco (`ImageDevice`) y sobre discos físicos virtuales (VHD): formateo GPT/MBR, creación, eliminación, redimensionado y movimiento de particiones, con journal de escritura y recuperación (`WriteSession`, `recover_journal`).
 - Operaciones expuestas en la CLI (`list`, `format`, `create`, `delete`, `resize`, `move`) y en la UI de escritorio (botones por disco y por partición con diálogo de confirmación).
-- Pendiente: redimensionado a nivel de sistema de archivos, actualización de los campos de arranque de los sistemas de archivos al mover particiones y recuperación redo para movimientos con solapamiento.
+- Capa de sistemas de archivos: detección de NTFS/FAT/exFAT, parseo y validación del boot sector NTFS (primario y de respaldo) y redimensionado online de NTFS mediante `FSCTL_SHRINK_VOLUME`, `FSCTL_EXTEND_VOLUME` e `IOCTL_DISK_GROW_PARTITION` (con compensación si falla la actualización de la tabla). Al mover una partición NTFS se actualizan los sectores ocultos en ambos boot sectors antes de cambiar la tabla.
+- Pendiente: redimensionado de FAT/exFAT, mover archivos al final del volumen durante un shrink NTFS (si el sistema de archivos rechaza el shrink se aborta sin cambios; no se reubican archivos automáticamente), fixups de FAT/exFAT al mover, conservación de la letra de unidad en movimientos de particiones MBR y recuperación redo para movimientos con solapamiento.
 
 ## Arquitectura
 
@@ -28,6 +29,8 @@ Gestor de particiones para Windows escrito en Rust.
   - `physical`: implementación de `BlockDevice` sobre discos físicos de Windows (`PhysicalDiskDevice`), con bloqueo/desmontaje de volúmenes y enumeración de volúmenes por disco.
   - `journal`: write-ahead journal con rollback automático al soltar la sesión y recuperación tras un cierre inesperado.
   - `engine`: operaciones sobre particiones (crear, eliminar, redimensionar, mover) con validación de invariantes antes de cada escritura.
+  - `fs`: detección de sistemas de archivos, parseo/validación del boot sector NTFS y operaciones de redimensionado online sobre volúmenes montados.
+  - `service`: operaciones de alto nivel sobre discos físicos (formateo, crear, eliminar, redimensionar con sistema de archivos, mover) con recuperación de journal y aviso de cambios a Windows.
   - `partition`: modelos y serialización de GPT y MBR.
 - `crates/partwin-cli`: línea de comandos (`partwin`) para listar y operar sobre discos físicos o imágenes de disco.
 - `apps/desktop`: interfaz de escritorio Tauri 2 + React + TypeScript. Consume `partwin-core` a través de comandos Tauri.
@@ -70,7 +73,9 @@ cargo run -p partwin-cli -- list
 
 La lectura de discos físicos requiere ejecutar como administrador.
 
-Los tests `--ignored` de `tests/physical_disk.rs` requieren administrador y un disco scratch (por ejemplo un VHD) indicado por `PARTWIN_TEST_DISK`; son destructivos y no deben apuntarse a un disco con datos.
+Los tests `--ignored` de `tests/physical_disk.rs` y `tests/ntfs_disk.rs` requieren administrador y un disco scratch (por ejemplo un VHD) indicado por `PARTWIN_TEST_DISK`; son destructivos y no deben apuntarse a un disco con datos.
+
+El redimensionado NTFS requiere un volumen NTFS montado y accesible; el shrink solo procede si Windows puede reducir el sistema de archivos sin mover datos (si hay datos al final del volumen, se aborta sin cambios).
 
 ## Licencia
 
