@@ -95,6 +95,8 @@ fn error_message(err: Error) -> String {
 
 #[tauri::command]
 fn list_disks() -> Result<Vec<DiskDto>, String> {
+    // Best-effort automatic recovery of interrupted operations before listing.
+    let _ = service::recover_pending_journals();
     enumerate_disks()
         .map(|disks| disks.into_iter().map(DiskDto::from).collect())
         .map_err(error_message)

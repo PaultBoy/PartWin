@@ -202,6 +202,9 @@ fn run(cli: Cli) -> Result<(), String> {
 fn list_command(args: ListArgs) -> Result<(), String> {
     if let Some(path) = args.image {
         let mut device = ImageDevice::open(&path, 512).map_err(|err| err.to_string())?;
+        let journal_path = image_journal_path(&path);
+        recover_journal(&mut device, &journal_path).map_err(|err| err.to_string())?;
+        recover_move_plan(&mut device, &journal_path).map_err(|err| err.to_string())?;
         let sector_size = device.sector_size();
         let table = TableModel::read_from(&mut device).map_err(|err| err.to_string())?;
         let info = DiskInfo {
@@ -219,6 +222,7 @@ fn list_command(args: ListArgs) -> Result<(), String> {
         return Ok(());
     }
 
+    report_pending_recoveries();
     let disks = enumerate_disks().map_err(describe_error)?;
     if args.json {
         print_json(&disks);
@@ -811,4 +815,24 @@ fn disk_to_json(disk: &DiskInfo) -> Value {
 fn print_json(disks: &[DiskInfo]) {
     let value = Value::Array(disks.iter().map(disk_to_json).collect());
     println!("{}", serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into()));
+}
+fn report_pending_recoveries() {
+    match service::recover_pending_journals() {
+        Ok(recoveries) => {
+            for recovery in recoveries {
+                if let Some(error) = recovery.error {
+                    eprintln!(
+                        "Aviso: no se pudo recuperar el journal del disco {}: {error}",
+                        recovery.disk_index
+                    );
+                } else if recovery.restored_records > 0 {
+                    eprintln!(
+                        "Disco {}: journal pendiente recuperado ({} pasos restaurados).",
+                        recovery.disk_index, recovery.restored_records
+                    );
+                }
+            }
+        }
+        Err(err) => eprintln!("Aviso: no se pudieron revisar journals pendientes: {err}"),
+    }
 }

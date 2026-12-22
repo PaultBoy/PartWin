@@ -125,6 +125,21 @@ function App() {
   const refresh = useCallback(async () => {
     setLoading(true);
     try {
+      const recoveries = await invoke<JournalRecovery[]>("recover_journals");
+      const relevant = recoveries.filter(
+        (recovery) => recovery.restoredRecords > 0 || recovery.error,
+      );
+      setRecoveryNotice(
+        relevant.length === 0
+          ? null
+          : relevant
+              .map((recovery) =>
+                recovery.error
+                  ? `Disco ${recovery.diskIndex}: no se pudo recuperar el journal (${recovery.error})`
+                  : `Disco ${recovery.diskIndex}: journal recuperado (${recovery.restoredRecords} pasos restaurados)`,
+              )
+              .join(" · "),
+      );
       setDisks(await invoke<Disk[]>("list_disks"));
       setError(null);
     } catch (err) {
@@ -136,37 +151,7 @@ function App() {
   }, []);
 
   useEffect(() => {
-    let cancelled = false;
-    const bootstrap = async () => {
-      try {
-        const recoveries = await invoke<JournalRecovery[]>("recover_journals");
-        const relevant = recoveries.filter(
-          (recovery) => recovery.restoredRecords > 0 || recovery.error,
-        );
-        if (!cancelled && relevant.length > 0) {
-          setRecoveryNotice(
-            relevant
-              .map((recovery) =>
-                recovery.error
-                  ? `Disco ${recovery.diskIndex}: no se pudo recuperar el journal (${recovery.error})`
-                  : `Disco ${recovery.diskIndex}: journal recuperado (${recovery.restoredRecords} pasos restaurados)`,
-              )
-              .join(" · "),
-          );
-        }
-      } catch (err) {
-        if (!cancelled) {
-          setRecoveryNotice(`No se pudieron revisar journals pendientes: ${err}`);
-        }
-      }
-      if (!cancelled) {
-        await refresh();
-      }
-    };
-    void bootstrap();
-    return () => {
-      cancelled = true;
-    };
+    void refresh();
   }, [refresh]);
 
   useEffect(() => {
