@@ -1,7 +1,14 @@
 use std::ffi::c_void;
 use std::sync::Mutex;
 
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+};
+use windows_sys::Win32::System::IO::DeviceIoControl;
+use windows_sys::Win32::System::Ioctl::{FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME};
 use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+use std::ptr::{null, null_mut};
 
 use crate::error::{Error, Result};
 use crate::physical::to_wide;
@@ -74,13 +81,6 @@ pub fn format_volume(
     quick: bool,
     cluster_size: u32,
 ) -> Result<()> {
-    {
-        let mut state = STATE
-            .lock()
-            .map_err(|_| Error::Operation("format callback state is poisoned".into()))?;
-        *state = CallbackState::default();
-    }
-
     let drive = to_wide(volume_path.trim_end_matches('\\'));
     let fs = to_wide(filesystem);
     let label = to_wide(label);
@@ -100,36 +100,112 @@ pub fn format_volume(
     };
     let format_ex: FormatExFn = unsafe { std::mem::transmute(procedure) };
 
-    // FMIFS_MEDIA_TYPE::FmMediaFixed = 12.
-    unsafe {
-        format_ex(
-            drive.as_ptr(),
-            12,
-            fs.as_ptr(),
-            label.as_ptr(),
-            u8::from(quick),
-            cluster_size,
-            format_callback,
-        );
+    let mut last_error: Option<String> = None;
+    for attempt in 0..8 {
+        {
+            let mut state = STATE
+                .lock()
+                .map_err(|_| Error::Operation("format callback state is poisoned".into()))?;
+            *state = CallbackState::default();
+        }
+
+        // FMIFS_MEDIA_TYPE::FmMediaFixed = 12.
+        unsafe {
+            format_ex(
+                drive.as_ptr(),
+                12,
+                fs.as_ptr(),
+                label.as_ptr(),
+                u8::from(quick),
+                cluster_size,
+                format_callback,
+            );
+        }
+
+        let state = STATE
+            .lock()
+            .map_err(|_| Error::Operation("format callback state is poisoned".into()))?;
+        if !state.finished {
+            return Err(Error::Operation(format!(
+                "FormatEx no informó finalización (último paquete {})",
+                state.last_packet
+            )));
+        }
+        if state.success {
+            return Ok(());
+        }
+        let message = state
+            .error
+            .clone()
+            .unwrap_or_else(|| "error desconocido de FormatEx".into());
+        let lock_failure = state.last_packet == 8;
+        drop(state);
+        last_error = Some(message);
+        if lock_failure && attempt < 7 {
+            if attempt == 2 {
+                let _ = try_dismount_volume(volume_path);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(400));
+            continue;
+        }
+        break;
     }
 
-    let state = STATE
-        .lock()
-        .map_err(|_| Error::Operation("format callback state is poisoned".into()))?;
-    if !state.finished {
-        return Err(Error::Operation(format!(
-            "FormatEx no informó finalización (último paquete {})",
-            state.last_packet
-        )));
+    Err(Error::Operation(format!(
+        "el formateo falló: {}",
+        last_error.unwrap_or_else(|| "error desconocido de FormatEx".into())
+    )))
+}
+
+/// Best-effort lock + dismount of a volume before formatting, used when
+/// FormatEx reports that the volume could not be locked.
+fn try_dismount_volume(volume_path: &str) -> bool {
+    let wide = to_wide(volume_path.trim_end_matches('\\'));
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_READ | GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return false;
     }
-    if !state.success {
-        return Err(Error::Operation(format!(
-            "el formateo falló: {}",
-            state
-                .error
-                .clone()
-                .unwrap_or_else(|| "error desconocido de FormatEx".into())
-        )));
+    let mut returned = 0u32;
+    let locked = unsafe {
+        DeviceIoControl(
+            handle,
+            FSCTL_LOCK_VOLUME,
+            null(),
+            0,
+            null_mut(),
+            0,
+            &mut returned,
+            null_mut(),
+        )
+    };
+    let mut ok = false;
+    if locked != 0 {
+        let dismounted = unsafe {
+            DeviceIoControl(
+                handle,
+                FSCTL_DISMOUNT_VOLUME,
+                null(),
+                0,
+                null_mut(),
+                0,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        ok = dismounted != 0;
     }
-    Ok(())
+    unsafe {
+        windows_sys::Win32::Foundation::CloseHandle(handle);
+    }
+    ok
 }

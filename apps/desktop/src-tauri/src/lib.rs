@@ -228,6 +228,35 @@ fn format_partition_filesystem(
     .map_err(error_message)
 }
 
+#[tauri::command]
+fn set_partition_drive_letter(
+    disk_index: u32,
+    partition_number: u32,
+    letter: Option<String>,
+) -> Result<(), String> {
+    let letter = match letter {
+        Some(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                let mut chars = trimmed.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase()),
+                    _ => {
+                        return Err(format!(
+                            "letra de unidad inválida: '{text}' (usá una letra A-Z)"
+                        ));
+                    }
+                }
+            }
+        }
+        None => None,
+    };
+    service::set_partition_drive_letter(disk_index, partition_number, letter)
+        .map_err(error_message)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -240,7 +269,8 @@ pub fn run() {
             move_partition,
             recover_journals,
             edit_partition,
-            format_partition_filesystem
+            format_partition_filesystem,
+            set_partition_drive_letter
         ])
         .run(tauri::generate_context!())
         .expect("error while running PartWin");

@@ -40,7 +40,8 @@ type DialogState =
   | { kind: "resize"; disk: Disk; partition: Partition }
   | { kind: "move"; disk: Disk; partition: Partition }
   | { kind: "edit"; disk: Disk; partition: Partition }
-  | { kind: "format-fs"; disk: Disk; partition: Partition };
+  | { kind: "format-fs"; disk: Disk; partition: Partition }
+  | { kind: "letter"; disk: Disk; partition: Partition };
 
 const GPT_TYPES = [
   { id: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", label: "Datos básicos (Microsoft)" },
@@ -110,6 +111,8 @@ function dialogTitle(dialog: DialogState): string {
       return `Editar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
     case "format-fs":
       return `Formatear partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+    case "letter":
+      return `Letra de unidad de la partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
   }
 }
 
@@ -129,6 +132,8 @@ function confirmLabel(dialog: DialogState): string {
       return "Guardar cambios";
     case "format-fs":
       return "Formatear";
+    case "letter":
+      return "Aplicar letra";
   }
 }
 
@@ -174,6 +179,7 @@ function App() {
   const [fsName, setFsName] = useState("ntfs");
   const [fsLabel, setFsLabel] = useState("");
   const [fsQuick, setFsQuick] = useState(true);
+  const [driveLetterValue, setDriveLetterValue] = useState("");
   const [direction, setDirection] = useState<"forward" | "backward">("forward");
 
   const refresh = useCallback(async () => {
@@ -240,6 +246,9 @@ function App() {
       setFsLabel("");
       setFsQuick(true);
     }
+    if (next.kind === "letter") {
+      setDriveLetterValue("");
+    }
     setDialog(next);
   };
 
@@ -274,6 +283,20 @@ function App() {
           alignmentBytes,
           gptTypeGuid: null,
           mbrType: null,
+        };
+        break;
+      }
+      case "letter": {
+        const trimmed = driveLetterValue.trim();
+        if (trimmed !== "" && !/^[A-Za-z]$/.test(trimmed)) {
+          setDialogError("Ingresá una sola letra A-Z o dejá vacío para quitar la letra.");
+          return;
+        }
+        command = "set_partition_drive_letter";
+        args = {
+          diskIndex: dialog.disk.index,
+          partitionNumber: dialog.partition.number,
+          letter: trimmed === "" ? null : trimmed.toUpperCase(),
         };
         break;
       }
@@ -510,6 +533,14 @@ function App() {
                             </button>
                             <button
                               type="button"
+                              className="small"
+                              onClick={() => openDialog({ kind: "letter", disk, partition })}
+                              disabled={busy}
+                            >
+                              Letra
+                            </button>
+                            <button
+                              type="button"
                               className="small danger"
                               onClick={() => openDialog({ kind: "format-fs", disk, partition })}
                               disabled={busy}
@@ -731,6 +762,29 @@ function App() {
                       sectores ocultos; en FAT32 también el boot sector de respaldo; en exFAT el
                       PartitionOffset y los checksums de ambas regiones de arranque. En discos MBR
                       Windows puede asignar otra letra de unidad al volumen movido.
+                    </p>
+                  </div>
+                </>
+              )}
+
+              {dialog.kind === "letter" && (
+                <>
+                  <div className="field">
+                    <label htmlFor="drive-letter-input">Nueva letra de unidad</label>
+                    <input
+                      id="drive-letter-input"
+                      type="text"
+                      maxLength={1}
+                      value={driveLetterValue}
+                      onChange={(event) => setDriveLetterValue(event.currentTarget.value)}
+                      disabled={busy}
+                      placeholder="E"
+                      autoFocus
+                    />
+                    <p className="hint">
+                      Ingresá una letra A-Z para asignarla al volumen de esta partición. Dejá el
+                      campo vacío para quitar la letra actual. Cambiar la letra puede afectar accesos
+                      directos o rutas que la usen.
                     </p>
                   </div>
                 </>

@@ -41,7 +41,7 @@ Criterio de salida: matar el proceso durante un move solapado y reiniciar deja d
 
 1. **Formatear una partición con sistema de archivos** (L): NTFS/FAT32/exFAT sobre una partición (crear FS, etiqueta, formateo rápido/completo). Base implementada en Rust con `fmifs.dll!FormatEx` (cargado dinámicamente) y probada sobre VHD; pendiente de esta fase:
    - **Desbloqueo/reintento de volúmenes en uso** (M): antes de `FormatEx`, intentar bloquear/desmontar el volumen (o reintentar tras liberar handles), y devolver un error claro si sigue en uso. Aplicable a reformateo de volúmenes montados.
-   - **Asignación manual de letra de unidad** (M): comando/API/UI para asignar, cambiar o liberar la letra de un volumen cuando Windows no la asigna automáticamente o el usuario la necesita (ver también ítem 5).
+   - **Asignación manual de letra de unidad** (M): base implementada (partwin letter, comando Tauri y botón **Letra**; asignar/cambiar/quitar con validación de conflictos y rollback de letra anterior).
 2. **Editar propiedades de partición** (M): cambiar tipo GPT/MBR, nombre/etiqueta, atributos GPT, flag activa MBR, ocultar/mostrar; selector de alineación (1 MiB/4K) en UI y CLI. Base de edición GPT/MBR y alineación ya implementada; pendiente ocultar/mostrar y etiqueta de volumen.
 3. **Conversión MBR ↔ GPT** (XL): conversión sin pérdida de particiones primarias cuando los límites lo permitan (≤4 particiones, sin extendidas, tamaño ≤2 TiB para MBR); validar backups GPT, MBR protector, firmas y arranque. Advertir y bloquear casos no convertibles.
 4. **Particiones extendidas/lógicas MBR (EBR)** (XL): parseo, creación/eliminación y movimiento de particiones lógicas. Menor prioridad si el foco es UEFI/GPT.

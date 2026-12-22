@@ -41,6 +41,8 @@ enum Command {
     Edit(EditArgs),
     /// Formatea una partición con NTFS, FAT32 o exFAT
     Mkfs(MkfsArgs),
+    /// Asigna o quita la letra de unidad de una partición/volumen
+    Letter(LetterArgs),
 }
 
 #[derive(Args)]
@@ -232,6 +234,27 @@ struct MkfsArgs {
 }
 
 #[derive(Args)]
+struct LetterArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Número de partición
+    #[arg(long)]
+    partition: u32,
+    /// Letra de unidad a asignar (A-Z)
+    #[arg(long, allow_hyphen_values = true)]
+    drive: Option<String>,
+    /// Quita la letra de unidad actual
+    #[arg(long)]
+    remove: bool,
+    /// Confirma la operación
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar el sistema
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
 struct RecoverArgs {
     /// Número de disco físico cuyo journal se quiere recuperar
     #[arg(long)]
@@ -260,6 +283,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Recover(args) => recover_command(args),
         Command::Edit(args) => edit_command(args),
         Command::Mkfs(args) => mkfs_command(args),
+        Command::Letter(args) => letter_command(args),
     }
 }
 
@@ -1026,5 +1050,56 @@ fn mkfs_command(args: MkfsArgs) -> Result<(), String> {
         args.fs.to_uppercase(),
         args.label
     );
+    Ok(())
+}
+fn letter_command(args: LetterArgs) -> Result<(), String> {
+    let target = args.device.resolve()?;
+    let partition = args.partition;
+    if args.remove && args.drive.is_some() {
+        return Err("No se pueden usar --drive y --remove a la vez.".into());
+    }
+    if !args.remove && args.drive.is_none() {
+        return Err("Indicá --drive <LETRA> o --remove.".into());
+    }
+    let letter = match &args.drive {
+        Some(text) => {
+            let trimmed = text.trim();
+            let mut chars = trimmed.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase()),
+                _ => return Err(format!("letra de unidad inválida: '{text}' (usá una letra A-Z)")),
+            }
+        }
+        None => None,
+    };
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        find_partition(&disk, partition)?;
+        match letter {
+            Some(letter) => println!(
+                "[dry-run] Se asignaría la letra {letter}: al volumen de la partición {partition} de {}; no se realizaron cambios.",
+                disk.path
+            ),
+            None => println!(
+                "[dry-run] Se quitaría la letra de unidad del volumen de la partición {partition} de {}; no se realizaron cambios.",
+                disk.path
+            ),
+        }
+        return Ok(());
+    }
+    require_yes(args.yes, "cambiar la letra de unidad")?;
+    match target {
+        Target::Disk(index) => {
+            service::set_partition_drive_letter(index, partition, letter)
+                .map_err(|err| err.to_string())?;
+        }
+        Target::Image(_) => {
+            return Err("la gestión de letras de unidad solo está disponible para discos físicos".into());
+        }
+    }
+    match letter {
+        Some(letter) => println!("Letra {letter}: asignada a la partición {partition}."),
+        None => println!("Letra de unidad quitada a la partición {partition}."),
+    }
     Ok(())
 }

@@ -4,8 +4,10 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, DeleteVolumeMountPointW, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetLogicalDrives, GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, SetVolumeMountPointW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -137,5 +139,159 @@ pub fn shrink_volume(path: &str, new_number_of_sectors: u64) -> Result<()> {
         )));
     }
 
+    Ok(())
+}
+
+fn volume_name_with_slash(volume_path: &str) -> String {
+    if volume_path.ends_with('\\') {
+        volume_path.to_string()
+    } else {
+        format!("{volume_path}\\")
+    }
+}
+
+/// Returns the mount points (drive roots and folder mount points) of a volume.
+pub fn volume_mount_points(volume_path: &str) -> Result<Vec<String>> {
+    let volume_name = volume_name_with_slash(volume_path);
+    let wide = to_wide(&volume_name);
+    let mut buffer = vec![0u16; 1024];
+    let mut needed = 0u32;
+    let ok = unsafe {
+        GetVolumePathNamesForVolumeNameW(
+            wide.as_ptr(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        let err = io::Error::last_os_error();
+        if err.raw_os_error() == Some(ERROR_MORE_DATA as i32) && needed as usize > buffer.len() {
+            buffer.resize(needed as usize, 0);
+            let mut needed2 = 0u32;
+            let ok2 = unsafe {
+                GetVolumePathNamesForVolumeNameW(
+                    wide.as_ptr(),
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut needed2,
+                )
+            };
+            if ok2 == 0 {
+                return Err(Error::Operation(format!(
+                    "cannot query mount points for {volume_path}: {}",
+                    io::Error::last_os_error()
+                )));
+            }
+        } else {
+            return Err(Error::Operation(format!(
+                "cannot query mount points for {volume_path}: {err}"
+            )));
+        }
+    }
+
+    let mut mount_points = Vec::new();
+    let mut start = 0usize;
+    while start < buffer.len() && buffer[start] != 0 {
+        let end = buffer[start..]
+            .iter()
+            .position(|&unit| unit == 0)
+            .map(|pos| start + pos)
+            .unwrap_or(buffer.len());
+        let text = String::from_utf16_lossy(&buffer[start..end]);
+        if !text.is_empty() {
+            mount_points.push(text);
+        }
+        start = end + 1;
+    }
+    Ok(mount_points)
+}
+
+fn is_drive_letter_mount(mount_point: &str) -> bool {
+    let bytes = mount_point.as_bytes();
+    bytes.len() == 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+fn drive_letter_in_use(letter: char) -> bool {
+    let drives = unsafe { GetLogicalDrives() };
+    let index = (letter.to_ascii_uppercase() as u8).wrapping_sub(b'A') as u32;
+    index < 26 && (drives & (1 << index)) != 0
+}
+
+/// Assigns a drive letter to a volume, or removes its drive letter when
+/// `letter` is `None`.
+pub fn set_drive_letter(volume_path: &str, letter: Option<char>) -> Result<()> {
+    let volume_name = volume_name_with_slash(volume_path);
+    let mount_points = volume_mount_points(&volume_name)?;
+    let existing_drive_mounts: Vec<String> = mount_points
+        .iter()
+        .filter(|mount| is_drive_letter_mount(mount))
+        .cloned()
+        .collect();
+
+    match letter {
+        Some(letter) => {
+            let upper = letter.to_ascii_uppercase();
+            if !upper.is_ascii_alphabetic() {
+                return Err(Error::Operation(format!(
+                    "letra de unidad inválida: '{letter}'"
+                )));
+            }
+            let target = format!("{upper}:\\");
+            if existing_drive_mounts
+                .iter()
+                .any(|mount| mount.eq_ignore_ascii_case(&target))
+            {
+                return Ok(());
+            }
+            if drive_letter_in_use(upper) {
+                return Err(Error::Operation(format!(
+                    "la letra {upper}: ya está en uso por otro volumen"
+                )));
+            }
+            // Windows supports only one drive letter per volume: remove the
+            // current one first, restoring it if assigning the new one fails.
+            let previous = existing_drive_mounts.first().cloned();
+            if let Some(previous) = &previous {
+                let wide = to_wide(previous);
+                if unsafe { DeleteVolumeMountPointW(wide.as_ptr()) } == 0 {
+                    return Err(Error::Operation(format!(
+                        "no se pudo quitar la letra anterior {previous}: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+            }
+            let volume_wide = to_wide(&volume_name);
+            let target_wide = to_wide(&target);
+            let ok = unsafe { SetVolumeMountPointW(target_wide.as_ptr(), volume_wide.as_ptr()) };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if let Some(previous) = previous {
+                    let previous_wide = to_wide(&previous);
+                    let _ = unsafe {
+                        SetVolumeMountPointW(previous_wide.as_ptr(), volume_wide.as_ptr())
+                    };
+                }
+                return Err(Error::Operation(format!(
+                    "no se pudo asignar la letra {upper}: {err}"
+                )));
+            }
+        }
+        None => {
+            for existing in existing_drive_mounts {
+                let wide = to_wide(&existing);
+                let ok = unsafe { DeleteVolumeMountPointW(wide.as_ptr()) };
+                if ok == 0 {
+                    return Err(Error::Operation(format!(
+                        "no se pudo quitar la letra {existing}: {}",
+                        io::Error::last_os_error()
+                    )));
+                }
+            }
+        }
+    }
     Ok(())
 }

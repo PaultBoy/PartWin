@@ -8,7 +8,7 @@ use crate::journal::{
     WriteSession, default_journal_path, pending_journal_paths, recover_journal,
 };
 use crate::partition::table::TableModel;
-use crate::physical::{PhysicalDiskDevice, volumes_on_disk};
+use crate::physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
 
 fn open_writable(disk_index: u32) -> Result<(PhysicalDiskDevice, std::path::PathBuf)> {
     let journal_path = default_journal_path(disk_index);
@@ -1504,4 +1504,46 @@ pub fn format_partition_filesystem(
         ))
     })?;
     crate::fs::format::format_volume(&volume.path, fs_name, label, quick, 0)
+}
+fn find_volume_for_partition(disk_index: u32, partition_number: u32) -> Result<VolumeInfo> {
+    let partition_offset = {
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+        let sector_size = reader.sector_size();
+        let table = TableModel::read_from(&mut reader)?;
+        table
+            .partitions(sector_size)
+            .into_iter()
+            .find(|partition| partition.number == partition_number)
+            .ok_or_else(|| {
+                Error::Operation(format!("la partición {partition_number} no existe"))
+            })?
+            .offset_bytes
+    };
+    for attempt in 0..10 {
+        let volumes = volumes_on_disk(disk_index)?;
+        if let Some(found) = volumes
+            .into_iter()
+            .find(|volume| volume.starting_offset == partition_offset as i64)
+        {
+            return Ok(found);
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    Err(Error::Operation(format!(
+        "no se encontró un volumen de Windows para la partición {partition_number}; puede requerir actualizar la tabla"
+    )))
+}
+
+/// Assigns a drive letter to the volume of a partition, or removes its drive
+/// letter when `letter` is `None`.
+pub fn set_partition_drive_letter(
+    disk_index: u32,
+    partition_number: u32,
+    letter: Option<char>,
+) -> Result<()> {
+    let _ = recover_disk_journal(disk_index)?;
+    let volume = find_volume_for_partition(disk_index, partition_number)?;
+    crate::fs::volume::set_drive_letter(&volume.path, letter)
 }
