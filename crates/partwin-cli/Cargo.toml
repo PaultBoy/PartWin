@@ -8,6 +8,7 @@ authors.workspace = true
 [dependencies]
 partwin-core = { path = "../partwin-core" }
 clap.workspace = true
+serde_json.workspace = true
 
 [[bin]]
 name = "partwin"

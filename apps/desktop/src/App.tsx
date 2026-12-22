@@ -24,6 +24,12 @@ type Disk = {
   partitions: Partition[];
 };
 
+type JournalRecovery = {
+  diskIndex: number;
+  restoredRecords: number;
+  error: string | null;
+};
+
 type SizeUnit = "MiB" | "GiB";
 
 type DialogState =
@@ -106,6 +112,7 @@ function confirmLabel(dialog: DialogState): string {
 function App() {
   const [disks, setDisks] = useState<Disk[]>([]);
   const [error, setError] = useState<string | null>(null);
+  const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -129,7 +136,37 @@ function App() {
   }, []);
 
   useEffect(() => {
-    void refresh();
+    let cancelled = false;
+    const bootstrap = async () => {
+      try {
+        const recoveries = await invoke<JournalRecovery[]>("recover_journals");
+        const relevant = recoveries.filter(
+          (recovery) => recovery.restoredRecords > 0 || recovery.error,
+        );
+        if (!cancelled && relevant.length > 0) {
+          setRecoveryNotice(
+            relevant
+              .map((recovery) =>
+                recovery.error
+                  ? `Disco ${recovery.diskIndex}: no se pudo recuperar el journal (${recovery.error})`
+                  : `Disco ${recovery.diskIndex}: journal recuperado (${recovery.restoredRecords} regiones restauradas)`,
+              )
+              .join(" · "),
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setRecoveryNotice(`No se pudieron revisar journals pendientes: ${err}`);
+        }
+      }
+      if (!cancelled) {
+        await refresh();
+      }
+    };
+    void bootstrap();
+    return () => {
+      cancelled = true;
+    };
   }, [refresh]);
 
   useEffect(() => {
@@ -209,6 +246,7 @@ function App() {
           diskIndex: dialog.disk.index,
           partitionNumber: dialog.partition.number,
           newSizeBytes: bytes,
+          tableOnly: false,
         };
         break;
       }
@@ -252,6 +290,12 @@ function App() {
           {loading ? "Leyendo..." : "Actualizar"}
         </button>
       </header>
+
+      {recoveryNotice && (
+        <div className="notice" role="status">
+          {recoveryNotice}
+        </div>
+      )}
 
       {error && (
         <div className="error" role="alert">

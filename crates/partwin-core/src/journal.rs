@@ -191,17 +191,51 @@ fn validate_io(sector_size: u32, offset: u64, len: usize) -> Result<()> {
     Ok(())
 }
 
-/// Default journal location for operations on a physical disk.
+/// Directory where per-disk operation journals are stored.
 ///
 /// Uses `%LOCALAPPDATA%\\PartWin\\journals` when available, falling back to the
 /// system temporary directory.
-pub fn default_journal_path(disk_index: u32) -> PathBuf {
+pub fn journals_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(std::env::temp_dir);
-    base.join("PartWin")
-        .join("journals")
-        .join(format!("physical-disk-{disk_index}.journal"))
+    base.join("PartWin").join("journals")
+}
+
+/// Default journal location for operations on a physical disk.
+pub fn default_journal_path(disk_index: u32) -> PathBuf {
+    journals_dir().join(format!("physical-disk-{disk_index}.journal"))
+}
+
+/// Lists the journals left on disk by interrupted operations that have not
+/// been replayed yet, ordered by disk index.
+pub fn pending_journal_paths() -> Result<Vec<(u32, PathBuf)>> {
+    let dir = journals_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let mut pending = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("journal") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Some(index_text) = stem.strip_prefix("physical-disk-") else {
+            continue;
+        };
+        let Ok(index) = index_text.parse::<u32>() else {
+            continue;
+        };
+        pending.push((index, path));
+    }
+    pending.sort_by_key(|(index, _)| *index);
+    Ok(pending)
 }
 
 /// Replays a leftover journal file after a crash: restores all recorded regions

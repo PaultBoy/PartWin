@@ -2,13 +2,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Args, Parser, Subcommand};
+use serde_json::{Value, json};
 use partwin_core::fs::{self, FilesystemKind};
 use partwin_core::partition::gpt;
 use partwin_core::partition::table::TableModel;
 use partwin_core::service;
 use partwin_core::{
     BlockDevice, CreatePartitionOptions, DiskEngine, DiskInfo, Error, ImageDevice, PartitionInfo,
-    PartitionTable, WriteSession, enumerate_disks, recover_journal,
+    PartitionTable, PhysicalDiskDevice, WriteSession, enumerate_disks, recover_journal,
 };
 
 #[derive(Parser)]
@@ -32,6 +33,8 @@ enum Command {
     Resize(ResizeArgs),
     /// Mueve una partición y sus datos (delta positiva: hacia el final; negativa: hacia el inicio)
     Move(MoveArgs),
+    /// Recupera el journal pendiente de una operación interrumpida en un disco
+    Recover(RecoverArgs),
 }
 
 #[derive(Args)]
@@ -39,6 +42,9 @@ struct ListArgs {
     /// Archivo de imagen de disco a inspeccionar en lugar de los discos físicos
     #[arg(long, value_name = "PATH")]
     image: Option<PathBuf>,
+    /// Salida en formato JSON
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Args, Clone)]
@@ -76,6 +82,9 @@ struct FormatArgs {
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -100,6 +109,9 @@ struct CreateArgs {
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -112,6 +124,9 @@ struct DeleteArgs {
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -127,6 +142,12 @@ struct ResizeArgs {
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
+    /// Modifica solo la tabla de particiones (ignora el sistema de archivos)
+    #[arg(long)]
+    table_only: bool,
 }
 
 #[derive(Args)]
@@ -142,6 +163,16 @@ struct MoveArgs {
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct RecoverArgs {
+    /// Número de disco físico cuyo journal se quiere recuperar
+    #[arg(long)]
+    disk: u32,
 }
 
 fn main() -> ExitCode {
@@ -163,6 +194,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Delete(args) => delete_command(args),
         Command::Resize(args) => resize_command(args),
         Command::Move(args) => move_command(args),
+        Command::Recover(args) => recover_command(args),
     }
 }
 
@@ -178,22 +210,51 @@ fn list_command(args: ListArgs) -> Result<(), String> {
             sector_size,
             table: table.to_partition_table(sector_size),
         };
-        print_disk(&info);
+        if args.json {
+            print_json(&[info]);
+        } else {
+            print_disk(&info);
+        }
         return Ok(());
     }
 
     let disks = enumerate_disks().map_err(describe_error)?;
-    if disks.is_empty() {
-        println!("No se encontraron discos físicos.");
-    }
-    for disk in &disks {
-        print_disk(disk);
+    if args.json {
+        print_json(&disks);
+    } else {
+        if disks.is_empty() {
+            println!("No se encontraron discos físicos.");
+        }
+        for disk in &disks {
+            print_disk(disk);
+        }
     }
     Ok(())
 }
 
 fn format_command(args: FormatArgs) -> Result<(), String> {
     let target = args.device.resolve()?;
+    if args.dry_run {
+        let scheme = args.scheme.to_uppercase();
+        match &target {
+            Target::Disk(index) => {
+                let device = PhysicalDiskDevice::open_read_only(*index).map_err(describe_error)?;
+                println!(
+                    "[dry-run] Se formatearía el disco {index} ({} B) como {scheme}; no se realizaron cambios.",
+                    device.size_bytes()
+                );
+            }
+            Target::Image(path) => {
+                let device = ImageDevice::open(path, 512).map_err(|err| err.to_string())?;
+                println!(
+                    "[dry-run] Se formatearía la imagen {} ({} B) como {scheme}; no se realizaron cambios.",
+                    path.display(),
+                    device.size_bytes()
+                );
+            }
+        }
+        return Ok(());
+    }
     require_yes(args.yes, "formatear el disco")?;
     let scheme = args.scheme.clone();
 
@@ -257,6 +318,16 @@ fn create_command(args: CreateArgs) -> Result<(), String> {
         Some(text) => Some(parse_mbr_type(text)?),
         None => None,
     };
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        println!(
+            "[dry-run] Se crearía una partición de {} en {} ({}); no se realizaron cambios.",
+            format_size(size_bytes),
+            disk.path,
+            describe_scheme(&disk.table)
+        );
+        return Ok(());
+    }
     require_yes(args.yes, "crear una partición")?;
 
     let mut options = CreatePartitionOptions::new(size_bytes);
@@ -283,8 +354,17 @@ fn create_command(args: CreateArgs) -> Result<(), String> {
 
 fn delete_command(args: DeleteArgs) -> Result<(), String> {
     let target = args.device.resolve()?;
-    require_yes(args.yes, "eliminar una partición")?;
     let partition = args.partition;
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        find_partition(&disk, partition)?;
+        println!(
+            "[dry-run] Se eliminaría la partición {partition} de {}; no se realizaron cambios.",
+            disk.path
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "eliminar una partición")?;
     match target {
         Target::Disk(index) => service::delete_physical_partition(index, partition)
             .map_err(|err| err.to_string())?,
@@ -301,15 +381,45 @@ fn delete_command(args: DeleteArgs) -> Result<(), String> {
 fn resize_command(args: ResizeArgs) -> Result<(), String> {
     let target = args.device.resolve()?;
     let size_bytes = parse_size(&args.size)?;
-    require_yes(args.yes, "redimensionar una partición")?;
     let partition = args.partition;
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        let part = find_partition(&disk, partition)?;
+        let kind = inspect_partition_fs(&target, part.offset_bytes)?;
+        if args.table_only {
+            println!(
+                "[dry-run] Se modificaría solo la tabla de la partición {partition} a {} (--table-only); no se realizaron cambios.",
+                format_size(size_bytes)
+            );
+        } else {
+            match kind {
+                FilesystemKind::Ntfs | FilesystemKind::Fat | FilesystemKind::ExFat => println!(
+                    "[dry-run] Se redimensionaría la partición {partition} y su sistema de archivos {} a {}; no se realizaron cambios.",
+                    kind.label(),
+                    format_size(size_bytes)
+                ),
+                FilesystemKind::Raw => println!(
+                    "[dry-run] Se redimensionaría solo la tabla de la partición {partition} (sin FS) a {}; no se realizaron cambios.",
+                    format_size(size_bytes)
+                ),
+                other => {
+                    return Err(format!(
+                        "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usá --table-only",
+                        other.label()
+                    ));
+                }
+            }
+        }
+        return Ok(());
+    }
+    require_yes(args.yes, "redimensionar una partición")?;
     match target {
         Target::Disk(index) => {
-            service::resize_physical_partition(index, partition, size_bytes)
+            service::resize_physical_partition_with_options(index, partition, size_bytes, args.table_only)
                 .map_err(|err| err.to_string())?;
         }
         Target::Image(path) => with_image(&path, |device, journal_path| {
-            resize_image_partition(device, journal_path, partition, size_bytes)
+            resize_image_partition(device, journal_path, partition, size_bytes, args.table_only)
         })?,
     }
     println!(
@@ -324,6 +434,7 @@ fn resize_image_partition(
     journal_path: PathBuf,
     partition_number: u32,
     new_size_bytes: u64,
+    table_only: bool,
 ) -> Result<(), String> {
     recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
     let sector_size = device.sector_size();
@@ -333,12 +444,11 @@ fn resize_image_partition(
         .into_iter()
         .find(|partition| partition.number == partition_number)
         .ok_or_else(|| format!("la partición {partition_number} no existe"))?;
-    let boot = fs::read_partition_boot_sector(device, partition.offset_bytes)
+    let kind = fs::detect_partition(device, partition.offset_bytes)
         .map_err(|err| err.to_string())?;
-    let kind = fs::detect(&boot);
-    if kind != FilesystemKind::Raw {
+    if !table_only && kind != FilesystemKind::Raw {
         return Err(format!(
-            "redimensionar una partición con {} en una imagen todavía no está soportado; solo se pueden redimensionar particiones sin sistema de archivos o discos físicos (NTFS, reducción de FAT16/FAT32 y exFAT)",
+            "sistema de archivos {} no soportado para resize en imágenes; usá --table-only para modificar solo la tabla de particiones",
             kind.label()
         ));
     }
@@ -355,8 +465,18 @@ fn resize_image_partition(
 fn move_command(args: MoveArgs) -> Result<(), String> {
     let target = args.device.resolve()?;
     let delta_bytes = parse_signed_size(&args.delta)?;
-    require_yes(args.yes, "mover una partición")?;
     let partition = args.partition;
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        let part = find_partition(&disk, partition)?;
+        println!(
+            "[dry-run] Se movería la partición {partition} desde {} con delta {}; no se realizaron cambios.",
+            format_size(part.offset_bytes),
+            format_signed_size(delta_bytes)
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "mover una partición")?;
     match target {
         Target::Disk(index) => service::move_physical_partition(index, partition, delta_bytes)
             .map_err(|err| err.to_string())?,
@@ -553,4 +673,138 @@ fn format_signed_size(bytes: i64) -> String {
     } else {
         format!("+{}", format_size(bytes as u64))
     }
+}
+
+fn recover_command(args: RecoverArgs) -> Result<(), String> {
+    let restored = service::recover_disk_journal(args.disk).map_err(|err| err.to_string())?;
+    if restored == 0 {
+        println!("No había journal pendiente para el disco {}.", args.disk);
+    } else {
+        println!(
+            "Journal del disco {} recuperado: {} regiones restauradas.",
+            args.disk, restored
+        );
+    }
+    Ok(())
+}
+
+fn inspect_target(target: &Target) -> Result<DiskInfo, String> {
+    match target {
+        Target::Disk(index) => {
+            let mut device = PhysicalDiskDevice::open_read_only(*index).map_err(describe_error)?;
+            let sector_size = device.sector_size();
+            let table = TableModel::read_from(&mut device).map_err(|err| err.to_string())?;
+            Ok(DiskInfo {
+                index: *index,
+                path: format!(r"\\.\PhysicalDrive{index}"),
+                size_bytes: device.size_bytes(),
+                sector_size,
+                table: table.to_partition_table(sector_size),
+            })
+        }
+        Target::Image(path) => {
+            let mut device = ImageDevice::open(path, 512).map_err(|err| err.to_string())?;
+            let sector_size = device.sector_size();
+            let table = TableModel::read_from(&mut device).map_err(|err| err.to_string())?;
+            Ok(DiskInfo {
+                index: 0,
+                path: path.display().to_string(),
+                size_bytes: device.size_bytes(),
+                sector_size,
+                table: table.to_partition_table(sector_size),
+            })
+        }
+    }
+}
+
+fn find_partition(disk: &DiskInfo, number: u32) -> Result<PartitionInfo, String> {
+    let partitions: &[PartitionInfo] = match &disk.table {
+        PartitionTable::Gpt(table) => &table.partitions,
+        PartitionTable::Mbr(table) => &table.partitions,
+        PartitionTable::Unknown => &[],
+    };
+    partitions
+        .iter()
+        .find(|partition| partition.number == number)
+        .cloned()
+        .ok_or_else(|| format!("la partición {number} no existe"))
+}
+
+fn inspect_partition_fs(target: &Target, offset: u64) -> Result<FilesystemKind, String> {
+    match target {
+        Target::Disk(index) => {
+            let mut device = PhysicalDiskDevice::open_read_only(*index).map_err(describe_error)?;
+            fs::detect_partition(&mut device, offset).map_err(|err| err.to_string())
+        }
+        Target::Image(path) => {
+            let mut device = ImageDevice::open(path, 512).map_err(|err| err.to_string())?;
+            fs::detect_partition(&mut device, offset).map_err(|err| err.to_string())
+        }
+    }
+}
+
+fn describe_scheme(table: &PartitionTable) -> &'static str {
+    match table {
+        PartitionTable::Gpt(_) => "GPT",
+        PartitionTable::Mbr(_) => "MBR",
+        PartitionTable::Unknown => "desconocido",
+    }
+}
+
+fn partitions_json(partitions: &[PartitionInfo]) -> Vec<Value> {
+    partitions
+        .iter()
+        .map(|partition| {
+            json!({
+                "number": partition.number,
+                "offsetBytes": partition.offset_bytes,
+                "sizeBytes": partition.size_bytes,
+                "typeId": partition.type_id,
+                "typeName": partition.type_name,
+                "name": partition.name,
+                "uniqueId": partition.unique_id,
+                "attributes": partition.attributes,
+            })
+        })
+        .collect()
+}
+
+fn disk_to_json(disk: &DiskInfo) -> Value {
+    match &disk.table {
+        PartitionTable::Gpt(table) => json!({
+            "index": disk.index,
+            "path": disk.path,
+            "sizeBytes": disk.size_bytes,
+            "sectorSize": disk.sector_size,
+            "scheme": "gpt",
+            "diskGuid": table.disk_guid,
+            "diskSignature": Value::Null,
+            "partitions": partitions_json(&table.partitions),
+        }),
+        PartitionTable::Mbr(table) => json!({
+            "index": disk.index,
+            "path": disk.path,
+            "sizeBytes": disk.size_bytes,
+            "sectorSize": disk.sector_size,
+            "scheme": "mbr",
+            "diskGuid": Value::Null,
+            "diskSignature": table.disk_signature,
+            "partitions": partitions_json(&table.partitions),
+        }),
+        PartitionTable::Unknown => json!({
+            "index": disk.index,
+            "path": disk.path,
+            "sizeBytes": disk.size_bytes,
+            "sectorSize": disk.sector_size,
+            "scheme": "unknown",
+            "diskGuid": Value::Null,
+            "diskSignature": Value::Null,
+            "partitions": [],
+        }),
+    }
+}
+
+fn print_json(disks: &[DiskInfo]) {
+    let value = Value::Array(disks.iter().map(disk_to_json).collect());
+    println!("{}", serde_json::to_string_pretty(&value).unwrap_or_else(|_| "[]".into()));
 }

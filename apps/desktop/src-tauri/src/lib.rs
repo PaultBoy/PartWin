@@ -18,6 +18,14 @@ struct DiskDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct JournalRecoveryDto {
+    disk_index: u32,
+    restored_records: usize,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PartitionDto {
     number: u32,
     offset_bytes: u64,
@@ -134,8 +142,30 @@ fn resize_partition(
     disk_index: u32,
     partition_number: u32,
     new_size_bytes: u64,
+    table_only: Option<bool>,
 ) -> Result<(), String> {
-    service::resize_physical_partition(disk_index, partition_number, new_size_bytes)
+    service::resize_physical_partition_with_options(
+        disk_index,
+        partition_number,
+        new_size_bytes,
+        table_only.unwrap_or(false),
+    )
+    .map_err(error_message)
+}
+
+#[tauri::command]
+fn recover_journals() -> Result<Vec<JournalRecoveryDto>, String> {
+    service::recover_pending_journals()
+        .map(|recoveries| {
+            recoveries
+                .into_iter()
+                .map(|recovery| JournalRecoveryDto {
+                    disk_index: recovery.disk_index,
+                    restored_records: recovery.restored_records,
+                    error: recovery.error,
+                })
+                .collect()
+        })
         .map_err(error_message)
 }
 
@@ -154,7 +184,8 @@ pub fn run() {
             create_partition,
             delete_partition,
             resize_partition,
-            move_partition
+            move_partition,
+            recover_journals
         ])
         .run(tauri::generate_context!())
         .expect("error while running PartWin");

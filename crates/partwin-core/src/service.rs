@@ -2,7 +2,9 @@ use crate::block::BlockDevice;
 use crate::engine::{CreatePartitionOptions, DiskEngine};
 use crate::error::{Error, Result};
 use crate::fs::{self, FilesystemKind};
-use crate::journal::{WriteSession, default_journal_path, recover_journal};
+use crate::journal::{
+    WriteSession, default_journal_path, pending_journal_paths, recover_journal,
+};
 use crate::partition::table::TableModel;
 use crate::physical::{PhysicalDiskDevice, volumes_on_disk};
 
@@ -101,6 +103,18 @@ pub fn resize_physical_partition(
     partition_number: u32,
     new_size_bytes: u64,
 ) -> Result<()> {
+    resize_physical_partition_with_options(disk_index, partition_number, new_size_bytes, false)
+}
+
+/// Resizes a physical partition with an explicit override for unrecognized or
+/// unsupported filesystems. `table_only` skips all filesystem handling and only
+/// modifies the partition table entry, which can corrupt a filesystem.
+pub fn resize_physical_partition_with_options(
+    disk_index: u32,
+    partition_number: u32,
+    new_size_bytes: u64,
+    table_only: bool,
+) -> Result<()> {
     let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
     let device_sector_size = reader.sector_size();
     if new_size_bytes == 0 || !new_size_bytes.is_multiple_of(device_sector_size as u64) {
@@ -118,9 +132,19 @@ pub fn resize_physical_partition(
     let old_size_bytes = partition.size_bytes;
     let partition_offset_bytes = partition.offset_bytes;
     let boot = fs::read_partition_boot_sector(&mut reader, partition_offset_bytes)?;
+    let filesystem = fs::detect_partition(&mut reader, partition_offset_bytes)?;
     drop(reader);
 
-    match fs::detect(&boot) {
+    if table_only {
+        if new_size_bytes == old_size_bytes {
+            return Ok(());
+        }
+        return with_engine(disk_index, |engine| {
+            engine.resize_partition(partition_number, new_size_bytes)
+        });
+    }
+
+    match filesystem {
         FilesystemKind::Ntfs => resize_ntfs_partition(
             disk_index,
             partition_number,
@@ -152,6 +176,12 @@ pub fn resize_physical_partition(
             with_engine(disk_index, |engine| {
                 engine.resize_partition(partition_number, new_size_bytes)
             })
+        }
+        FilesystemKind::BitLocker | FilesystemKind::Refs | FilesystemKind::Ext | FilesystemKind::Unknown => {
+            Err(Error::Unsupported(format!(
+                "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usá --table-only",
+                filesystem.label()
+            )))
         }
     }
 }
@@ -1350,4 +1380,49 @@ fn grow_exfat_partition(
         };
     }
     Ok(())
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JournalRecovery {
+    pub disk_index: u32,
+    pub restored_records: usize,
+    pub error: Option<String>,
+}
+
+/// Replays every pending per-disk journal left by an interrupted operation.
+/// Each disk is reported independently so one failure does not block others.
+pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
+    let pending = pending_journal_paths()?;
+    let mut results = Vec::with_capacity(pending.len());
+    for (disk_index, path) in pending {
+        let outcome = (|| -> Result<usize> {
+            let mut device = PhysicalDiskDevice::open(disk_index)?;
+            recover_journal(&mut device, &path)
+        })();
+        match outcome {
+            Ok(restored_records) => results.push(JournalRecovery {
+                disk_index,
+                restored_records,
+                error: None,
+            }),
+            Err(err) => results.push(JournalRecovery {
+                disk_index,
+                restored_records: 0,
+                error: Some(err.to_string()),
+            }),
+        }
+    }
+    Ok(results)
+}
+
+/// Replays a pending journal for one specific disk, if any.
+pub fn recover_disk_journal(disk_index: u32) -> Result<usize> {
+    let path = default_journal_path(disk_index);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let mut device = PhysicalDiskDevice::open(disk_index)?;
+    let restored = recover_journal(&mut device, &path)?;
+    device.release_volume_locks();
+    let _ = device.update_properties();
+    Ok(restored)
 }

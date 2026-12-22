@@ -1,0 +1,39 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+
+      - name: Rust tests
+        run: cargo test
+
+      - name: Rust clippy (core + CLI)
+        run: cargo clippy -p partwin-core -p partwin-cli --all-targets -- -D warnings
+
+      - name: Rust clippy (desktop backend)
+        run: cargo clippy -p partwin-desktop -- -D warnings
+
+      - name: Desktop frontend dependencies
+        working-directory: apps/desktop
+        run: npm ci
+
+      - name: Desktop frontend build
+        working-directory: apps/desktop
+        run: npm run build
