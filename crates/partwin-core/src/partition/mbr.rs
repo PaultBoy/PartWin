@@ -144,6 +144,7 @@ pub fn parse_sector(sector: &[u8], sector_size: u32) -> Option<MbrTable> {
             name: None,
             unique_id: None,
             attributes: None,
+            active: Some(entry.boot_indicator == 0x80),
         });
     }
 

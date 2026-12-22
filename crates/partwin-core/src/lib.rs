@@ -11,7 +11,9 @@ pub mod service;
 
 pub use block::{BlockDevice, ImageDevice};
 pub use disk::{DiskInfo, enumerate_disks};
-pub use engine::{CreatePartitionOptions, DiskEngine, recover_move_plan};
+pub use engine::{
+    CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, recover_move_plan,
+};
 pub use error::{Error, Result};
 pub use fs::FilesystemKind;
 pub use journal::{

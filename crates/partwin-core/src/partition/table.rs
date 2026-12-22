@@ -438,6 +438,7 @@ impl TableModel {
                         },
                         unique_id: Some(entry.unique_id()),
                         attributes: Some(entry.attributes),
+                        active: None,
                     })
                 })
                 .collect(),
@@ -457,6 +458,7 @@ impl TableModel {
                         name: None,
                         unique_id: None,
                         attributes: None,
+                        active: Some(entry.boot_indicator == 0x80),
                     })
                 })
                 .collect(),

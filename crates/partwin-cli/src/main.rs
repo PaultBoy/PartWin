@@ -9,7 +9,8 @@ use partwin_core::partition::table::TableModel;
 use partwin_core::service;
 use partwin_core::{
     BlockDevice, CreatePartitionOptions, DiskEngine, DiskInfo, Error, ImageDevice, PartitionInfo,
-    PartitionTable, PhysicalDiskDevice, WriteSession, enumerate_disks, recover_journal,
+    PartitionMetadataUpdate, PartitionTable, PhysicalDiskDevice, WriteSession, enumerate_disks,
+    recover_journal,
     recover_move_plan,
 };
 
@@ -36,6 +37,8 @@ enum Command {
     Move(MoveArgs),
     /// Recupera el journal pendiente de una operación interrumpida en un disco
     Recover(RecoverArgs),
+    /// Edita metadatos de una partición (nombre/tipo/atributos GPT; tipo/activa MBR)
+    Edit(EditArgs),
 }
 
 #[derive(Args)]
@@ -170,6 +173,39 @@ struct MoveArgs {
 }
 
 #[derive(Args)]
+struct EditArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Número de partición
+    #[arg(long)]
+    partition: u32,
+    /// Nombre GPT (vacío para borrar)
+    #[arg(long)]
+    name: Option<String>,
+    /// GUID de tipo GPT
+    #[arg(long)]
+    gpt_type: Option<String>,
+    /// Atributos GPT (decimal o 0x... hexadecimal)
+    #[arg(long)]
+    attributes: Option<String>,
+    /// Tipo MBR (por ejemplo 0x07 o 0x17)
+    #[arg(long)]
+    mbr_type: Option<String>,
+    /// Marca la partición MBR como activa
+    #[arg(long)]
+    active: bool,
+    /// Quita la marca activa de la partición MBR
+    #[arg(long)]
+    inactive: bool,
+    /// Confirma la operación destructiva
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
 struct RecoverArgs {
     /// Número de disco físico cuyo journal se quiere recuperar
     #[arg(long)]
@@ -196,6 +232,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Resize(args) => resize_command(args),
         Command::Move(args) => move_command(args),
         Command::Recover(args) => recover_command(args),
+        Command::Edit(args) => edit_command(args),
     }
 }
 
@@ -305,6 +342,12 @@ fn format_image(
     table
         .write(&mut session, total_sectors, sector_size)
         .map_err(|err| err.to_string())?;
+    if scheme == "mbr" {
+        let zeros = vec![0u8; sector_size as usize];
+        session
+            .write_at(sector_size as u64, &zeros)
+            .map_err(|err| err.to_string())?;
+    }
     session.commit().map_err(|err| err.to_string())?;
     Ok(())
 }
@@ -772,6 +815,7 @@ fn partitions_json(partitions: &[PartitionInfo]) -> Vec<Value> {
                 "name": partition.name,
                 "uniqueId": partition.unique_id,
                 "attributes": partition.attributes,
+                "active": partition.active,
             })
         })
         .collect()
@@ -835,4 +879,84 @@ fn report_pending_recoveries() {
         }
         Err(err) => eprintln!("Aviso: no se pudieron revisar journals pendientes: {err}"),
     }
+}
+fn edit_command(args: EditArgs) -> Result<(), String> {
+    let target = args.device.resolve()?;
+    if args.active && args.inactive {
+        return Err("No se pueden usar --active e --inactive a la vez.".into());
+    }
+    let partition = args.partition;
+    let gpt_type_guid = match &args.gpt_type {
+        Some(text) => Some(
+            gpt::parse_guid(text)
+                .ok_or_else(|| format!("GUID de tipo GPT inválido: '{text}'"))?,
+        ),
+        None => None,
+    };
+    let attributes = match &args.attributes {
+        Some(text) => Some(parse_u64_hex(text)?),
+        None => None,
+    };
+    let mbr_type = match &args.mbr_type {
+        Some(text) => Some(parse_mbr_type(text)?),
+        None => None,
+    };
+    let active = if args.active {
+        Some(true)
+    } else if args.inactive {
+        Some(false)
+    } else {
+        None
+    };
+    let update = PartitionMetadataUpdate {
+        name: args.name.clone(),
+        gpt_type_guid,
+        attributes,
+        mbr_type,
+        active,
+    };
+    if update.name.is_none()
+        && update.gpt_type_guid.is_none()
+        && update.attributes.is_none()
+        && update.mbr_type.is_none()
+        && update.active.is_none()
+    {
+        return Err("No se indicó ningún cambio para la partición.".into());
+    }
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        find_partition(&disk, partition)?;
+        println!(
+            "[dry-run] Se editarían los metadatos de la partición {partition} de {}; no se realizaron cambios.",
+            disk.path
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "editar la partición")?;
+    match target {
+        Target::Disk(index) => {
+            service::edit_physical_partition(index, partition, &update)
+                .map_err(|err| err.to_string())?;
+        }
+        Target::Image(path) => with_image(&path, |device, journal_path| {
+            run_engine_op(device, journal_path, |engine| {
+                engine.update_partition_metadata(partition, &update)
+            })
+        })?,
+    }
+    println!("Partición {partition} actualizada.");
+    Ok(())
+}
+
+fn parse_u64_hex(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<u64>()
+    };
+    parsed.map_err(|_| format!("valor numérico inválido: '{text}'"))
 }

@@ -236,6 +236,7 @@ pub fn parse_entries(
             name,
             unique_id: Some(unique_id),
             attributes: Some(entry.attributes),
+            active: None,
         });
     }
 

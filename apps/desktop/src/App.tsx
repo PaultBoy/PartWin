@@ -11,6 +11,7 @@ type Partition = {
   name: string | null;
   uniqueId: string | null;
   attributes: number | null;
+  active: boolean | null;
 };
 
 type Disk = {
@@ -37,7 +38,20 @@ type DialogState =
   | { kind: "format"; disk: Disk; scheme: "gpt" | "mbr" }
   | { kind: "delete"; disk: Disk; partition: Partition }
   | { kind: "resize"; disk: Disk; partition: Partition }
-  | { kind: "move"; disk: Disk; partition: Partition };
+  | { kind: "move"; disk: Disk; partition: Partition }
+  | { kind: "edit"; disk: Disk; partition: Partition };
+
+const GPT_TYPES = [
+  { id: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", label: "Datos básicos (Microsoft)" },
+  { id: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B", label: "EFI System Partition" },
+  { id: "E3C9E316-0B5C-4DB8-817D-F92DF00215AE", label: "Microsoft Reserved" },
+  { id: "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC", label: "Windows Recovery" },
+  { id: "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3", label: "LDM Metadata" },
+  { id: "AF9B60A0-1431-4F62-BC68-3311714A69AD", label: "LDM Data" },
+  { id: "0FC63DAF-8483-4772-8E79-3D69D8477DE4", label: "Linux Filesystem" },
+  { id: "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F", label: "Linux Swap" },
+  { id: "21686148-6449-6E6F-744E-656564454649", label: "BIOS Boot Partition" },
+];
 
 const MIB = 1024 * 1024;
 const GIB = 1024 * MIB;
@@ -91,6 +105,8 @@ function dialogTitle(dialog: DialogState): string {
       return `Redimensionar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
     case "move":
       return `Mover partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+    case "edit":
+      return `Editar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
   }
 }
 
@@ -106,8 +122,32 @@ function confirmLabel(dialog: DialogState): string {
       return "Redimensionar";
     case "move":
       return "Mover";
+    case "edit":
+      return "Guardar cambios";
   }
 }
+
+function parseU64Input(value: string): number | null {
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const parsed = /^0x[0-9a-f]+$/i.test(trimmed)
+    ? Number.parseInt(trimmed.slice(2), 16)
+    : /^\d+$/.test(trimmed)
+      ? Number.parseInt(trimmed, 10)
+      : Number.NaN;
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+}
+
+function parseMbrTypeInput(value: string): number | null {
+  const trimmed = value.trim();
+  const parsed = /^0x[0-9a-f]{1,2}$/i.test(trimmed)
+    ? Number.parseInt(trimmed.slice(2), 16)
+    : /^\d{1,3}$/.test(trimmed)
+      ? Number.parseInt(trimmed, 10)
+      : Number.NaN;
+  return Number.isInteger(parsed) && parsed > 0 && parsed <= 255 ? parsed : null;
+}
+
 
 function App() {
   const [disks, setDisks] = useState<Disk[]>([]);
@@ -120,6 +160,12 @@ function App() {
   const [sizeValue, setSizeValue] = useState("1");
   const [sizeUnit, setSizeUnit] = useState<SizeUnit>("GiB");
   const [partitionName, setPartitionName] = useState("");
+  const [alignmentBytes, setAlignmentBytes] = useState(MIB);
+  const [editName, setEditName] = useState("");
+  const [editGptType, setEditGptType] = useState(GPT_TYPES[0].id);
+  const [editAttributes, setEditAttributes] = useState("0x0");
+  const [editMbrType, setEditMbrType] = useState("0x07");
+  const [editActive, setEditActive] = useState(false);
   const [direction, setDirection] = useState<"forward" | "backward">("forward");
 
   const refresh = useCallback(async () => {
@@ -172,7 +218,15 @@ function App() {
     setSizeValue("1");
     setSizeUnit("GiB");
     setPartitionName("");
+    setAlignmentBytes(MIB);
     setDirection("forward");
+    if (next.kind === "edit") {
+      setEditName(next.partition.name ?? "");
+      setEditGptType(next.partition.typeId);
+      setEditAttributes(`0x${(next.partition.attributes ?? 0).toString(16).toUpperCase()}`);
+      setEditMbrType(next.partition.typeId);
+      setEditActive(next.partition.active === true);
+    }
     setDialog(next);
   };
 
@@ -204,10 +258,48 @@ function App() {
           diskIndex: dialog.disk.index,
           sizeBytes: bytes,
           name: partitionName.trim() || null,
-          alignmentBytes: MIB,
+          alignmentBytes,
           gptTypeGuid: null,
           mbrType: null,
         };
+        break;
+      }
+      case "edit": {
+        command = "edit_partition";
+        if (dialog.disk.scheme === "gpt") {
+          const attrs = parseU64Input(editAttributes);
+          if (attrs === null) {
+            setDialogError("Ingresá atributos GPT válidos (0x... o decimal).");
+            return;
+          }
+          args = {
+            diskIndex: dialog.disk.index,
+            partitionNumber: dialog.partition.number,
+            name: editName,
+            gptTypeGuid: editGptType,
+            attributes: attrs,
+            mbrType: null,
+            active: null,
+          };
+        } else if (dialog.disk.scheme === "mbr") {
+          const mbrType = parseMbrTypeInput(editMbrType);
+          if (mbrType === null) {
+            setDialogError("Ingresá un tipo MBR válido (por ejemplo 0x07).");
+            return;
+          }
+          args = {
+            diskIndex: dialog.disk.index,
+            partitionNumber: dialog.partition.number,
+            name: null,
+            gptTypeGuid: null,
+            attributes: null,
+            mbrType,
+            active: editActive,
+          };
+        } else {
+          setDialogError("Este disco no tiene un esquema de particiones editable.");
+          return;
+        }
         break;
       }
       case "format":
@@ -372,6 +464,14 @@ function App() {
                             <button
                               type="button"
                               className="small"
+                              onClick={() => openDialog({ kind: "edit", disk, partition })}
+                              disabled={busy}
+                            >
+                              Editar
+                            </button>
+                            <button
+                              type="button"
+                              className="small"
                               onClick={() => openDialog({ kind: "resize", disk, partition })}
                               disabled={busy}
                             >
@@ -494,9 +594,22 @@ function App() {
                       placeholder="Datos"
                     />
                   </div>
+                  <div className="field">
+                    <label htmlFor="align-select">Alineación inicial</label>
+                    <select
+                      id="align-select"
+                      value={alignmentBytes}
+                      onChange={(event) => setAlignmentBytes(Number(event.currentTarget.value))}
+                      disabled={busy}
+                    >
+                      <option value={MIB}>1 MiB (recomendado)</option>
+                      <option value={4096}>4 KiB</option>
+                      <option value={512}>512 B</option>
+                    </select>
+                  </div>
                   <p className="hint">
-                    Se usará el primer espacio libre alineado a 1 MiB. Tipo: datos básicos en GPT
-                    (0x07 en MBR).
+                    Se usará el primer espacio libre con esta alineación. Tipo: datos básicos en
+                    GPT (0x07 en MBR).
                   </p>
                 </>
               )}
@@ -589,6 +702,89 @@ function App() {
                       Windows puede asignar otra letra de unidad al volumen movido.
                     </p>
                   </div>
+                </>
+              )}
+
+              {dialog.kind === "edit" && (
+                <>
+                  {dialog.disk.scheme === "gpt" && (
+                    <>
+                      <div className="field">
+                        <label htmlFor="edit-name">Nombre</label>
+                        <input
+                          id="edit-name"
+                          type="text"
+                          maxLength={36}
+                          value={editName}
+                          onChange={(event) => setEditName(event.currentTarget.value)}
+                          disabled={busy}
+                          autoFocus
+                        />
+                      </div>
+                      <div className="field">
+                        <label htmlFor="edit-type">Tipo GPT</label>
+                        <select
+                          id="edit-type"
+                          value={editGptType}
+                          onChange={(event) => setEditGptType(event.currentTarget.value)}
+                          disabled={busy}
+                        >
+                          {GPT_TYPES.map((type) => (
+                            <option key={type.id} value={type.id}>
+                              {type.label}
+                            </option>
+                          ))}
+                          {!GPT_TYPES.some((type) => type.id === editGptType) && (
+                            <option value={editGptType}>{editGptType}</option>
+                          )}
+                        </select>
+                        <p className="hint">Tipo actual: {dialog.partition.typeId}</p>
+                      </div>
+                      <div className="field">
+                        <label htmlFor="edit-attrs">Atributos GPT</label>
+                        <input
+                          id="edit-attrs"
+                          type="text"
+                          value={editAttributes}
+                          onChange={(event) => setEditAttributes(event.currentTarget.value)}
+                          disabled={busy}
+                        />
+                        <p className="hint">Valor hexadecimal (0x...) o decimal.</p>
+                      </div>
+                    </>
+                  )}
+                  {dialog.disk.scheme === "mbr" && (
+                    <>
+                      <div className="field">
+                        <label htmlFor="edit-mbr-type">Tipo MBR</label>
+                        <input
+                          id="edit-mbr-type"
+                          type="text"
+                          value={editMbrType}
+                          onChange={(event) => setEditMbrType(event.currentTarget.value)}
+                          disabled={busy}
+                          autoFocus
+                        />
+                        <p className="hint">
+                          Por ejemplo 0x07 (NTFS/exFAT) o 0x17 (oculta). Tipo actual:{" "}
+                          {dialog.partition.typeId}
+                        </p>
+                      </div>
+                      <label className="checkbox-field">
+                        <input
+                          type="checkbox"
+                          checked={editActive}
+                          onChange={(event) => setEditActive(event.currentTarget.checked)}
+                          disabled={busy}
+                        />
+                        Marcar como partición activa
+                      </label>
+                    </>
+                  )}
+                  <p className="hint">
+                    Solo se modifican los metadatos de la partición; no se toca el sistema de
+                    archivos ni los datos.
+                  </p>
                 </>
               )}
 

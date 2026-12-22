@@ -1,5 +1,7 @@
 use crate::block::BlockDevice;
-use crate::engine::{CreatePartitionOptions, DiskEngine, recover_move_plan};
+use crate::engine::{
+    CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, recover_move_plan,
+};
 use crate::error::{Error, Result};
 use crate::fs::{self, FilesystemKind};
 use crate::journal::{
@@ -56,6 +58,11 @@ pub fn format_physical_disk(disk_index: u32, scheme: &str) -> Result<()> {
     let mut session = crate::journal::WriteSession::begin(&mut device, Some(journal_path))?;
     table.validate(total_sectors, sector_size)?;
     table.write(&mut session, total_sectors, sector_size)?;
+    if scheme == "mbr" {
+        // Remove a stale GPT primary header so the disk is unambiguous.
+        let zeros = vec![0u8; sector_size as usize];
+        session.write_at(sector_size as u64, &zeros)?;
+    }
     session.commit()?;
     device.update_properties()?;
     Ok(())
@@ -1431,4 +1438,15 @@ pub fn recover_disk_journal(disk_index: u32) -> Result<usize> {
     device.release_volume_locks();
     let _ = device.update_properties();
     Ok(restored + usize::from(moved))
+}
+/// Edits partition metadata (GPT name/type/attributes or MBR type/active flag)
+/// on a physical disk.
+pub fn edit_physical_partition(
+    disk_index: u32,
+    partition_number: u32,
+    update: &PartitionMetadataUpdate,
+) -> Result<()> {
+    with_engine(disk_index, |engine| {
+        engine.update_partition_metadata(partition_number, update)
+    })
 }

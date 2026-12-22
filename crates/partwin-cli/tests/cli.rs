@@ -164,3 +164,73 @@ fn cli_mbr_operations_and_validation() {
 
     cleanup(&path);
 }
+
+#[test]
+fn cli_edit_partition_metadata_gpt_and_mbr() {
+    let path = temp_image("edit");
+    let path_str = path.to_str().unwrap();
+
+    // GPT: rename, change type GUID and attributes.
+    let out = partwin(&["format", "--image", path_str, "--scheme", "gpt", "--yes"]);
+    assert!(out.status.success(), "format failed: {}", stderr(&out));
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "4M", "--name", "Inicial", "--yes",
+    ]);
+    assert!(out.status.success(), "create failed: {}", stderr(&out));
+
+    // Dry-run must not touch the image.
+    let out = partwin(&[
+        "edit", "--image", path_str, "--partition", "1", "--name", "Otro", "--dry-run",
+    ]);
+    assert!(out.status.success(), "edit dry-run failed: {}", stderr(&out));
+    assert_eq!(
+        read_table(&path).partitions(512)[0].name.as_deref(),
+        Some("Inicial")
+    );
+
+    let out = partwin(&[
+        "edit",
+        "--image",
+        path_str,
+        "--partition",
+        "1",
+        "--name",
+        "Datos",
+        "--gpt-type",
+        "0FC63DAF-8483-4772-8E79-3D69D8477DE4",
+        "--attributes",
+        "0x1",
+        "--yes",
+    ]);
+    assert!(out.status.success(), "edit gpt failed: {}", stderr(&out));
+    let partition = read_table(&path).partitions(512).remove(0);
+    assert_eq!(partition.name.as_deref(), Some("Datos"));
+    assert_eq!(partition.type_id, "0FC63DAF-8483-4772-8E79-3D69D8477DE4");
+    assert_eq!(partition.attributes, Some(1));
+
+    // MBR: change type and active flag; activating a second partition clears the first.
+    let out = partwin(&["format", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(out.status.success(), "format mbr failed: {}", stderr(&out));
+    let out = partwin(&["create", "--image", path_str, "--size", "2M", "--yes"]);
+    assert!(out.status.success(), "create #1 failed: {}", stderr(&out));
+    let out = partwin(&["create", "--image", path_str, "--size", "2M", "--yes"]);
+    assert!(out.status.success(), "create #2 failed: {}", stderr(&out));
+
+    let out = partwin(&[
+        "edit", "--image", path_str, "--partition", "1", "--mbr-type", "0x17", "--active",
+        "--yes",
+    ]);
+    assert!(out.status.success(), "edit mbr #1 failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    assert_eq!(partitions[0].type_id, "0x17");
+    assert_eq!(partitions[0].active, Some(true));
+    assert_eq!(partitions[1].active, Some(false));
+
+    let out = partwin(&["edit", "--image", path_str, "--partition", "2", "--active", "--yes"]);
+    assert!(out.status.success(), "edit mbr #2 failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    assert_eq!(partitions[0].active, Some(false));
+    assert_eq!(partitions[1].active, Some(true));
+
+    cleanup(&path);
+}

@@ -54,6 +54,21 @@ impl CreatePartitionOptions {
     }
 }
 
+/// Metadata-only changes to an existing partition entry.
+#[derive(Debug, Clone, Default)]
+pub struct PartitionMetadataUpdate {
+    /// GPT partition name (empty clears it). Not valid for MBR.
+    pub name: Option<String>,
+    /// GPT partition type GUID. Not valid for MBR.
+    pub gpt_type_guid: Option<[u8; 16]>,
+    /// GPT attribute flags. Not valid for MBR.
+    pub attributes: Option<u64>,
+    /// MBR partition type byte (for example 0x07 or 0x17). Not valid for GPT.
+    pub mbr_type: Option<u8>,
+    /// MBR active/bootable flag. Setting `true` clears the flag on other entries.
+    pub active: Option<bool>,
+}
+
 struct MovePlanLba {
     index: usize,
     old_first: u64,
@@ -247,6 +262,118 @@ impl<'a> DiskEngine<'a> {
         self.flush_table()
     }
 
+    /// Updates partition metadata (name, type, attributes, active flag) without
+    /// touching partition contents or filesystem metadata.
+    pub fn update_partition_metadata(
+        &mut self,
+        number: u32,
+        update: &PartitionMetadataUpdate,
+    ) -> Result<()> {
+        if number == 0 {
+            return Err(Error::Operation("partition number must be >= 1".into()));
+        }
+        let index = (number - 1) as usize;
+        let mut changed = false;
+
+        match &mut self.table {
+            TableModel::Gpt(model) => {
+                if update.mbr_type.is_some() || update.active.is_some() {
+                    return Err(Error::Operation(
+                        "mbr_type/active solo son válidos para tablas MBR".into(),
+                    ));
+                }
+                let entry = model
+                    .entries
+                    .get_mut(index)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(|| {
+                        Error::Operation(format!("partition {number} does not exist"))
+                    })?;
+                if let Some(name) = &update.name {
+                    if name.encode_utf16().count() > 36 {
+                        return Err(Error::Operation(
+                            "el nombre GPT no puede superar 36 unidades UTF-16".into(),
+                        ));
+                    }
+                    if entry.name != *name {
+                        entry.name = name.clone();
+                        changed = true;
+                    }
+                }
+                if let Some(guid) = update.gpt_type_guid {
+                    if guid.iter().all(|&byte| byte == 0) {
+                        return Err(Error::Operation(
+                            "el GUID de tipo GPT no puede estar vacío".into(),
+                        ));
+                    }
+                    if entry.type_guid != guid {
+                        entry.type_guid = guid;
+                        changed = true;
+                    }
+                }
+                if let Some(attributes) = update.attributes
+                    && entry.attributes != attributes
+                {
+                    entry.attributes = attributes;
+                    changed = true;
+                }
+            }
+            TableModel::Mbr(model) => {
+                if update.name.is_some()
+                    || update.gpt_type_guid.is_some()
+                    || update.attributes.is_some()
+                {
+                    return Err(Error::Operation(
+                        "name/gpt_type_guid/attributes solo son válidos para tablas GPT"
+                            .into(),
+                    ));
+                }
+                if model.raw.entries.get(index).and_then(Option::as_ref).is_none() {
+                    return Err(Error::Operation(format!(
+                        "partition {number} does not exist"
+                    )));
+                }
+                if let Some(partition_type) = update.mbr_type {
+                    if partition_type == 0 {
+                        return Err(Error::Operation(
+                            "el tipo de partición MBR no puede ser 0".into(),
+                        ));
+                    }
+                    let entry = model.raw.entries[index].as_mut().unwrap();
+                    if entry.partition_type != partition_type {
+                        entry.partition_type = partition_type;
+                        changed = true;
+                    }
+                }
+                if let Some(active) = update.active {
+                    let currently_active =
+                        model.raw.entries[index].as_ref().unwrap().boot_indicator == 0x80;
+                    if active && !currently_active {
+                        for (other_index, slot) in model.raw.entries.iter_mut().enumerate() {
+                            if other_index == index {
+                                continue;
+                            }
+                            if let Some(other) = slot
+                                && other.boot_indicator == 0x80
+                            {
+                                other.boot_indicator = 0;
+                            }
+                        }
+                        model.raw.entries[index].as_mut().unwrap().boot_indicator = 0x80;
+                        changed = true;
+                    } else if !active && currently_active {
+                        model.raw.entries[index].as_mut().unwrap().boot_indicator = 0;
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        if changed {
+            self.flush_table()?;
+        }
+        Ok(())
+    }
     /// Resizes a partition entry.
     ///
     /// This only updates the partition table. For filesystems, shrinking or

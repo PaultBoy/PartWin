@@ -1,6 +1,9 @@
 use partwin_core::partition::gpt;
 use partwin_core::service;
-use partwin_core::{CreatePartitionOptions, DiskInfo, Error, PartitionInfo, PartitionTable, enumerate_disks};
+use partwin_core::{
+    CreatePartitionOptions, DiskInfo, Error, PartitionInfo, PartitionMetadataUpdate, PartitionTable,
+    enumerate_disks,
+};
 use serde::Serialize;
 
 #[derive(Serialize)]
@@ -35,6 +38,7 @@ struct PartitionDto {
     name: Option<String>,
     unique_id: Option<String>,
     attributes: Option<u64>,
+    active: Option<bool>,
 }
 
 impl From<PartitionInfo> for PartitionDto {
@@ -48,6 +52,7 @@ impl From<PartitionInfo> for PartitionDto {
             name: partition.name,
             unique_id: partition.unique_id,
             attributes: partition.attributes,
+            active: partition.active,
         }
     }
 }
@@ -177,6 +182,34 @@ fn move_partition(disk_index: u32, partition_number: u32, delta_bytes: i64) -> R
         .map_err(error_message)
 }
 
+#[tauri::command]
+fn edit_partition(
+    disk_index: u32,
+    partition_number: u32,
+    name: Option<String>,
+    gpt_type_guid: Option<String>,
+    attributes: Option<u64>,
+    mbr_type: Option<u8>,
+    active: Option<bool>,
+) -> Result<(), String> {
+    let gpt_type_guid = match gpt_type_guid {
+        Some(guid) => Some(
+            gpt::parse_guid(&guid)
+                .ok_or_else(|| format!("GUID de tipo GPT inválido: {guid}"))?,
+        ),
+        None => None,
+    };
+    let update = PartitionMetadataUpdate {
+        name,
+        gpt_type_guid,
+        attributes,
+        mbr_type,
+        active,
+    };
+    service::edit_physical_partition(disk_index, partition_number, &update)
+        .map_err(error_message)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -187,7 +220,8 @@ pub fn run() {
             delete_partition,
             resize_partition,
             move_partition,
-            recover_journals
+            recover_journals,
+            edit_partition
         ])
         .run(tauri::generate_context!())
         .expect("error while running PartWin");

@@ -15,6 +15,8 @@ pub struct PartitionInfo {
     pub name: Option<String>,
     pub unique_id: Option<String>,
     pub attributes: Option<u64>,
+    /// MBR active/bootable flag; None for GPT entries.
+    pub active: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -322,3 +322,11 @@ th {
   margin-bottom: 16px;
   font-size: 0.9rem;
 }
+
+.checkbox-field {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.88rem;
+  color: #c3cad2;
+}
