@@ -278,10 +278,49 @@ pub fn run_move_copy(
     move_path: &Path,
     staging_path: &Path,
 ) -> Result<()> {
+    let mut progress = |_done: u64, _total: u64| {};
+    let cancel = || false;
+    let completed = run_move_copy_with_hooks(
+        device,
+        plan,
+        move_path,
+        staging_path,
+        None,
+        &mut progress,
+        &cancel,
+    )?;
+    if !completed {
+        return Err(Error::Operation("operación cancelada".into()));
+    }
+    Ok(())
+}
+
+/// Like [`run_move_copy`], with progress reporting, cancellation and an
+/// optional undo journal that records the original destination bytes before
+/// every chunk write so a cancelled or rolled-back move can restore them.
+///
+/// Returns `Ok(false)` when cancellation was requested before a chunk write;
+/// in that case `plan` remains resumable and the caller is responsible for
+/// restoring the undo journal and removing the move plan.
+#[allow(clippy::too_many_arguments)]
+pub fn run_move_copy_with_hooks(
+    device: &mut dyn BlockDevice,
+    plan: &mut MovePlan,
+    move_path: &Path,
+    staging_path: &Path,
+    mut undo: Option<&mut crate::journal::Journal>,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &dyn Fn() -> bool,
+) -> Result<bool> {
     if plan.next_chunk >= plan.total_chunks {
-        return Ok(());
+        progress(plan.size_bytes(), plan.size_bytes());
+        return Ok(true);
     }
     while plan.next_chunk < plan.total_chunks {
+        if cancel() {
+            let _ = std::fs::remove_file(staging_path);
+            return Ok(false);
+        }
         let index = plan.next_chunk;
         let (start, len) = plan.chunk_range(index);
         let src = plan.old_offset() + start;
@@ -295,11 +334,18 @@ pub fn run_move_copy(
                 data
             }
         };
+        if let Some(undo_journal) = undo.as_deref_mut() {
+            let mut original = vec![0u8; payload.len()];
+            device.read_at(dst, &mut original)?;
+            undo_journal.record(dst, &original)?;
+        }
         device.write_at(dst, &payload)?;
         device.flush()?;
         plan.next_chunk += 1;
         plan.save_atomic(move_path)?;
+        let completed_bytes = (plan.next_chunk * plan.chunk_size).min(plan.size_bytes());
+        progress(completed_bytes, plan.size_bytes());
     }
     let _ = std::fs::remove_file(staging_path);
-    Ok(())
+    Ok(true)
 }

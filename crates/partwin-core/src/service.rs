@@ -34,6 +34,21 @@ fn with_engine<T>(
     Ok(value)
 }
 
+/// Applies a transactional plan of partition-table operations to a physical
+/// disk. Any error or cancellation rolls back the whole plan.
+pub fn apply_physical_plan(
+    disk_index: u32,
+    operations: &[crate::plan::PlanOperation],
+    progress: &mut dyn FnMut(crate::plan::PlanProgress),
+    cancel: &crate::plan::CancelToken,
+) -> Result<()> {
+    let (mut device, journal_path) = open_writable(disk_index)?;
+    crate::plan::execute_plan(&mut device, &journal_path, operations, progress, cancel)?;
+    device.release_volume_locks();
+    device.update_properties()?;
+    Ok(())
+}
+
 /// Formats a physical disk with an empty GPT or MBR partition table.
 pub fn format_physical_disk(disk_index: u32, scheme: &str) -> Result<()> {
     if scheme != "gpt" && scheme != "mbr" {

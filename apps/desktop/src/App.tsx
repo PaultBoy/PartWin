@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 
 type Partition = {
@@ -18,6 +19,7 @@ type Partition = {
 type Disk = {
   index: number;
   path: string;
+  imagePath: string | null;
   sizeBytes: number;
   sectorSize: number;
   scheme: "gpt" | "mbr" | "unknown";
@@ -39,6 +41,58 @@ type ConversionResult = {
 };
 
 type SizeUnit = "MiB" | "GiB";
+
+type PlanOperationDto =
+  | {
+      kind: "create";
+      sizeBytes: number;
+      name: string | null;
+      alignmentBytes: number;
+      gptTypeGuid: string | null;
+      mbrType: number | null;
+      logical: boolean;
+    }
+  | { kind: "delete"; partitionNumber: number }
+  | { kind: "resizeTable"; partitionNumber: number; newSizeBytes: number }
+  | { kind: "move"; partitionNumber: number; deltaBytes: number }
+  | {
+      kind: "edit";
+      partitionNumber: number;
+      name: string | null;
+      gptTypeGuid: string | null;
+      attributes: string | null;
+      mbrType: number | null;
+      active: boolean | null;
+      hidden: boolean | null;
+    };
+
+type QueuedOperation = {
+  id: number;
+  targetKey: string;
+  diskIndex: number;
+  imagePath: string | null;
+  label: string;
+  operation: PlanOperationDto;
+};
+
+function diskKey(disk: Disk): string {
+  return disk.imagePath ? `image:${disk.imagePath}` : `disk:${disk.index}`;
+}
+
+function diskLabel(disk: Disk): string {
+  return disk.imagePath ? `la imagen ${disk.imagePath}` : `el disco ${disk.index}`;
+}
+
+type PlanProgressEvent = {
+  operationIndex: number;
+  operationCount: number;
+  kind: string;
+  phase: string;
+  completedBytes: number;
+  totalBytes: number;
+};
+
+let queueIdCounter = 0;
 
 type DialogState =
   | { kind: "create"; disk: Disk }
@@ -81,6 +135,10 @@ function formatSize(bytes: number): string {
   return `${value.toFixed(2)} ${units[unit]}`;
 }
 
+function formatSigned(bytes: number): string {
+  return bytes < 0 ? `-${formatSize(Math.abs(bytes))}` : `+${formatSize(bytes)}`;
+}
+
 function schemeLabel(scheme: Disk["scheme"]): string {
   switch (scheme) {
     case "gpt":
@@ -105,27 +163,28 @@ function parseSizeInput(value: string, unit: SizeUnit): number | null {
 }
 
 function dialogTitle(dialog: DialogState): string {
+  const target = diskLabel(dialog.disk);
   switch (dialog.kind) {
     case "create":
-      return `Crear partición en Disco ${dialog.disk.index}`;
+      return `Crear partición en ${target}`;
     case "format":
-      return `Formatear Disco ${dialog.disk.index} como ${dialog.scheme.toUpperCase()}`;
+      return `Formatear ${target} como ${dialog.scheme.toUpperCase()}`;
     case "convert":
-      return `Convertir Disco ${dialog.disk.index} de ${dialog.disk.scheme.toUpperCase()} a ${dialog.scheme.toUpperCase()}`;
+      return `Convertir ${target} de ${dialog.disk.scheme.toUpperCase()} a ${dialog.scheme.toUpperCase()}`;
     case "delete":
-      return `Eliminar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+      return `Eliminar partición ${dialog.partition.number} de ${target}`;
     case "resize":
-      return `Redimensionar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+      return `Redimensionar partición ${dialog.partition.number} de ${target}`;
     case "move":
-      return `Mover partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+      return `Mover partición ${dialog.partition.number} de ${target}`;
     case "edit":
-      return `Editar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+      return `Editar partición ${dialog.partition.number} de ${target}`;
     case "format-fs":
-      return `Formatear partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+      return `Formatear partición ${dialog.partition.number} de ${target}`;
     case "letter":
-      return `Letra de unidad de la partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+      return `Letra de unidad de la partición ${dialog.partition.number} de ${target}`;
     case "label":
-      return `Etiqueta de volumen de la partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+      return `Etiqueta de volumen de la partición ${dialog.partition.number} de ${target}`;
   }
 }
 
@@ -190,6 +249,7 @@ function App() {
   const [sizeUnit, setSizeUnit] = useState<SizeUnit>("GiB");
   const [partitionName, setPartitionName] = useState("");
   const [createMbrType, setCreateMbrType] = useState("0x07");
+  const [createGptType, setCreateGptType] = useState(GPT_TYPES[0].id);
   const [createLogical, setCreateLogical] = useState(false);
   const [alignmentBytes, setAlignmentBytes] = useState(MIB);
   const [editName, setEditName] = useState("");
@@ -206,6 +266,13 @@ function App() {
   const [fsCloseHandles, setFsCloseHandles] = useState(false);
   const [driveLetterValue, setDriveLetterValue] = useState("");
   const [direction, setDirection] = useState<"forward" | "backward">("forward");
+  const [queue, setQueue] = useState<QueuedOperation[]>([]);
+  const [applyError, setApplyError] = useState<string | null>(null);
+  const [applyingPlan, setApplyingPlan] = useState(false);
+  const [planProgress, setPlanProgress] = useState<PlanProgressEvent | null>(null);
+  const [images, setImages] = useState<Disk[]>([]);
+  const imagePathsRef = useRef<string[]>([]);
+  const [resizeTableOnly, setResizeTableOnly] = useState(false);
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -225,7 +292,18 @@ function App() {
               )
               .join(" · "),
       );
-      setDisks(await invoke<Disk[]>("list_disks"));
+      const physical = await invoke<Disk[]>("list_disks");
+      const loadedImages = await Promise.all(
+        imagePathsRef.current.map(async (path) => {
+          try {
+            return await invoke<Disk>("open_image", { path });
+          } catch {
+            return null;
+          }
+        }),
+      );
+      setDisks(physical);
+      setImages(loadedImages.filter((disk): disk is Disk => disk !== null));
       setError(null);
     } catch (err) {
       setDisks([]);
@@ -235,9 +313,59 @@ function App() {
     }
   }, []);
 
+  const openImage = async () => {
+    if (busy || applyingPlan) {
+      return;
+    }
+    try {
+      const path = await invoke<string | null>("pick_image_file");
+      if (!path) {
+        return;
+      }
+      const disk = await invoke<Disk>("open_image", { path });
+      if (!imagePathsRef.current.includes(path)) {
+        imagePathsRef.current = [...imagePathsRef.current, path];
+      }
+      setImages((current) => [
+        ...current.filter((item) => item.imagePath !== path),
+        disk,
+      ]);
+      setRecoveryNotice(`Imagen abierta: ${path}.`);
+      setError(null);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
+  const closeImage = (path: string) => {
+    imagePathsRef.current = imagePathsRef.current.filter((item) => item !== path);
+    setImages((current) => current.filter((item) => item.imagePath !== path));
+    setQueue((current) => current.filter((item) => item.imagePath !== path));
+  };
+
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void listen<PlanProgressEvent>("plan-progress", (event) => {
+      if (!disposed) {
+        setPlanProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
 
   useEffect(() => {
     if (!dialog) {
@@ -258,9 +386,11 @@ function App() {
     setSizeUnit("GiB");
     setPartitionName("");
     setCreateMbrType("0x07");
+    setCreateGptType(GPT_TYPES[0].id);
     setCreateLogical(false);
     setAlignmentBytes(MIB);
     setDirection("forward");
+    setResizeTableOnly(false);
     if (next.kind === "edit") {
       setEditName(next.partition.name ?? "");
       setEditGptType(next.partition.typeId);
@@ -292,6 +422,79 @@ function App() {
     }
   };
 
+  const enqueueOperation = (
+    disk: Disk,
+    operation: PlanOperationDto,
+    label: string,
+  ) => {
+    queueIdCounter += 1;
+    setQueue((current) => [
+      ...current,
+      {
+        id: queueIdCounter,
+        targetKey: diskKey(disk),
+        diskIndex: disk.index,
+        imagePath: disk.imagePath,
+        label,
+        operation,
+      },
+    ]);
+    setDialog(null);
+    setDialogError(null);
+    setApplyError(null);
+  };
+
+  const removeQueued = (id: number) => {
+    setQueue((current) => current.filter((item) => item.id !== id));
+  };
+
+  const discardQueue = (targetKey: string) => {
+    setQueue((current) => current.filter((item) => item.targetKey !== targetKey));
+    setApplyError(null);
+  };
+
+  const applyQueued = async (disk: Disk) => {
+    const targetKey = diskKey(disk);
+    const pending = queue.filter((item) => item.targetKey === targetKey);
+    if (pending.length === 0 || applyingPlan || busy) {
+      return;
+    }
+    setApplyingPlan(true);
+    setPlanProgress(null);
+    setApplyError(null);
+    try {
+      await invoke("apply_plan", {
+        diskIndex: disk.imagePath ? null : disk.index,
+        imagePath: disk.imagePath,
+        operations: pending.map((item) => item.operation),
+      });
+      setQueue((current) => current.filter((item) => item.targetKey !== targetKey));
+      setRecoveryNotice(
+        `${diskLabel(disk)}: plan aplicado (${pending.length} operación${pending.length === 1 ? "" : "es"}).`,
+      );
+      await refresh();
+    } catch (err) {
+      const message = String(err);
+      if (message.includes("cancelada")) {
+        setApplyError("Plan cancelado; los cambios y los datos fueron revertidos.");
+      } else {
+        setApplyError(`El plan falló y se revirtió completo: ${message}`);
+      }
+      await refresh();
+    } finally {
+      setApplyingPlan(false);
+      setPlanProgress(null);
+    }
+  };
+
+  const cancelPlan = async () => {
+    try {
+      await invoke("cancel_plan");
+    } catch {
+      // Ignore cancellation request failures; the plan will finish normally.
+    }
+  };
+
   const execute = async () => {
     if (!dialog || busy) {
       return;
@@ -319,17 +522,26 @@ function App() {
           mbrType = parsedMbrType;
           logical = createLogical;
         }
-        command = "create_partition";
-        args = {
-          diskIndex: dialog.disk.index,
-          sizeBytes: bytes,
-          name: partitionName.trim() || null,
-          alignmentBytes,
-          gptTypeGuid: null,
-          mbrType,
-          logical,
-        };
-        break;
+        const name = partitionName.trim() || null;
+        const extra = logical
+          ? " (lógica)"
+          : mbrType !== null && [0x05, 0x0f, 0x85].includes(mbrType)
+            ? " (extendida)"
+            : "";
+        enqueueOperation(
+          dialog.disk,
+          {
+            kind: "create",
+            sizeBytes: bytes,
+            name,
+            alignmentBytes,
+            gptTypeGuid: dialog.disk.scheme === "gpt" ? createGptType : null,
+            mbrType,
+            logical,
+          },
+          `Crear partición de ${formatSize(bytes)}${name ? ` "${name}"` : ""}${extra}`,
+        );
+        return;
       }
       case "letter": {
         const trimmed = driveLetterValue.trim();
@@ -358,43 +570,49 @@ function App() {
         };
         break;
       case "edit": {
-        command = "edit_partition";
         if (dialog.disk.scheme === "gpt") {
           if (!isValidU64Input(editAttributes)) {
             setDialogError("Ingresá atributos GPT válidos (0x... o decimal).");
             return;
           }
-          args = {
-            diskIndex: dialog.disk.index,
-            partitionNumber: dialog.partition.number,
-            name: editName,
-            gptTypeGuid: editGptType,
-            attributes: editAttributes.trim(),
-            mbrType: null,
-            active: null,
-            hidden: editHidden,
-          };
+          enqueueOperation(
+            dialog.disk,
+            {
+              kind: "edit",
+              partitionNumber: dialog.partition.number,
+              name: editName,
+              gptTypeGuid: editGptType,
+              attributes: editAttributes.trim(),
+              mbrType: null,
+              active: null,
+              hidden: editHidden,
+            },
+            `Editar partición ${dialog.partition.number}`,
+          );
         } else if (dialog.disk.scheme === "mbr") {
           const mbrType = parseMbrTypeInput(editMbrType);
           if (mbrType === null) {
             setDialogError("Ingresá un tipo MBR válido (por ejemplo 0x07).");
             return;
           }
-          args = {
-            diskIndex: dialog.disk.index,
-            partitionNumber: dialog.partition.number,
-            name: null,
-            gptTypeGuid: null,
-            attributes: null,
-            mbrType,
-            active: dialog.partition.number <= 4 ? editActive : null,
-            hidden: editHidden,
-          };
+          enqueueOperation(
+            dialog.disk,
+            {
+              kind: "edit",
+              partitionNumber: dialog.partition.number,
+              name: null,
+              gptTypeGuid: null,
+              attributes: null,
+              mbrType,
+              active: dialog.partition.number <= 4 ? editActive : null,
+              hidden: editHidden,
+            },
+            `Editar partición ${dialog.partition.number}`,
+          );
         } else {
           setDialogError("Este disco no tiene un esquema de particiones editable.");
-          return;
         }
-        break;
+        return;
       }
       case "label":
         command = "set_partition_volume_label";
@@ -406,19 +624,30 @@ function App() {
         break;
       case "format":
         command = "format_disk";
-        args = { diskIndex: dialog.disk.index, scheme: dialog.scheme };
+        args = {
+          diskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
+          imagePath: dialog.disk.imagePath,
+          scheme: dialog.scheme,
+        };
         break;
       case "convert":
         command = "convert_disk";
-        args = { diskIndex: dialog.disk.index, scheme: dialog.scheme };
-        break;
-      case "delete":
-        command = "delete_partition";
         args = {
-          diskIndex: dialog.disk.index,
-          partitionNumber: dialog.partition.number,
+          diskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
+          imagePath: dialog.disk.imagePath,
+          scheme: dialog.scheme,
         };
         break;
+      case "delete":
+        enqueueOperation(
+          dialog.disk,
+          {
+            kind: "delete",
+            partitionNumber: dialog.partition.number,
+          },
+          `Eliminar partición ${dialog.partition.number}`,
+        );
+        return;
       case "resize": {
         if (bytes === null) {
           setDialogError("Ingresá un tamaño nuevo válido mayor que 0.");
@@ -426,10 +655,11 @@ function App() {
         }
         command = "resize_partition";
         args = {
-          diskIndex: dialog.disk.index,
+          diskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
+          imagePath: dialog.disk.imagePath,
           partitionNumber: dialog.partition.number,
           newSizeBytes: bytes,
-          tableOnly: false,
+          tableOnly: dialog.disk.imagePath ? resizeTableOnly : false,
         };
         break;
       }
@@ -438,13 +668,17 @@ function App() {
           setDialogError("Ingresá un desplazamiento válido mayor que 0.");
           return;
         }
-        command = "move_partition";
-        args = {
-          diskIndex: dialog.disk.index,
-          partitionNumber: dialog.partition.number,
-          deltaBytes: direction === "forward" ? bytes : -bytes,
-        };
-        break;
+        const deltaBytes = direction === "forward" ? bytes : -bytes;
+        enqueueOperation(
+          dialog.disk,
+          {
+            kind: "move",
+            partitionNumber: dialog.partition.number,
+            deltaBytes,
+          },
+          `Mover partición ${dialog.partition.number} ${formatSigned(deltaBytes)}`,
+        );
+        return;
       }
     }
 
@@ -457,7 +691,7 @@ function App() {
       if (dialog.kind === "convert" && result && typeof result === "object") {
         const conversion = result as ConversionResult;
         setRecoveryNotice(
-          `Disco ${dialog.disk.index} convertido de ${conversion.from.toUpperCase()} a ${conversion.to.toUpperCase()} (${conversion.partitions} particiones conservadas).`,
+          `${diskLabel(dialog.disk)} convertido de ${conversion.from.toUpperCase()} a ${conversion.to.toUpperCase()} (${conversion.partitions} particiones conservadas).`,
         );
       }
       setDialog(null);
@@ -481,9 +715,22 @@ function App() {
           <h1>PartWin</h1>
           <p>Gestor de particiones para Windows</p>
         </div>
-        <button type="button" onClick={() => void refresh()} disabled={loading || busy}>
-          {loading ? "Leyendo..." : "Actualizar"}
-        </button>
+        <div className="button-group">
+          <button
+            type="button"
+            onClick={() => void openImage()}
+            disabled={busy || applyingPlan}
+          >
+            Abrir imagen...
+          </button>
+          <button
+            type="button"
+            onClick={() => void refresh()}
+            disabled={loading || busy || applyingPlan}
+          >
+            {loading ? "Leyendo..." : "Actualizar"}
+          </button>
+        </div>
       </header>
 
       {recoveryNotice && (
@@ -498,17 +745,33 @@ function App() {
         </div>
       )}
 
-      {!loading && !error && disks.length === 0 && (
+      {!loading && !error && disks.length === 0 && images.length === 0 && (
         <p className="empty">No se encontraron discos físicos.</p>
       )}
 
       <section className="disks">
-        {disks.map((disk) => (
-          <article className="disk" key={disk.index}>
+        {[...disks, ...images].map((disk) => {
+          const targetKey = diskKey(disk);
+          const diskQueue = queue.filter((item) => item.targetKey === targetKey);
+          const hasQueue = diskQueue.length > 0;
+          return (
+          <article className="disk" key={targetKey}>
             <header className="disk-header">
               <div>
                 <h2>
-                  Disco {disk.index} <span className="path">{disk.path}</span>
+                  {disk.imagePath ? "Imagen" : `Disco ${disk.index}`}{" "}
+                  <span className="path">{disk.path}</span>
+                  {disk.imagePath && (
+                    <button
+                      type="button"
+                      className="small"
+                      onClick={() => closeImage(disk.imagePath as string)}
+                      disabled={busy || applyingPlan}
+                      style={{ marginLeft: "8px" }}
+                    >
+                      Cerrar imagen
+                    </button>
+                  )}
                 </h2>
                 <p className="meta">
                   {formatSize(disk.sizeBytes)} · {disk.sectorSize} B/sector ·{" "}
@@ -525,7 +788,7 @@ function App() {
                     type="button"
                     className="small primary"
                     onClick={() => openDialog({ kind: "create", disk })}
-                    disabled={busy}
+                    disabled={busy || applyingPlan}
                   >
                     Crear partición
                   </button>
@@ -533,7 +796,7 @@ function App() {
                     type="button"
                     className="small"
                     onClick={() => openDialog({ kind: "format", disk, scheme: "gpt" })}
-                    disabled={busy}
+                    disabled={busy || hasQueue || applyingPlan}
                   >
                     Formatear GPT
                   </button>
@@ -541,7 +804,7 @@ function App() {
                     type="button"
                     className="small"
                     onClick={() => openDialog({ kind: "format", disk, scheme: "mbr" })}
-                    disabled={busy}
+                    disabled={busy || hasQueue || applyingPlan}
                   >
                     Formatear MBR
                   </button>
@@ -556,7 +819,7 @@ function App() {
                           scheme: disk.scheme === "gpt" ? "mbr" : "gpt",
                         })
                       }
-                      disabled={busy}
+                      disabled={busy || hasQueue || applyingPlan}
                     >
                       {disk.scheme === "gpt" ? "Convertir a MBR" : "Convertir a GPT"}
                     </button>
@@ -564,6 +827,59 @@ function App() {
                 </div>
               </div>
             </header>
+
+            {hasQueue && (
+              <div className="queue-panel">
+                <div className="queue-header">
+                  <strong>Cola de cambios pendientes ({diskQueue.length})</strong>
+                  <button
+                    type="button"
+                    className="small"
+                    onClick={() => discardQueue(targetKey)}
+                    disabled={busy || applyingPlan}
+                  >
+                    Descartar cola
+                  </button>
+                </div>
+                <ol className="queue-list">
+                  {diskQueue.map((item) => (
+                    <li key={item.id}>
+                      <span>{item.label}</span>
+                      <button
+                        type="button"
+                        className="small"
+                        onClick={() => removeQueued(item.id)}
+                        disabled={busy || applyingPlan}
+                      >
+                        Quitar
+                      </button>
+                    </li>
+                  ))}
+                </ol>
+                <div className="queue-actions">
+                  <button
+                    type="button"
+                    className="small primary"
+                    onClick={() => void applyQueued(disk)}
+                    disabled={busy || applyingPlan}
+                  >
+                    {applyingPlan ? "Aplicando..." : `Aplicar todo (${diskQueue.length})`}
+                  </button>
+                </div>
+                <p className="hint">
+                  Las operaciones se ejecutan en orden dentro de una sola transacción; si una
+                  falla o se cancela, se revierte la tabla y también los datos sobrescritos por
+                  movimientos. Mientras haya una cola pendiente, las acciones de sistema de
+                  archivos, formato, conversión, letra y etiqueta quedan deshabilitadas.
+                </p>
+              </div>
+            )}
+
+            {applyError && diskQueue.length > 0 && (
+              <div className="error" role="alert">
+                {applyError}
+              </div>
+            )}
 
             {disk.partitions.length === 0 ? (
               <p className="empty">Sin particiones detectadas.</p>
@@ -599,7 +915,7 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "edit", disk, partition })}
-                              disabled={busy || isExtendedPartition(partition)}
+                              disabled={busy || applyingPlan || isExtendedPartition(partition)}
                             >
                               Editar
                             </button>
@@ -607,7 +923,12 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "resize", disk, partition })}
-                              disabled={busy || isExtendedPartition(partition)}
+                              disabled={
+                                busy ||
+                                applyingPlan ||
+                                hasQueue ||
+                                isExtendedPartition(partition)
+                              }
                             >
                               Redimensionar
                             </button>
@@ -615,7 +936,7 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "move", disk, partition })}
-                              disabled={busy || isExtendedPartition(partition)}
+                              disabled={busy || applyingPlan || isExtendedPartition(partition)}
                             >
                               Mover
                             </button>
@@ -623,7 +944,13 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "letter", disk, partition })}
-                              disabled={busy || isExtendedPartition(partition)}
+                              disabled={
+                                busy ||
+                                applyingPlan ||
+                                hasQueue ||
+                                Boolean(disk.imagePath) ||
+                                isExtendedPartition(partition)
+                              }
                             >
                               Letra
                             </button>
@@ -631,7 +958,13 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "label", disk, partition })}
-                              disabled={busy || isExtendedPartition(partition)}
+                              disabled={
+                                busy ||
+                                applyingPlan ||
+                                hasQueue ||
+                                Boolean(disk.imagePath) ||
+                                isExtendedPartition(partition)
+                              }
                             >
                               Etiqueta
                             </button>
@@ -639,7 +972,13 @@ function App() {
                               type="button"
                               className="small danger"
                               onClick={() => openDialog({ kind: "format-fs", disk, partition })}
-                              disabled={busy || isExtendedPartition(partition)}
+                              disabled={
+                                busy ||
+                                applyingPlan ||
+                                hasQueue ||
+                                Boolean(disk.imagePath) ||
+                                isExtendedPartition(partition)
+                              }
                             >
                               Formatear FS
                             </button>
@@ -647,7 +986,7 @@ function App() {
                               type="button"
                               className="small danger"
                               onClick={() => openDialog({ kind: "delete", disk, partition })}
-                              disabled={busy}
+                              disabled={busy || applyingPlan}
                             >
                               Eliminar
                             </button>
@@ -660,8 +999,68 @@ function App() {
               </div>
             )}
           </article>
-        ))}
+          );
+        })}
       </section>
+
+      {applyingPlan && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="plan-progress-title"
+        >
+          <div className="modal">
+            <header className="modal-header">
+              <h2 id="plan-progress-title">Aplicando plan de cambios</h2>
+            </header>
+            <div className="modal-body">
+              {planProgress ? (
+                <>
+                  <p className="plan-status">
+                    Operación {planProgress.operationIndex + 1} de {planProgress.operationCount}:{" "}
+                    {planProgress.kind} ({planProgress.phase})
+                  </p>
+                  <progress
+                    className="plan-progress"
+                    max={planProgress.phase === "copy" && planProgress.totalBytes > 0 ? planProgress.totalBytes : 100}
+                    value={
+                      planProgress.phase === "copy" && planProgress.totalBytes > 0
+                        ? planProgress.completedBytes
+                        : planProgress.phase === "done"
+                          ? 100
+                          : Math.round(
+                              ((planProgress.operationIndex +
+                                (planProgress.phase === "done" ? 1 : 0)) /
+                                Math.max(planProgress.operationCount, 1)) *
+                                100,
+                            )
+                    }
+                  />
+                  {planProgress.phase === "copy" && planProgress.totalBytes > 0 && (
+                    <p className="hint">
+                      Moviendo datos: {formatSize(planProgress.completedBytes)} /{" "}
+                      {formatSize(planProgress.totalBytes)}
+                    </p>
+                  )}
+                </>
+              ) : (
+                <p>Preparando el plan...</p>
+              )}
+              <p className="hint">
+                Si cancelás, la transacción se revierte y se restauran los datos sobrescritos por
+                movimientos. Las operaciones rápidas pueden terminar antes de procesar la
+                cancelación.
+              </p>
+            </div>
+            <footer className="modal-footer">
+              <button type="button" className="danger" onClick={() => void cancelPlan()}>
+                Cancelar plan
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
 
       {dialog && (
         <div
@@ -692,6 +1091,16 @@ function App() {
             </header>
 
             <div className="modal-body">
+              {(dialog.kind === "create" ||
+                dialog.kind === "delete" ||
+                dialog.kind === "edit" ||
+                dialog.kind === "move") && (
+                <p className="hint">
+                  Esta operación se agrega a la cola del disco; se aplicará al pulsar "Aplicar
+                  todo" en la tarjeta del disco.
+                </p>
+              )}
+
               {dialog.kind === "format" && (
                 <div className="warning-box">
                   <strong>Atención:</strong> se reescribirá la tabla de particiones del disco{" "}
@@ -779,6 +1188,23 @@ function App() {
                       <option value={512}>512 B</option>
                     </select>
                   </div>
+                  {dialog.disk.scheme === "gpt" && (
+                    <div className="field">
+                      <label htmlFor="create-gpt-type">Tipo GPT</label>
+                      <select
+                        id="create-gpt-type"
+                        value={createGptType}
+                        onChange={(event) => setCreateGptType(event.currentTarget.value)}
+                        disabled={busy}
+                      >
+                        {GPT_TYPES.map((type) => (
+                          <option key={type.id} value={type.id}>
+                            {type.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   {dialog.disk.scheme === "mbr" && (
                     <>
                       <div className="field">
@@ -845,6 +1271,24 @@ function App() {
                         <option value="GiB">GiB</option>
                       </select>
                     </div>
+                    {dialog.disk.imagePath && (
+                      <>
+                        <label className="checkbox-field">
+                          <input
+                            type="checkbox"
+                            checked={resizeTableOnly}
+                            onChange={(event) => setResizeTableOnly(event.currentTarget.checked)}
+                            disabled={busy}
+                          />
+                          Modificar solo la tabla de particiones
+                        </label>
+                        <p className="hint">
+                          En imágenes no se redimensionan sistemas de archivos. Si la partición
+                          contiene un FS, esta opción ajusta solo la tabla y puede dejarlo
+                          inconsistente.
+                        </p>
+                      </>
+                    )}
                     <p className="hint">
                       Tamaño actual: {formatSize(dialog.partition.sizeBytes)}. En NTFS se
                       redimensiona el sistema de archivos online. En FAT16/FAT32 y exFAT se puede

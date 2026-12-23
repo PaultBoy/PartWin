@@ -18,3 +18,4 @@ tauri-build = { version = "2", features = [] }
 partwin-core = { path = "../../../crates/partwin-core" }
 tauri = { version = "2", features = [] }
 serde.workspace = true
+windows-sys.workspace = true

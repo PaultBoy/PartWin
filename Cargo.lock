@@ -2122,6 +2122,7 @@ dependencies = [
  "serde",
  "tauri",
  "tauri-build",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]

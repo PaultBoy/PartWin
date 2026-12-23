@@ -28,6 +28,9 @@ Gestor de particiones para Windows escrito en Rust.
 - Particiones extendidas y lógicas MBR (EBR): lectura/escritura de la cadena de EBR, creación de la partición extendida (`--mbr-type 0x0F|0x05|0x85` / campo **Tipo MBR** en la UI), creación de particiones lógicas con `--logical` / checkbox en la UI (numeradas desde 5), edición de tipo, redimensionado, movimiento con reubicación de datos y actualización de metadatos del sistema de archivos, eliminación (al borrar la primera lógica la cadena se reapunta desde el inicio de la extendida; al quedar vacía se limpia el EBR) y visualización en `list`/UI como contenedor extendido. Para operaciones online que usan `IOCTL_DISK_GROW_PARTITION` (NTFS/FAT/exFAT) se resuelve el número de partición que asigna Windows mediante `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`, porque en MBR las lógicas no usan el mismo número que el slot del EBR. Las particiones con EBR no se convierten a GPT todavía (se rechazan de forma segura).
 - Movimientos crash-safe: plan de move con redo y progreso persistido por chunks (staging con CRC y escritura atómica del plan), recuperación automática de journals y planes de move al abrir la UI u operar un disco (ecover_move_plan), y tests de fallo inyectado a mitad de copia y crash antes de commit.\n- Pendiente: ver [ROADMAP.md](ROADMAP.md) para la priorización detallada (formateo de particiones, conversión MBR/GPT, clonado, agente offline, etc.).
 
+- Cola de operaciones en la UI (**Aplicar todo**): las acciones de crear, eliminar, editar y mover particiones se acumulan por disco con vista previa y se ejecutan en orden dentro de una sola transacción journalizada. Si una operación falla o se cancela, se revierte la tabla completa; los movimientos registran los bytes de destino sobrescritos en un journal de deshacer para restaurar también los datos. Durante la copia se emite progreso por chunk y se puede cancelar (botón **Cancelar plan**); un plan admite como máximo un movimiento para mantener la recuperación crash-safe.
+- Imágenes de disco en la UI (**Abrir imagen...**): se abren desde un diálogo nativo y se listan junto a los discos físicos para probar formateo, creación/eliminación/edición/movimiento/redimensionado (solo tabla mediante checkbox) y conversión MBR↔GPT sin permisos de administrador. Las operaciones de volumen montado (letra, etiqueta, formatear FS) quedan deshabilitadas en imágenes; también soportan la cola transaccional.
+
 ## Roadmap
 
 La priorización por impacto/esfuerzo y los criterios de salida están en [ROADMAP.md](ROADMAP.md).
@@ -87,6 +90,11 @@ partwin list --image disco.img
 ```
 
 Los tamaños aceptan sufijos binarios `K`, `M`, `G` y `T` (por ejemplo `512M`, `4G`).
+
+### Automatización y códigos de salida
+
+- `partwin list --json [--image archivo.img]` emite JSON; `--dry-run` valida y describe la operación sin escribir; `partwin recover --disk N` recupera el journal pendiente; `--table-only` limita `resize` a la entrada de la tabla.
+- Códigos de salida: `0` éxito; `1` error de operación, validación o permisos; `2` error de argumentos de línea de comandos (lo devuelve clap). Los errores se escriben en `stderr` y los resultados en `stdout`.
 
 ## Desarrollo
 

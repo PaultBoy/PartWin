@@ -1,22 +1,57 @@
+use std::path::Path;
+use std::sync::Mutex;
+
+use partwin_core::image as image_service;
 use partwin_core::partition::gpt;
+use partwin_core::plan::{CancelToken, PlanOperation, PlanProgress};
 use partwin_core::service;
 use partwin_core::{
     CreatePartitionOptions, DiskInfo, Error, PartitionInfo, PartitionMetadataUpdate, PartitionTable,
     enumerate_disks,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use tauri::Emitter;
+
+#[derive(Default)]
+struct AppState {
+    cancel: Mutex<Option<CancelToken>>,
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct DiskDto {
     index: u32,
     path: String,
+    image_path: Option<String>,
     size_bytes: u64,
     sector_size: u32,
     scheme: &'static str,
     disk_guid: Option<String>,
     disk_signature: Option<u32>,
     partitions: Vec<PartitionDto>,
+}
+
+enum Target {
+    Disk(u32),
+    Image(String),
+}
+
+fn resolve_target(
+    disk_index: Option<u32>,
+    image_path: Option<String>,
+) -> Result<Target, String> {
+    let image_path = image_path.filter(|path| !path.trim().is_empty());
+    match (disk_index, image_path) {
+        (Some(index), None) => Ok(Target::Disk(index)),
+        (None, Some(path)) => Ok(Target::Image(path)),
+        _ => Err("Indicá exactamente un disco físico o una imagen.".into()),
+    }
+}
+
+fn image_disk_dto(info: DiskInfo, path: String) -> DiskDto {
+    let mut dto = DiskDto::from(info);
+    dto.image_path = Some(path);
+    dto
 }
 
 #[derive(Serialize)]
@@ -99,6 +134,7 @@ impl From<DiskInfo> for DiskDto {
         Self {
             index: disk.index,
             path: disk.path,
+            image_path: None,
             size_bytes: disk.size_bytes,
             sector_size: disk.sector_size,
             scheme,
@@ -119,6 +155,193 @@ fn error_message(err: Error) -> String {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+enum PlanOperationDto {
+    Create {
+        size_bytes: u64,
+        name: Option<String>,
+        alignment_bytes: Option<u64>,
+        gpt_type_guid: Option<String>,
+        mbr_type: Option<u8>,
+        logical: Option<bool>,
+    },
+    Delete {
+        partition_number: u32,
+    },
+    ResizeTable {
+        partition_number: u32,
+        new_size_bytes: u64,
+    },
+    Move {
+        partition_number: u32,
+        delta_bytes: i64,
+    },
+    Edit {
+        partition_number: u32,
+        name: Option<String>,
+        gpt_type_guid: Option<String>,
+        attributes: Option<String>,
+        mbr_type: Option<u8>,
+        active: Option<bool>,
+        hidden: Option<bool>,
+    },
+}
+
+fn plan_operation_from_dto(dto: PlanOperationDto) -> Result<PlanOperation, String> {
+    match dto {
+        PlanOperationDto::Create {
+            size_bytes,
+            name,
+            alignment_bytes,
+            gpt_type_guid,
+            mbr_type,
+            logical,
+        } => {
+            let mut options = CreatePartitionOptions::new(size_bytes);
+            options.name = name.filter(|name| !name.is_empty());
+            if let Some(alignment) = alignment_bytes {
+                options.alignment_bytes = alignment;
+            }
+            if let Some(guid) = gpt_type_guid {
+                options.gpt_type_guid = Some(
+                    gpt::parse_guid(&guid)
+                        .ok_or_else(|| format!("GUID de tipo GPT inválido: {guid}"))?,
+                );
+            }
+            options.mbr_type = mbr_type;
+            options.logical = logical.unwrap_or(false);
+            Ok(PlanOperation::Create(options))
+        }
+        PlanOperationDto::Delete { partition_number } => Ok(PlanOperation::Delete {
+            partition_number,
+        }),
+        PlanOperationDto::ResizeTable {
+            partition_number,
+            new_size_bytes,
+        } => Ok(PlanOperation::ResizeTable {
+            partition_number,
+            new_size_bytes,
+        }),
+        PlanOperationDto::Move {
+            partition_number,
+            delta_bytes,
+        } => Ok(PlanOperation::Move {
+            partition_number,
+            delta_bytes,
+        }),
+        PlanOperationDto::Edit {
+            partition_number,
+            name,
+            gpt_type_guid,
+            attributes,
+            mbr_type,
+            active,
+            hidden,
+        } => {
+            let gpt_type_guid = match gpt_type_guid {
+                Some(guid) => Some(
+                    gpt::parse_guid(&guid)
+                        .ok_or_else(|| format!("GUID de tipo GPT inválido: {guid}"))?,
+                ),
+                None => None,
+            };
+            let attributes = match attributes {
+                Some(text) => Some(parse_u64_text(&text)?),
+                None => None,
+            };
+            Ok(PlanOperation::Edit {
+                partition_number,
+                update: PartitionMetadataUpdate {
+                    name,
+                    gpt_type_guid,
+                    attributes,
+                    mbr_type,
+                    active,
+                    hidden,
+                },
+            })
+        }
+    }
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PlanProgressDto {
+    operation_index: usize,
+    operation_count: usize,
+    kind: String,
+    phase: String,
+    completed_bytes: u64,
+    total_bytes: u64,
+}
+
+#[tauri::command]
+async fn apply_plan(
+    disk_index: Option<u32>,
+    image_path: Option<String>,
+    operations: Vec<PlanOperationDto>,
+    app: tauri::AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<(), String> {
+    let target = resolve_target(disk_index, image_path)?;
+    let operations = operations
+        .into_iter()
+        .map(plan_operation_from_dto)
+        .collect::<Result<Vec<_>, String>>()?;
+    let token = CancelToken::new();
+    if let Ok(mut guard) = state.cancel.lock() {
+        *guard = Some(token.clone());
+    }
+    let worker_token = token.clone();
+    let app_for_progress = app.clone();
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let mut progress = |event: PlanProgress| {
+            let _ = app_for_progress.emit(
+                "plan-progress",
+                PlanProgressDto {
+                    operation_index: event.operation_index,
+                    operation_count: event.operation_count,
+                    kind: event.kind.to_string(),
+                    phase: event.phase.to_string(),
+                    completed_bytes: event.completed_bytes,
+                    total_bytes: event.total_bytes,
+                },
+            );
+        };
+        match target {
+            Target::Disk(index) => {
+                service::apply_physical_plan(index, &operations, &mut progress, &worker_token)
+            }
+            Target::Image(path) => image_service::apply_image_plan(
+                Path::new(&path),
+                &operations,
+                &mut progress,
+                &worker_token,
+            ),
+        }
+    })
+    .await;
+    if let Ok(mut guard) = state.cancel.lock() {
+        *guard = None;
+    }
+    match joined {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(error_message(err)),
+        Err(err) => Err(format!("falló la ejecución del plan: {err}")),
+    }
+}
+
+#[tauri::command]
+fn cancel_plan(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    if let Ok(guard) = state.cancel.lock()
+        && let Some(token) = guard.as_ref()
+    {
+        token.cancel();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 fn list_disks() -> Result<Vec<DiskDto>, String> {
     // Best-effort automatic recovery of interrupted operations before listing.
@@ -129,24 +352,73 @@ fn list_disks() -> Result<Vec<DiskDto>, String> {
 }
 
 #[tauri::command]
-fn format_disk(disk_index: u32, scheme: String) -> Result<(), String> {
-    service::format_physical_disk(disk_index, &scheme).map_err(error_message)
+fn open_image(path: String) -> Result<DiskDto, String> {
+    let info = image_service::list_image(Path::new(&path)).map_err(error_message)?;
+    Ok(image_disk_dto(info, path))
 }
 
 #[tauri::command]
-fn convert_disk(disk_index: u32, scheme: String) -> Result<ConversionDto, String> {
-    service::convert_physical_disk_scheme(disk_index, &scheme)
-        .map(|outcome| ConversionDto {
-            from: outcome.from.to_string(),
-            to: outcome.to.to_string(),
-            partitions: outcome.partitions,
-        })
-        .map_err(error_message)
+fn pick_image_file() -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buffer = vec![0u16; 1024];
+    let filter: Vec<u16> = "Imágenes de disco (*.img;*.vhd;*.raw;*.dd)\0*.img;*.vhd;*.raw;*.dd\0Todos los archivos (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    let ok = unsafe { GetOpenFileNameW(&mut dialog) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
 #[tauri::command]
+fn format_disk(
+    disk_index: Option<u32>,
+    image_path: Option<String>,
+    scheme: String,
+) -> Result<(), String> {
+    match resolve_target(disk_index, image_path)? {
+        Target::Disk(index) => service::format_physical_disk(index, &scheme),
+        Target::Image(path) => image_service::format_image(Path::new(&path), &scheme),
+    }
+    .map_err(error_message)
+}
+
+#[tauri::command]
+fn convert_disk(
+    disk_index: Option<u32>,
+    image_path: Option<String>,
+    scheme: String,
+) -> Result<ConversionDto, String> {
+    let outcome = match resolve_target(disk_index, image_path)? {
+        Target::Disk(index) => service::convert_physical_disk_scheme(index, &scheme),
+        Target::Image(path) => image_service::convert_image_scheme(Path::new(&path), &scheme),
+    }
+    .map_err(error_message)?;
+    Ok(ConversionDto {
+        from: outcome.from.to_string(),
+        to: outcome.to.to_string(),
+        partitions: outcome.partitions,
+    })
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn create_partition(
-    disk_index: u32,
+    disk_index: Option<u32>,
+    image_path: Option<String>,
     size_bytes: u64,
     name: Option<String>,
     alignment_bytes: Option<u64>,
@@ -154,6 +426,7 @@ fn create_partition(
     mbr_type: Option<u8>,
     logical: Option<bool>,
 ) -> Result<(), String> {
+    let target = resolve_target(disk_index, image_path)?;
     let mut options = CreatePartitionOptions::new(size_bytes);
     options.name = name.filter(|name| !name.is_empty());
     if let Some(alignment) = alignment_bytes {
@@ -168,29 +441,53 @@ fn create_partition(
     options.mbr_type = mbr_type;
     options.logical = logical.unwrap_or(false);
 
-    service::create_physical_partition(disk_index, &options)
-        .map(|_| ())
-        .map_err(error_message)
+    match target {
+        Target::Disk(index) => service::create_physical_partition(index, &options)
+            .map(|_| ())
+            .map_err(error_message),
+        Target::Image(path) => image_service::create_image_partition(Path::new(&path), &options)
+            .map(|_| ())
+            .map_err(error_message),
+    }
 }
 
 #[tauri::command]
-fn delete_partition(disk_index: u32, partition_number: u32) -> Result<(), String> {
-    service::delete_physical_partition(disk_index, partition_number).map_err(error_message)
+fn delete_partition(
+    disk_index: Option<u32>,
+    image_path: Option<String>,
+    partition_number: u32,
+) -> Result<(), String> {
+    match resolve_target(disk_index, image_path)? {
+        Target::Disk(index) => service::delete_physical_partition(index, partition_number),
+        Target::Image(path) => {
+            image_service::delete_image_partition(Path::new(&path), partition_number)
+        }
+    }
+    .map_err(error_message)
 }
 
 #[tauri::command]
 fn resize_partition(
-    disk_index: u32,
+    disk_index: Option<u32>,
+    image_path: Option<String>,
     partition_number: u32,
     new_size_bytes: u64,
     table_only: Option<bool>,
 ) -> Result<(), String> {
-    service::resize_physical_partition_with_options(
-        disk_index,
-        partition_number,
-        new_size_bytes,
-        table_only.unwrap_or(false),
-    )
+    match resolve_target(disk_index, image_path)? {
+        Target::Disk(index) => service::resize_physical_partition_with_options(
+            index,
+            partition_number,
+            new_size_bytes,
+            table_only.unwrap_or(false),
+        ),
+        Target::Image(path) => image_service::resize_image_partition(
+            Path::new(&path),
+            partition_number,
+            new_size_bytes,
+            table_only.unwrap_or(false),
+        ),
+    }
     .map_err(error_message)
 }
 
@@ -211,9 +508,19 @@ fn recover_journals() -> Result<Vec<JournalRecoveryDto>, String> {
 }
 
 #[tauri::command]
-fn move_partition(disk_index: u32, partition_number: u32, delta_bytes: i64) -> Result<(), String> {
-    service::move_physical_partition(disk_index, partition_number, delta_bytes)
-        .map_err(error_message)
+fn move_partition(
+    disk_index: Option<u32>,
+    image_path: Option<String>,
+    partition_number: u32,
+    delta_bytes: i64,
+) -> Result<(), String> {
+    match resolve_target(disk_index, image_path)? {
+        Target::Disk(index) => service::move_physical_partition(index, partition_number, delta_bytes),
+        Target::Image(path) => {
+            image_service::move_image_partition(Path::new(&path), partition_number, delta_bytes)
+        }
+    }
+    .map_err(error_message)
 }
 
 fn parse_u64_text(text: &str) -> Result<u64, String> {
@@ -232,7 +539,8 @@ fn parse_u64_text(text: &str) -> Result<u64, String> {
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 fn edit_partition(
-    disk_index: u32,
+    disk_index: Option<u32>,
+    image_path: Option<String>,
     partition_number: u32,
     name: Option<String>,
     gpt_type_guid: Option<String>,
@@ -241,6 +549,7 @@ fn edit_partition(
     active: Option<bool>,
     hidden: Option<bool>,
 ) -> Result<(), String> {
+    let target = resolve_target(disk_index, image_path)?;
     let gpt_type_guid = match gpt_type_guid {
         Some(guid) => Some(
             gpt::parse_guid(&guid)
@@ -260,8 +569,13 @@ fn edit_partition(
         active,
         hidden,
     };
-    service::edit_physical_partition(disk_index, partition_number, &update)
-        .map_err(error_message)
+    match target {
+        Target::Disk(index) => service::edit_physical_partition(index, partition_number, &update),
+        Target::Image(path) => {
+            image_service::edit_image_partition(Path::new(&path), partition_number, &update)
+        }
+    }
+    .map_err(error_message)
 }
 
 #[tauri::command]
@@ -327,8 +641,11 @@ fn set_partition_drive_letter(
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             list_disks,
+            open_image,
+            pick_image_file,
             format_disk,
             convert_disk,
             create_partition,
@@ -339,7 +656,9 @@ pub fn run() {
             edit_partition,
             format_partition_filesystem,
             set_partition_volume_label,
-            set_partition_drive_letter
+            set_partition_drive_letter,
+            apply_plan,
+            cancel_plan
         ])
         .run(tauri::generate_context!())
         .expect("error while running PartWin");

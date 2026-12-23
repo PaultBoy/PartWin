@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
 use crate::fs;
-use crate::journal::WriteSession;
+use crate::journal::{Journal, WriteSession};
 use crate::move_plan::{self, MovePlan};
 use crate::partition::convert;
 use crate::partition::gpt::{GptEntry, GptHeader};
@@ -782,6 +782,21 @@ impl<'a> DiskEngine<'a> {
     /// and backup boot sectors before the table switch. FAT/exFAT relocation
     /// fixups are not implemented yet.
     pub fn move_partition(&mut self, number: u32, delta_bytes: i64) -> Result<()> {
+        let mut progress = |_done: u64, _total: u64| {};
+        let cancel = || false;
+        self.move_partition_with_hooks(number, delta_bytes, None, &mut progress, &cancel)
+    }
+
+    /// Moves a partition with progress, cancellation and an optional undo
+    /// journal used by transactional plans to roll back destination writes.
+    pub fn move_partition_with_hooks(
+        &mut self,
+        number: u32,
+        delta_bytes: i64,
+        undo: Option<&mut Journal>,
+        progress: &mut dyn FnMut(u64, u64),
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<()> {
         let ss = self.sector_size as u64;
         let delta_bytes_i128 = delta_bytes as i128;
         if delta_bytes_i128 % ss as i128 != 0 {
@@ -794,6 +809,9 @@ impl<'a> DiskEngine<'a> {
         }
         if delta_bytes == 0 {
             return Ok(());
+        }
+        if cancel() {
+            return Err(Error::Operation("operación cancelada".into()));
         }
 
         let plan = self.plan_move(number, delta_bytes_i128 / ss as i128)?;
@@ -817,12 +835,20 @@ impl<'a> DiskEngine<'a> {
             chunk_size,
         )?;
         copy_plan.save_atomic(&move_path)?;
-        move_plan::run_move_copy(
+        let completed = move_plan::run_move_copy_with_hooks(
             self.session.device_mut(),
             &mut copy_plan,
             &move_path,
             &staging_path,
+            undo,
+            progress,
+            cancel,
         )?;
+        if !completed {
+            let _ = std::fs::remove_file(&move_path);
+            let _ = std::fs::remove_file(&staging_path);
+            return Err(Error::Operation("operación cancelada".into()));
+        }
 
         let sector_size = self.sector_size as u64;
         let new_offset_bytes = plan
@@ -1301,7 +1327,7 @@ fn patch_moved_ntfs(
     let bytes_per_sector = primary.bytes_per_sector as u64;
     let hidden_sectors = u32::try_from(new_offset_bytes / bytes_per_sector).unwrap_or(0);
     fs::ntfs::set_hidden_sectors(&mut first_sector[..512], hidden_sectors)?;
-    session.write_raw(new_offset_bytes, first_sector)?;
+    session.write_at(new_offset_bytes, first_sector)?;
 
     if partition_size_bytes < bytes_per_sector * 2 {
         return Err(Error::Operation(
@@ -1330,7 +1356,7 @@ fn patch_moved_ntfs(
         &mut backup_buffer[within..within + 512],
         hidden_sectors,
     )?;
-    session.write_raw(aligned_start, &backup_buffer)?;
+    session.write_at(aligned_start, &backup_buffer)?;
 
     session.flush_device()?;
     Ok(())
@@ -1350,7 +1376,7 @@ fn patch_region(
     let mut buffer = vec![0u8; total_len];
     session.read_at(aligned_start, &mut buffer)?;
     patch(&mut buffer[within..within + len])?;
-    session.write_raw(aligned_start, &buffer)?;
+    session.write_at(aligned_start, &buffer)?;
     Ok(())
 }
 
@@ -1366,7 +1392,7 @@ fn patch_moved_fat(
     let hidden_sectors = u32::try_from(new_offset_bytes / bytes_per_sector)
         .map_err(|_| Error::Operation("FAT hidden sectors exceed the 32-bit field".into()))?;
     fs::fat::set_hidden_sectors(&mut first_sector[..512], hidden_sectors)?;
-    session.write_raw(new_offset_bytes, first_sector)?;
+    session.write_at(new_offset_bytes, first_sector)?;
 
     if let Some(backup_sector) = primary.backup_boot_sector_sector() {
         let backup_offset = new_offset_bytes + backup_sector * bytes_per_sector;
@@ -1433,7 +1459,7 @@ fn patch_moved_exfat(
     fs::exfat::write_boot_region_checksum(primary_region, bps)?;
     fs::exfat::write_boot_region_checksum(backup_region, bps)?;
 
-    session.write_raw(new_offset_bytes, &region)?;
+    session.write_at(new_offset_bytes, &region)?;
     session.flush_device()?;
     Ok(())
 }

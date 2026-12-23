@@ -52,10 +52,10 @@ Criterio de salida: crear partición + formatear + etiqueta + letra desde UI/CLI
 
 ## P3 — Usabilidad UI/CLI
 
-1. **Cola de operaciones y “Aplicar todo”** (L): acumular cambios (con vista previa) y ejecutarlos en una transacción con rollback; mostrar progreso y permitir cancelar durante copias largas (requiere progreso desde `engine`/servicio).
-2. **Diálogos de operación completos** (M): selector de tipo de partición, alineación, letra de unidad, etiqueta; mensajes de error localizados y ayuda contextual; estado de journals pendientes.
-3. **CLI para automatización** (M): `--json`, `--dry-run`, `recover`, `--table-only`, códigos de salida documentados.
-4. **Imágenes de disco en la UI** (S–M): abrir imágenes para probar operaciones sin administrador.
+1. **Cola de operaciones y “Aplicar todo”** (L): implementada en core (`plan.rs`: `PlanOperation`, `CancelToken`, `execute_plan`), servicio físico y UI por disco con vista previa de pasos, quitar/descartar, confirmación y aplicación transaccional. Rollback de tabla vía journal y de datos sobrescritos por movimientos mediante journal de deshacer; progreso por chunk vía evento Tauri `plan-progress`, barra de progreso y botón **Cancelar plan** (`cancel_plan`), con cancelación segura entre chunks que restaura los datos. Probado en tests core: rollback de plan fallido, restauración de datos tras movimiento completado y cancelación a mitad de copia con progreso verificado.
+2. **Diálogos de operación completos** (M): selector de tipo GPT/MBR (incluye tipo GPT al crear y tipo MBR extendida/lógica), alineación, letra de unidad, etiqueta de volumen, ocultar/mostrar, checkbox de resize solo-tabla en imágenes, mensajes de error localizados y ayuda contextual; avisos de recuperación de journals al refrescar.
+3. **CLI para automatización** (M): `list --json`, `--dry-run`, `recover`, `--table-only`, `--yes` y códigos de salida documentados en README (0 éxito, 1 error de operación/validación, 2 error de argumentos).
+4. **Imágenes de disco en la UI** (S–M): botón **Abrir imagen...** con diálogo nativo; listado y operaciones de tabla (formatear, crear/eliminar/editar/mover, resize solo-tabla, convertir MBR↔GPT, cola transaccional) sin administrador; acciones de volumen montado deshabilitadas.
 
 Criterio de salida: tarea larga con barra de progreso y cancelación; cola de dos operaciones con rollback verificado.
 
