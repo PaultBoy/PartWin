@@ -1653,6 +1653,11 @@ function App() {
                       </p>
                     </div>
                   )}
+                  <p className="hint">
+                    Un backup de disco puede restaurarse en un destino más chico si todas sus
+                    particiones entran; en ese caso se copian la tabla y las particiones y se
+                    descarta la cola no particionada.
+                  </p>
                   <div className="warning-box">
                     <strong>Atención:</strong> el contenido del destino se sobrescribe. Si se
                     restaura un backup de disco, se reemplaza la tabla de particiones y todos los

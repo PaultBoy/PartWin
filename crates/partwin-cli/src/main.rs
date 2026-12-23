@@ -541,7 +541,6 @@ fn restore_command(args: RestoreArgs) -> Result<(), String> {
     let dest_location = resolve_clone_location(&dest_target);
     let info = partwin_core::inspect_backup(&args.file).map_err(|err| err.to_string())?;
     if args.dry_run {
-        let disk = inspect_target(&dest_target)?;
         let preview = partwin_core::preview_restore_backup(
             &args.file,
             &dest_location,
@@ -554,9 +553,15 @@ fn restore_command(args: RestoreArgs) -> Result<(), String> {
                     "[dry-run] Se restauraría el backup del disco ({} datos, SHA-256 {}) sobre {} ({}); no se realizaron cambios.",
                     format_size(info.payload_bytes),
                     info.sha256,
-                    disk.path,
+                    dest_target_name(&dest_target),
                     format_size(preview.dest_size_bytes)
                 );
+                if preview.copy_bytes < preview.payload_bytes {
+                    println!(
+                        "[dry-run] El destino es más chico que el disco de origen: se restaurarán {} (tabla y particiones que entran) y se descartará la cola no particionada.",
+                        format_size(preview.copy_bytes)
+                    );
+                }
             }
             partwin_core::BackupKind::Partition => {
                 if preview.new_partition {
@@ -566,7 +571,7 @@ fn restore_command(args: RestoreArgs) -> Result<(), String> {
                         info.sha256,
                         preview.dest_partition,
                         format_size(preview.dest_offset_bytes),
-                        disk.path,
+                        dest_target_name(&dest_target),
                         format_size(preview.dest_size_bytes)
                     );
                 } else {
@@ -576,7 +581,7 @@ fn restore_command(args: RestoreArgs) -> Result<(), String> {
                         info.sha256,
                         preview.dest_partition,
                         format_size(preview.dest_offset_bytes),
-                        disk.path
+                        dest_target_name(&dest_target)
                     );
                 }
             }

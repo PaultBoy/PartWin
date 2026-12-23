@@ -1362,7 +1362,7 @@ fn decode_mbr_entry(cursor: &mut Cursor<'_>) -> Result<Option<MbrEntry>> {
     }
 }
 
-fn encode_table_blob(model: &TableModel) -> Vec<u8> {
+pub(crate) fn encode_table_blob(model: &TableModel) -> Vec<u8> {
     let mut out = Vec::new();
     match model {
         TableModel::Gpt(gpt) => {
@@ -1409,7 +1409,7 @@ fn encode_table_blob(model: &TableModel) -> Vec<u8> {
     out
 }
 
-fn decode_table_blob(bytes: &[u8], dest_size_bytes: u64, sector_size: u32) -> Result<TableModel> {
+pub(crate) fn decode_table_blob(bytes: &[u8], dest_size_bytes: u64, sector_size: u32) -> Result<TableModel> {
     let mut cursor = Cursor::new(bytes);
     match cursor.u8()? {
         0 => {
