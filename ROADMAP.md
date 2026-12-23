@@ -61,11 +61,11 @@ Criterio de salida: tarea larga con barra de progreso y cancelación; cola de do
 
 ## P4 — Profundidad de sistemas de archivos
 
-1. **Extender FAT/allocation bitmap para ampliar más allá del slack** (XL): mover la región de datos, extender FAT(s)/bitmap y actualizar boot/backup/FSInfo/checksums; requiere el motor de copia crash-safe de P1.
-2. **Shrink con reubicación de archivos/clusters** (XL): NTFS (mover archivos al final vía `FSCTL_MOVE_FILE` o implementación offline), FAT/exFAT (mover clusters y actualizar FAT/bitmap).
-3. **FAT12 resize** (M).
-4. **Soporte adicional**: detección/negativa segura para ReFS/BitLocker (P0); soporte real de resize/clonado ReFS o BitLocker es XL y se decide según demanda.
-5. **Preservar letra de unidad al mover particiones MBR** (M–L): reasignar la letra original tras el cambio de GUID de volumen (mount manager/`SetVolumeMountPoint`), o documentar y ofrecer reasignación guiada.
+1. **Extender FAT/allocation bitmap para ampliar más allá del slack** (XL): pendiente. Requiere mover la región de datos, extender FAT(s)/bitmap y actualizar boot/backup/FSInfo/checksums; bloqueado por el motor de copia masiva dentro del volumen.
+2. **Shrink con reubicación de archivos/clusters** (XL): pendiente. NTFS requiere `FSCTL_MOVE_FILE`/implementación offline; FAT/exFAT requieren reubicar cadenas de clusters y actualizar FAT/bitmap y entradas de directorio.
+3. **FAT12 resize** (M): implementado shrink/grow dentro del slack/capacidad existente (lectura de entradas FAT12 empaquetadas de 12 bits para verificar clusters libres, actualización de total de sectores y rechazo seguro de cambios de tipo FAT). Probado en VHD con volumen FAT12 montado (shrink 4M→3M, grow 3M→4M conservando archivo, rechazo de grow a 6M por cambio FAT12→FAT16).
+4. **Soporte adicional**: detección y rechazo seguro de ReFS/BitLocker/ext/desconocidos ya implementado en `fs::detect_partition` y validaciones de resize/format; soporte real de resize/clonado ReFS o BitLocker queda como XL según demanda.
+5. **Preservar letra de unidad al mover particiones MBR** (M–L): implementado en `service::move_physical_partition` y en planes de la cola (`apply_physical_plan`): captura la letra original, espera el volumen reubicado y reasigna con `SetVolumeMountPoint`; probado en VHD moviendo volúmenes FAT12 y NTFS montados conservando letra y datos.
 
 ## P5 — Clonado, migración y backup
 

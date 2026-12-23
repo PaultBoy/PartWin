@@ -1294,8 +1294,9 @@ function App() {
                       redimensiona el sistema de archivos online. En FAT16/FAT32 y exFAT se puede
                       reducir si el final del volumen está libre y ampliar solo dentro de la
                       capacidad ya reservada en las tablas FAT/allocation bitmap; ampliar más allá
-                      de ese límite no está soportado. FAT12 no soporta resize. En particiones sin
-                      sistema de archivos solo se ajusta la tabla.
+                      de ese límite o cruzar el tipo FAT no está soportado. FAT12 también admite
+                      shrink/grow dentro del slack. En particiones sin sistema de archivos solo se
+                      ajusta la tabla.
                     </p>
                   </div>
                 </>

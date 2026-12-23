@@ -87,9 +87,39 @@ impl FatBootSector {
 
     pub fn fat_entry_size(&self) -> Option<u8> {
         match self.fat_type {
-            FatType::Fat12 => None, // 12-bit entries are not supported by resizing yet
+            FatType::Fat12 => None, // 12-bit entries are packed, not fixed-size
             FatType::Fat16 => Some(2),
             FatType::Fat32 => Some(4),
+        }
+    }
+
+    /// Maximum number of FAT entries that fit in the existing FAT sectors.
+    pub fn fat_capacity_entries(&self) -> u64 {
+        let bytes = self.fat_size_sectors() as u64 * self.bytes_per_sector as u64;
+        match self.fat_type {
+            FatType::Fat12 => bytes * 2 / 3,
+            FatType::Fat16 => bytes / 2,
+            FatType::Fat32 => bytes / 4,
+        }
+    }
+
+    /// Byte offset of a cluster's FAT entry relative to the start of the FAT.
+    pub fn fat_entry_byte_offset(&self, cluster: u32) -> Option<u64> {
+        let index = cluster as u64;
+        match self.fat_type {
+            FatType::Fat12 => Some(index + index / 2),
+            FatType::Fat16 => index.checked_mul(2),
+            FatType::Fat32 => index.checked_mul(4),
+        }
+    }
+
+    /// Returns whether a cluster count keeps the same FAT type, as Windows
+    /// derives FAT12/FAT16/FAT32 from the cluster count.
+    pub fn matches_fat_type(&self, cluster_count: u32) -> bool {
+        match self.fat_type {
+            FatType::Fat12 => cluster_count < 4085,
+            FatType::Fat16 => (4085..65525).contains(&cluster_count),
+            FatType::Fat32 => cluster_count >= 65525,
         }
     }
 
@@ -505,6 +535,44 @@ mod tests {
         assert_eq!(info.free_count, 70);
         assert_eq!(info.next_free, 0xFFFF_FFFF);
         assert!(update_fsinfo_after_shrink(&mut sector, 1000, 1000).is_err());
+    }
+
+    fn synthetic_fat12() -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+        sector[3..11].copy_from_slice(b"MSDOS5.0");
+        sector[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        sector[0x0D] = 1;
+        sector[0x0E..0x10].copy_from_slice(&1u16.to_le_bytes());
+        sector[0x10] = 2;
+        sector[0x11..0x13].copy_from_slice(&224u16.to_le_bytes());
+        sector[0x13..0x15].copy_from_slice(&2880u16.to_le_bytes());
+        sector[0x15] = 0xF8;
+        sector[0x16..0x18].copy_from_slice(&9u16.to_le_bytes());
+        sector[0x18..0x1A].copy_from_slice(&18u16.to_le_bytes());
+        sector[0x1A..0x1C].copy_from_slice(&2u16.to_le_bytes());
+        sector[0x1C..0x20].copy_from_slice(&0u32.to_le_bytes());
+        sector[0x27..0x2B].copy_from_slice(&0x89AB_CDEFu32.to_le_bytes());
+        sector[0x36..0x3E].copy_from_slice(b"FAT12   ");
+        sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sector
+    }
+
+    #[test]
+    fn parses_fat12_and_resize_helpers() {
+        let mut sector = synthetic_fat12();
+        let boot = parse_boot_sector(&sector).unwrap();
+        assert_eq!(boot.fat_type, FatType::Fat12);
+        assert_eq!(boot.fat_entry_size(), None);
+        assert_eq!(boot.cluster_count(), Some(2847));
+        assert_eq!(boot.fat_capacity_entries(), 9 * 512 * 2 / 3);
+        assert_eq!(boot.fat_entry_byte_offset(2), Some(3));
+        assert_eq!(boot.fat_entry_byte_offset(3), Some(4));
+        assert_eq!(boot.fat_entry_byte_offset(4), Some(6));
+        assert!(boot.matches_fat_type(2847));
+        assert!(!boot.matches_fat_type(4085));
+        set_total_sectors(&mut sector, 3000).unwrap();
+        assert_eq!(parse_boot_sector(&sector).unwrap().total_sectors(), 3000);
     }
 
     #[test]

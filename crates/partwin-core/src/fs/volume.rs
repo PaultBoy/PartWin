@@ -297,6 +297,21 @@ pub fn set_drive_letter(volume_path: &str, letter: Option<char>) -> Result<()> {
     Ok(())
 }
 
+/// Returns the drive letter of a volume if it is mounted on one.
+pub fn current_drive_letter(volume_path: &str) -> Result<Option<char>> {
+    let volume_name = volume_name_with_slash(volume_path);
+    Ok(volume_mount_points(&volume_name)?.into_iter().find_map(|mount| {
+        if is_drive_letter_mount(&mount) {
+            mount
+                .chars()
+                .next()
+                .filter(|letter| letter.is_ascii_alphabetic())
+        } else {
+            None
+        }
+    }))
+}
+
 /// Changes the filesystem volume label of a mounted volume (empty clears it).
 pub fn set_volume_label(volume_path: &str, label: &str) -> Result<()> {
     if label.encode_utf16().count() > 32 {

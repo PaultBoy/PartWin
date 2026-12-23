@@ -1,3 +1,5 @@
+use std::time::{Duration, Instant};
+
 use crate::block::BlockDevice;
 use crate::engine::{
     CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, recover_move_plan,
@@ -35,18 +37,77 @@ fn with_engine<T>(
 }
 
 /// Applies a transactional plan of partition-table operations to a physical
-/// disk. Any error or cancellation rolls back the whole plan.
+/// disk. Any error or cancellation rolls back the whole plan. If the plan
+/// moves a mounted volume, its original drive letter is reassigned after the
+/// table commit.
 pub fn apply_physical_plan(
     disk_index: u32,
     operations: &[crate::plan::PlanOperation],
     progress: &mut dyn FnMut(crate::plan::PlanProgress),
     cancel: &crate::plan::CancelToken,
 ) -> Result<()> {
+    let move_letters = collect_plan_move_letters(disk_index, operations)?;
     let (mut device, journal_path) = open_writable(disk_index)?;
     crate::plan::execute_plan(&mut device, &journal_path, operations, progress, cancel)?;
     device.release_volume_locks();
     device.update_properties()?;
+    drop(device);
+    for (new_offset, letter) in move_letters {
+        restore_drive_letter_at_offset(disk_index, new_offset, letter)?;
+    }
     Ok(())
+}
+
+fn collect_plan_move_letters(
+    disk_index: u32,
+    operations: &[crate::plan::PlanOperation],
+) -> Result<Vec<(u64, char)>> {
+    let moves: Vec<(u32, i64)> = operations
+        .iter()
+        .filter_map(|operation| match operation {
+            crate::plan::PlanOperation::Move {
+                partition_number,
+                delta_bytes,
+            } => Some((*partition_number, *delta_bytes)),
+            _ => None,
+        })
+        .collect();
+    if moves.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (partitions, volumes) = {
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+        let sector_size = reader.sector_size();
+        let table = TableModel::read_from(&mut reader)?;
+        (table.partitions(sector_size), volumes_on_disk(disk_index)?)
+    };
+    let mut result = Vec::new();
+    for (partition_number, delta_bytes) in moves {
+        if delta_bytes == 0 {
+            continue;
+        }
+        let Some(partition) = partitions
+            .iter()
+            .find(|partition| partition.number == partition_number)
+        else {
+            continue;
+        };
+        let Some(volume) = volumes
+            .iter()
+            .find(|volume| volume.starting_offset == partition.offset_bytes as i64)
+        else {
+            continue;
+        };
+        let Ok(Some(letter)) = crate::fs::volume::current_drive_letter(&volume.path) else {
+            continue;
+        };
+        let Ok(new_offset) = u64::try_from(partition.offset_bytes as i128 + delta_bytes as i128)
+        else {
+            continue;
+        };
+        result.push((new_offset, letter));
+    }
+    Ok(result)
 }
 
 /// Formats a physical disk with an empty GPT or MBR partition table.
@@ -120,16 +181,83 @@ pub fn delete_physical_partition(disk_index: u32, partition_number: u32) -> Resu
 
 /// Moves a partition and its raw contents on a physical disk.
 ///
-/// NTFS volumes have their boot sector hidden-sectors field updated during the
-/// move.
+/// Filesystem boot sectors are updated during the move. If the moved partition
+/// had a mounted volume with a drive letter, the same letter is reassigned to
+/// the relocated volume after Windows rescans the disk.
 pub fn move_physical_partition(
     disk_index: u32,
     partition_number: u32,
     delta_bytes: i64,
 ) -> Result<()> {
+    let _ = recover_disk_journal(disk_index)?;
+    let old_offset = {
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+        let sector_size = reader.sector_size();
+        let table = TableModel::read_from(&mut reader)?;
+        table
+            .partitions(sector_size)
+            .into_iter()
+            .find(|partition| partition.number == partition_number)
+            .ok_or_else(|| {
+                Error::Operation(format!("la partición {partition_number} no existe"))
+            })?
+            .offset_bytes
+    };
+    let old_letter = volumes_on_disk(disk_index)?
+        .into_iter()
+        .find(|volume| volume.starting_offset == old_offset as i64)
+        .and_then(|volume| {
+            crate::fs::volume::current_drive_letter(&volume.path)
+                .ok()
+                .flatten()
+        });
+
     with_engine(disk_index, |engine| {
         engine.move_partition(partition_number, delta_bytes)
-    })
+    })?;
+
+    let Some(letter) = old_letter else {
+        return Ok(());
+    };
+    if delta_bytes == 0 {
+        return Ok(());
+    }
+    let new_offset = u64::try_from(old_offset as i128 + delta_bytes as i128).map_err(|_| {
+        Error::Operation("el desplazamiento deja la partición fuera del rango del disco".into())
+    })?;
+    restore_drive_letter_at_offset(disk_index, new_offset, letter)
+}
+
+fn restore_drive_letter_at_offset(
+    disk_index: u32,
+    new_offset: u64,
+    letter: char,
+) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Some(volume) = volumes_on_disk(disk_index)?
+            .into_iter()
+            .find(|volume| volume.starting_offset == new_offset as i64)
+        {
+            if crate::fs::volume::current_drive_letter(&volume.path).ok().flatten() == Some(letter) {
+                return Ok(());
+            }
+            return crate::fs::volume::set_drive_letter(&volume.path, Some(letter)).map_err(
+                |err| {
+                    Error::Operation(format!(
+                        "la partición se movió pero no se pudo conservar la letra {letter}: {err}"
+                    ))
+                },
+            );
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    Err(Error::Operation(format!(
+        "la partición se movió pero no se encontró su volumen en el nuevo offset; reasigná manualmente la letra {letter}"
+    )))
 }
 
 /// Resizes a partition on a physical disk, keeping filesystem metadata in sync
@@ -396,11 +524,56 @@ fn check_fat_clusters_free(
     if first_cluster > last_cluster {
         return Ok(());
     }
-    let entry_size = boot.fat_entry_size().ok_or_else(|| {
-        Error::Unsupported("redimensionar FAT12 todavía no está soportado".into())
-    })? as usize;
     let bps = boot.bytes_per_sector as u64;
     let fat_start = partition_offset_bytes + boot.reserved_sectors as u64 * bps;
+    if boot.fat_type == fs::fat::FatType::Fat12 {
+        if last_cluster as u64 >= boot.fat_capacity_entries() {
+            return Err(Error::Operation(format!(
+                "el cluster {last_cluster} queda fuera de la tabla FAT12 ({})",
+                boot.fat_capacity_entries()
+            )));
+        }
+        let mut cluster = first_cluster;
+        while cluster <= last_cluster {
+            let chunk_last = cluster.saturating_add(65_535).min(last_cluster);
+            let start_byte = boot
+                .fat_entry_byte_offset(cluster)
+                .ok_or_else(|| Error::Operation("offset de entrada FAT12 desbordado".into()))?;
+            let end_byte = boot
+                .fat_entry_byte_offset(chunk_last)
+                .and_then(|offset| offset.checked_add(2))
+                .ok_or_else(|| Error::Operation("offset de entrada FAT12 desbordado".into()))?;
+            let chunk_len = usize::try_from(end_byte - start_byte)
+                .map_err(|_| Error::Operation("bloque FAT12 demasiado grande".into()))?;
+            let bytes = read_device_bytes(device, fat_start + start_byte, chunk_len)?;
+            for current in cluster..=chunk_last {
+                let offset = boot
+                    .fat_entry_byte_offset(current)
+                    .ok_or_else(|| Error::Operation("offset de entrada FAT12 desbordado".into()))?
+                    - start_byte;
+                let offset = offset as usize;
+                let raw = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]);
+                let value = if current % 2 == 0 {
+                    raw & 0x0FFF
+                } else {
+                    (raw >> 4) & 0x0FFF
+                };
+                if value != 0 {
+                    return Err(Error::Operation(format!(
+                        "el cluster {current} está asignado y se requiere libre para redimensionar el volumen"
+                    )));
+                }
+            }
+            if chunk_last == last_cluster {
+                break;
+            }
+            cluster = chunk_last + 1;
+        }
+        return Ok(());
+    }
+    let entry_size = boot.fat_entry_size().ok_or_else(|| {
+        Error::Unsupported("tamaño de entrada FAT desconocido".into())
+    })? as usize;
     let start_byte = first_cluster as u64 * entry_size as u64;
     let end_byte = (last_cluster as u64 + 1) * entry_size as u64;
 
@@ -451,12 +624,6 @@ fn resize_fat_partition(
             &boot,
         );
     }
-    if boot.fat_type == fs::fat::FatType::Fat12 {
-        return Err(Error::Unsupported(
-            "redimensionar FAT12 todavía no está soportado".into(),
-        ));
-    }
-
     let bps = boot.bytes_per_sector as u64;
     if !new_size_bytes.is_multiple_of(bps) {
         return Err(Error::Operation(format!(
@@ -480,6 +647,13 @@ fn resize_fat_partition(
         return Err(Error::Operation(
             "el tamaño nuevo requiere más clusters que el volumen actual".into(),
         ));
+    }
+    if !boot.matches_fat_type(new_cluster_count) {
+        return Err(Error::Unsupported(format!(
+            "el nuevo tamaño cambia el tipo de FAT ({} → {} clusters); convertir entre FAT12/16/32 no está soportado",
+            fat_type_label(boot.fat_type),
+            new_cluster_count
+        )));
     }
     let removed_clusters = old_cluster_count - new_cluster_count;
     if removed_clusters > 0 {
@@ -595,7 +769,13 @@ fn resize_fat_partition(
 
     let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes)
         .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
-    if let Err(err) = device.grow_partition(partition_number, -shrink_bytes) {
+    let windows_partition_number = device.resolve_partition_number(partition_offset_bytes)
+        .map_err(|err| {
+            Error::Operation(format!(
+                "no se pudo resolver el número de partición de Windows para la partición {partition_number}: {err}"
+            ))
+        })?;
+    if let Err(err) = device.grow_partition(windows_partition_number, -shrink_bytes) {
         // Compensate: restore the original filesystem metadata.
         let restore_result = (|| -> Result<()> {
             let mut session = WriteSession::begin(&mut device, Some(journal_path.clone()))?;
@@ -943,7 +1123,13 @@ fn resize_exfat_partition(
 
     let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes)
         .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
-    if let Err(err) = device.grow_partition(partition_number, -shrink_bytes) {
+    let windows_partition_number = device.resolve_partition_number(partition_offset_bytes)
+        .map_err(|err| {
+            Error::Operation(format!(
+                "no se pudo resolver el número de partición de Windows para la partición {partition_number}: {err}"
+            ))
+        })?;
+    if let Err(err) = device.grow_partition(windows_partition_number, -shrink_bytes) {
         let restore_result = (|| -> Result<()> {
             let mut session = WriteSession::begin(&mut device, Some(journal_path.clone()))?;
             for (offset, buffer) in &originals {
@@ -973,11 +1159,6 @@ fn grow_fat_partition(
     boot: &fs::fat::FatBootSector,
 ) -> Result<()> {
     let label = fat_type_label(boot.fat_type);
-    if boot.fat_type == fs::fat::FatType::Fat12 {
-        return Err(Error::Unsupported(
-            "redimensionar FAT12 todavía no está soportado".into(),
-        ));
-    }
     let bps = boot.bytes_per_sector as u64;
     if !new_size_bytes.is_multiple_of(bps) {
         return Err(Error::Operation(format!(
@@ -1002,10 +1183,13 @@ fn grow_fat_partition(
             "el tamaño nuevo reduciría la cantidad de clusters".into(),
         ));
     }
-    let entry_size = boot.fat_entry_size().ok_or_else(|| {
-        Error::Unsupported("redimensionar FAT12 todavía no está soportado".into())
-    })? as u64;
-    let capacity_entries = boot.fat_size_sectors() as u64 * bps / entry_size;
+    if !boot.matches_fat_type(new_cluster_count) {
+        return Err(Error::Unsupported(format!(
+            "el nuevo tamaño cambia el tipo de FAT ({} → {} clusters); convertir entre FAT12/16/32 no está soportado",
+            label, new_cluster_count
+        )));
+    }
+    let capacity_entries = boot.fat_capacity_entries();
     if new_cluster_count as u64 + 2 > capacity_entries {
         return Err(Error::Unsupported(format!(
             "la tabla FAT existente de {label} no tiene capacidad para {} clusters (capacidad {}); ampliar más allá de ese límite requiere extender la FAT y no está soportado",
