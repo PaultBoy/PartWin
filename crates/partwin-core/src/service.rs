@@ -397,8 +397,17 @@ fn resize_ntfs_partition(
     }
 
     if new_size_bytes < old_size_bytes {
-        let keep_lcn = new_size_bytes / ntfs.cluster_size_bytes() as u64;
-        fs::relocate::relocate_volume_tail(&volume.path, keep_lcn, false)?;
+        let partition_clusters = new_size_bytes / ntfs.cluster_size_bytes() as u64;
+        if partition_clusters <= 1 {
+            return Err(Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el volumen NTFS".into(),
+            ));
+        }
+        // NTFS reserves the last cluster of the volume for the backup boot
+        // region, so the usable cluster count is one less than the partition
+        // cluster count.
+        let keep_lcn = partition_clusters - 1;
+        fs::relocate::relocate_volume_tail(&volume.path, keep_lcn)?;
         let fs_shrunk = new_sectors < current_volume_sectors;
         if fs_shrunk {
             fs::volume::shrink_volume(&volume.path, new_sectors)?;
@@ -1159,7 +1168,7 @@ fn resize_exfat_partition(
             .into_iter()
             .find(|volume| volume.starting_offset == partition_offset_bytes as i64)
     {
-        fs::relocate::relocate_volume_tail(&volume.path, new_cluster_count as u64, true)?;
+        fs::relocate::relocate_volume_tail(&volume.path, new_cluster_count as u64)?;
     }
     let bitmaps = {
         let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
