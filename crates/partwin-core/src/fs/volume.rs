@@ -7,7 +7,8 @@ use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALI
 use windows_sys::Win32::Foundation::ERROR_MORE_DATA;
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteVolumeMountPointW, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetLogicalDrives, GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, SetVolumeMountPointW,
+    GetLogicalDrives, GetVolumePathNamesForVolumeNameW, OPEN_EXISTING, SetVolumeLabelW,
+    SetVolumeMountPointW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
@@ -292,6 +293,32 @@ pub fn set_drive_letter(volume_path: &str, letter: Option<char>) -> Result<()> {
                 }
             }
         }
+    }
+    Ok(())
+}
+
+/// Changes the filesystem volume label of a mounted volume (empty clears it).
+pub fn set_volume_label(volume_path: &str, label: &str) -> Result<()> {
+    if label.encode_utf16().count() > 32 {
+        return Err(Error::Operation(
+            "la etiqueta del volumen no puede superar 32 caracteres".into(),
+        ));
+    }
+    let volume_name = volume_name_with_slash(volume_path);
+    let mount_points = volume_mount_points(&volume_name).unwrap_or_default();
+    let root = mount_points
+        .iter()
+        .find(|mount| is_drive_letter_mount(mount))
+        .cloned()
+        .unwrap_or(volume_name);
+    let root_wide = to_wide(&root);
+    let label_wide = to_wide(label);
+    let ok = unsafe { SetVolumeLabelW(root_wide.as_ptr(), label_wide.as_ptr()) };
+    if ok == 0 {
+        return Err(Error::Operation(format!(
+            "no se pudo cambiar la etiqueta del volumen {volume_path}: {}",
+            io::Error::last_os_error()
+        )));
     }
     Ok(())
 }

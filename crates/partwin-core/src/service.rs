@@ -1624,6 +1624,17 @@ pub fn format_partition_filesystem_with_options(
     )))
 }
 
+/// Changes the filesystem volume label of a mounted partition volume.
+pub fn set_partition_volume_label(
+    disk_index: u32,
+    partition_number: u32,
+    label: &str,
+) -> Result<()> {
+    let _ = recover_disk_journal(disk_index)?;
+    let volume = find_volume_for_partition(disk_index, partition_number)?;
+    crate::fs::volume::set_volume_label(&volume.path, label)
+}
+
 /// Assigns a drive letter to the volume of a partition, or removes its drive
 /// letter when `letter` is `None`.
 pub fn set_partition_drive_letter(

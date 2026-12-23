@@ -1368,3 +1368,145 @@ fn mbr_logical_requires_extended_container() {
     drop(dev);
     cleanup(&paths);
 }
+
+#[test]
+fn partition_hide_show_gpt_and_mbr() {
+    use partwin_core::partition::table::GPT_ATTRIBUTE_HIDDEN;
+
+    // GPT hidden bit 62 combines with explicit attributes.
+    let paths = test_paths("hide-gpt");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("Data"))
+            .unwrap();
+        engine
+            .update_partition_metadata(
+                1,
+                &PartitionMetadataUpdate {
+                    attributes: Some(0x1),
+                    hidden: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            engine.table.partitions(SECTOR)[0].attributes,
+            Some(0x1 | GPT_ATTRIBUTE_HIDDEN)
+        );
+        engine
+            .update_partition_metadata(
+                1,
+                &PartitionMetadataUpdate {
+                    hidden: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(engine.table.partitions(SECTOR)[0].attributes, Some(0x1));
+        engine.commit().unwrap();
+    }
+    drop(dev);
+    cleanup(&paths);
+
+    // MBR toggles between visible and hidden type pairs for primaries and logicals.
+    let paths = test_paths("hide-mbr");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_mbr(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_mbr_type(0x07))
+            .unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(32 * MIB).with_mbr_type(0x0F))
+            .unwrap();
+        engine
+            .create_partition(
+                &CreatePartitionOptions::new(4 * MIB)
+                    .with_mbr_type(0x07)
+                    .with_logical(true),
+            )
+            .unwrap();
+        engine
+            .update_partition_metadata(
+                1,
+                &PartitionMetadataUpdate {
+                    hidden: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine
+            .update_partition_metadata(
+                5,
+                &PartitionMetadataUpdate {
+                    hidden: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let partitions = engine.table.partitions(SECTOR);
+        assert_eq!(
+            partitions.iter().find(|p| p.number == 1).unwrap().type_id,
+            "0x17"
+        );
+        assert_eq!(
+            partitions.iter().find(|p| p.number == 5).unwrap().type_id,
+            "0x17"
+        );
+        engine
+            .update_partition_metadata(
+                1,
+                &PartitionMetadataUpdate {
+                    hidden: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine
+            .update_partition_metadata(
+                5,
+                &PartitionMetadataUpdate {
+                    hidden: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let partitions = engine.table.partitions(SECTOR);
+        assert_eq!(
+            partitions.iter().find(|p| p.number == 1).unwrap().type_id,
+            "0x07"
+        );
+        assert_eq!(
+            partitions.iter().find(|p| p.number == 5).unwrap().type_id,
+            "0x07"
+        );
+
+        // Types without a hidden variant are rejected instead of being lost.
+        engine
+            .update_partition_metadata(
+                1,
+                &PartitionMetadataUpdate {
+                    mbr_type: Some(0xEF),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err = engine
+            .update_partition_metadata(
+                1,
+                &PartitionMetadataUpdate {
+                    hidden: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("variante oculta"), "unexpected error: {err}");
+        engine.rollback().unwrap();
+    }
+    drop(dev);
+    cleanup(&paths);
+}

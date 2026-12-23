@@ -76,6 +76,8 @@ pub struct PartitionMetadataUpdate {
     pub mbr_type: Option<u8>,
     /// MBR active/bootable flag. Setting `true` clears the flag on other entries.
     pub active: Option<bool>,
+    /// Hide or show the partition (GPT attribute bit 62 or hidden MBR type).
+    pub hidden: Option<bool>,
 }
 
 struct MovePlanLba {
@@ -477,6 +479,17 @@ impl<'a> DiskEngine<'a> {
                     entry.attributes = attributes;
                     changed = true;
                 }
+                if let Some(hidden) = update.hidden {
+                    let currently_hidden = entry.attributes & table::GPT_ATTRIBUTE_HIDDEN != 0;
+                    if currently_hidden != hidden {
+                        if hidden {
+                            entry.attributes |= table::GPT_ATTRIBUTE_HIDDEN;
+                        } else {
+                            entry.attributes &= !table::GPT_ATTRIBUTE_HIDDEN;
+                        }
+                        changed = true;
+                    }
+                }
             }
             TableModel::Mbr(model) => {
                 if update.name.is_some()
@@ -513,6 +526,11 @@ impl<'a> DiskEngine<'a> {
                             changed = true;
                         }
                     }
+                    if let Some(hidden) = update.hidden
+                        && set_mbr_hidden(&mut logical.entry.partition_type, hidden)?
+                    {
+                        changed = true;
+                    }
                 } else {
                     if model.raw.entries.get(index).and_then(Option::as_ref).is_none() {
                         return Err(Error::Operation(format!(
@@ -542,6 +560,12 @@ impl<'a> DiskEngine<'a> {
                         let entry = model.raw.entries[index].as_mut().unwrap();
                         if entry.partition_type != partition_type {
                             entry.partition_type = partition_type;
+                            changed = true;
+                        }
+                    }
+                    if let Some(hidden) = update.hidden {
+                        let entry = model.raw.entries[index].as_mut().unwrap();
+                        if set_mbr_hidden(&mut entry.partition_type, hidden)? {
                             changed = true;
                         }
                     }
@@ -1091,6 +1115,26 @@ fn find_first_fit(
     } else {
         None
     }
+}
+
+fn set_mbr_hidden(partition_type: &mut u8, hidden: bool) -> Result<bool> {
+    if mbr::is_hidden_type(*partition_type) == hidden {
+        return Ok(false);
+    }
+    let new_type = if hidden {
+        mbr::hidden_variant(*partition_type)
+    } else {
+        mbr::visible_variant(*partition_type)
+    };
+    let Some(new_type) = new_type else {
+        return Err(Error::Operation(format!(
+            "el tipo MBR 0x{:02X} no tiene una variante {}",
+            *partition_type,
+            if hidden { "oculta" } else { "visible" }
+        )));
+    };
+    *partition_type = new_type;
+    Ok(true)
 }
 
 /// Finds free space inside an extended container for a new logical partition.

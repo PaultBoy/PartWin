@@ -186,13 +186,55 @@ pub fn type_name(partition_type: u8) -> Option<&'static str> {
         0x0B => Some("FAT32 (CHS)"),
         0x0C => Some("FAT32 (LBA)"),
         0x0E => Some("FAT16 (LBA)"),
+        0x11 => Some("FAT12 (hidden)"),
+        0x14 => Some("FAT16 (<32 MB, hidden)"),
+        0x16 => Some("FAT16 (hidden)"),
+        0x17 => Some("NTFS/exFAT (hidden)"),
+        0x1B => Some("FAT32 (CHS, hidden)"),
+        0x1C => Some("FAT32 (LBA, hidden)"),
+        0x1E => Some("FAT16 (LBA, hidden)"),
         0x82 => Some("Linux swap"),
         0x83 => Some("Linux"),
         0x85 => Some("Extended (LBA)"),
         0x8E => Some("Linux LVM"),
+        0x93 => Some("Linux (hidden)"),
         0xEF => Some("EFI System Partition"),
         _ => None,
     }
+}
+
+/// Returns the hidden MBR type paired with a visible partition type.
+pub fn hidden_variant(partition_type: u8) -> Option<u8> {
+    match partition_type {
+        0x01 => Some(0x11),
+        0x04 => Some(0x14),
+        0x06 => Some(0x16),
+        0x07 => Some(0x17),
+        0x0B => Some(0x1B),
+        0x0C => Some(0x1C),
+        0x0E => Some(0x1E),
+        0x83 => Some(0x93),
+        _ => None,
+    }
+}
+
+/// Returns the visible MBR type paired with a hidden partition type.
+pub fn visible_variant(partition_type: u8) -> Option<u8> {
+    match partition_type {
+        0x11 => Some(0x01),
+        0x14 => Some(0x04),
+        0x16 => Some(0x06),
+        0x17 => Some(0x07),
+        0x1B => Some(0x0B),
+        0x1C => Some(0x0C),
+        0x1E => Some(0x0E),
+        0x93 => Some(0x83),
+        _ => None,
+    }
+}
+
+pub fn is_hidden_type(partition_type: u8) -> bool {
+    visible_variant(partition_type).is_some()
 }
 
 #[cfg(test)]

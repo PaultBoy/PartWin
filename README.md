@@ -23,6 +23,8 @@ Gestor de particiones para Windows escrito en Rust.
 - Gestión de letras de unidad (partwin letter --partition N --drive E|--remove y botón **Letra** en la UI): asignar, cambiar o quitar la letra del volumen de una partición con validación de conflictos y restauración de la letra anterior si falla el cambio.
 - Conversión MBR ↔ GPT sin mover datos (`partwin convert --scheme gpt|mbr [--dry-run]` y botón **Convertir a GPT/MBR** en la UI): conserva offsets, tamaños, tipos compatibles y el flag de arranque (activa ↔ atributo GPT *legacy BIOS bootable*; un ESP pasa a MBR como 0xEF activa). Valida el MBR protector, el encabezado y la tabla de particiones GPT de respaldo y las firmas antes de escribir; rechaza de forma segura GPT con más de 4 particiones, MBR con particiones extendidas, tipos sin equivalente, particiones que invaden las áreas reservadas de GPT (p. ej. el final del disco) y discos fuera del límite LBA32 de MBR. Las escrituras sobre la tabla son journalizadas (rollback disponible) y se eliminan las estructuras GPT obsoletas al pasar a MBR.
 - Edición de metadatos de particiones (GPT: nombre, tipo, atributos; MBR: tipo, activa) desde CLI (partwin edit) y UI, con --dry-run; alineación seleccionable al crear particiones en la UI.
+- Ocultar/mostrar particiones (`partwin edit --hide|--show` y checkbox **Ocultar partición** en la UI): en GPT activa/desactiva el atributo 62; en MBR cambia entre tipos visibles y sus variantes ocultas emparejadas (0x01↔0x11, 0x04↔0x14, 0x06↔0x16, 0x07↔0x17, 0x0B↔0x1B, 0x0C↔0x1C, 0x0E↔0x1E, 0x83↔0x93), con rechazo claro si el tipo no tiene variante oculta. Los atributos GPT se muestran como texto hexadecimal para no perder precisión en la UI.
+- Edición de la etiqueta de volumen montado (`partwin label --partition N --label "Nueva" [--dry-run]` y botón **Etiqueta** en la UI): cambia o quita la etiqueta del sistema de archivos (NTFS/FAT32/exFAT) mediante `SetVolumeLabelW` sin formatear ni perder datos; requiere volumen accesible y permisos de administrador.
 - Particiones extendidas y lógicas MBR (EBR): lectura/escritura de la cadena de EBR, creación de la partición extendida (`--mbr-type 0x0F|0x05|0x85` / campo **Tipo MBR** en la UI), creación de particiones lógicas con `--logical` / checkbox en la UI (numeradas desde 5), edición de tipo, redimensionado, movimiento con reubicación de datos y actualización de metadatos del sistema de archivos, eliminación (al borrar la primera lógica la cadena se reapunta desde el inicio de la extendida; al quedar vacía se limpia el EBR) y visualización en `list`/UI como contenedor extendido. Para operaciones online que usan `IOCTL_DISK_GROW_PARTITION` (NTFS/FAT/exFAT) se resuelve el número de partición que asigna Windows mediante `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`, porque en MBR las lógicas no usan el mismo número que el slot del EBR. Las particiones con EBR no se convierten a GPT todavía (se rechazan de forma segura).
 - Movimientos crash-safe: plan de move con redo y progreso persistido por chunks (staging con CRC y escritura atómica del plan), recuperación automática de journals y planes de move al abrir la UI u operar un disco (ecover_move_plan), y tests de fallo inyectado a mitad de copia y crash antes de commit.\n- Pendiente: ver [ROADMAP.md](ROADMAP.md) para la priorización detallada (formateo de particiones, conversión MBR/GPT, clonado, agente offline, etc.).
 
@@ -72,6 +74,11 @@ partwin convert --image disco.img --scheme mbr --dry-run
 # Crear una partición extendida y particiones lógicas dentro (MBR)
 partwin create --disk 1 --size 100G --mbr-type 0x0F --yes
 partwin create --disk 1 --size 40G --mbr-type 0x07 --logical --yes
+
+# Ocultar/mostrar una partición y editar la etiqueta de un volumen montado
+partwin edit --disk 1 --partition 1 --hide --yes
+partwin edit --disk 1 --partition 1 --show --yes
+partwin label --disk 1 --partition 1 --label "Datos" --yes
 
 # Las mismas operaciones sobre una imagen de disco (sin tocar discos físicos)
 partwin format --image disco.img --scheme gpt --yes

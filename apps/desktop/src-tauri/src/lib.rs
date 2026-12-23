@@ -45,12 +45,24 @@ struct PartitionDto {
     type_name: Option<String>,
     name: Option<String>,
     unique_id: Option<String>,
-    attributes: Option<u64>,
+    /// GPT attributes as hexadecimal text to avoid JavaScript precision loss.
+    attributes: Option<String>,
     active: Option<bool>,
+    hidden: bool,
 }
 
 impl From<PartitionInfo> for PartitionDto {
     fn from(partition: PartitionInfo) -> Self {
+        let hidden = match partition.attributes {
+            Some(attributes) => {
+                attributes & partwin_core::partition::table::GPT_ATTRIBUTE_HIDDEN != 0
+            }
+            None => partition
+                .type_id
+                .strip_prefix("0x")
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                .is_some_and(partwin_core::partition::mbr::is_hidden_type),
+        };
         Self {
             number: partition.number,
             offset_bytes: partition.offset_bytes,
@@ -59,8 +71,9 @@ impl From<PartitionInfo> for PartitionDto {
             type_name: partition.type_name,
             name: partition.name,
             unique_id: partition.unique_id,
-            attributes: partition.attributes,
+            attributes: partition.attributes.map(|attributes| format!("0x{attributes:X}")),
             active: partition.active,
+            hidden,
         }
     }
 }
@@ -203,15 +216,30 @@ fn move_partition(disk_index: u32, partition_number: u32, delta_bytes: i64) -> R
         .map_err(error_message)
 }
 
+fn parse_u64_text(text: &str) -> Result<u64, String> {
+    let trimmed = text.trim();
+    let parsed = if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16)
+    } else {
+        trimmed.parse::<u64>()
+    };
+    parsed.map_err(|_| format!("atributo GPT inválido: '{text}'"))
+}
+
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 fn edit_partition(
     disk_index: u32,
     partition_number: u32,
     name: Option<String>,
     gpt_type_guid: Option<String>,
-    attributes: Option<u64>,
+    attributes: Option<String>,
     mbr_type: Option<u8>,
     active: Option<bool>,
+    hidden: Option<bool>,
 ) -> Result<(), String> {
     let gpt_type_guid = match gpt_type_guid {
         Some(guid) => Some(
@@ -220,12 +248,17 @@ fn edit_partition(
         ),
         None => None,
     };
+    let attributes = match attributes {
+        Some(text) => Some(parse_u64_text(&text)?),
+        None => None,
+    };
     let update = PartitionMetadataUpdate {
         name,
         gpt_type_guid,
         attributes,
         mbr_type,
         active,
+        hidden,
     };
     service::edit_physical_partition(disk_index, partition_number, &update)
         .map_err(error_message)
@@ -251,6 +284,15 @@ fn format_partition_filesystem(
         close_handles.unwrap_or(false),
     )
     .map_err(error_message)
+}
+
+#[tauri::command]
+fn set_partition_volume_label(
+    disk_index: u32,
+    partition_number: u32,
+    label: String,
+) -> Result<(), String> {
+    service::set_partition_volume_label(disk_index, partition_number, &label).map_err(error_message)
 }
 
 #[tauri::command]
@@ -296,6 +338,7 @@ pub fn run() {
             recover_journals,
             edit_partition,
             format_partition_filesystem,
+            set_partition_volume_label,
             set_partition_drive_letter
         ])
         .run(tauri::generate_context!())

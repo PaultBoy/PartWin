@@ -388,3 +388,56 @@ fn cli_mbr_extended_and_logical_partitions() {
 
     cleanup(&path);
 }
+
+#[test]
+fn cli_edit_hide_show_and_label_validation() {
+    use partwin_core::partition::table::GPT_ATTRIBUTE_HIDDEN;
+
+    let path = temp_image("hide");
+    let path_str = path.to_str().unwrap();
+
+    let out = partwin(&["format", "--image", path_str, "--scheme", "gpt", "--yes"]);
+    assert!(out.status.success(), "format gpt failed: {}", stderr(&out));
+    let out = partwin(&["create", "--image", path_str, "--size", "4M", "--yes"]);
+    assert!(out.status.success(), "create failed: {}", stderr(&out));
+    let out = partwin(&["edit", "--image", path_str, "--partition", "1", "--hide", "--yes"]);
+    assert!(out.status.success(), "hide gpt failed: {}", stderr(&out));
+    assert_eq!(
+        read_table(&path).partitions(512)[0].attributes,
+        Some(GPT_ATTRIBUTE_HIDDEN)
+    );
+    let out = partwin(&["edit", "--image", path_str, "--partition", "1", "--show", "--yes"]);
+    assert!(out.status.success(), "show gpt failed: {}", stderr(&out));
+    assert_eq!(read_table(&path).partitions(512)[0].attributes, Some(0));
+
+    let out = partwin(&[
+        "edit", "--image", path_str, "--partition", "1", "--hide", "--show", "--yes",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("a la vez"));
+
+    let out = partwin(&["format", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(out.status.success(), "format mbr failed: {}", stderr(&out));
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "4M", "--mbr-type", "0x07", "--yes",
+    ]);
+    assert!(out.status.success(), "create mbr failed: {}", stderr(&out));
+    let out = partwin(&["edit", "--image", path_str, "--partition", "1", "--hide", "--yes"]);
+    assert!(out.status.success(), "hide mbr failed: {}", stderr(&out));
+    assert_eq!(read_table(&path).partitions(512)[0].type_id, "0x17");
+    let out = partwin(&["edit", "--image", path_str, "--partition", "1", "--show", "--yes"]);
+    assert!(out.status.success(), "show mbr failed: {}", stderr(&out));
+    assert_eq!(read_table(&path).partitions(512)[0].type_id, "0x07");
+
+    let out = partwin(&[
+        "label", "--image", path_str, "--partition", "1", "--label", "NUEVA", "--yes",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("discos físicos"));
+    let out = partwin(&[
+        "label", "--image", path_str, "--partition", "1", "--label", "NUEVA", "--dry-run",
+    ]);
+    assert!(!out.status.success());
+
+    cleanup(&path);
+}

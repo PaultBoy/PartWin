@@ -46,6 +46,26 @@ enum Command {
     Letter(LetterArgs),
     /// Convierte la tabla de particiones entre MBR y GPT conservando los datos
     Convert(ConvertArgs),
+    /// Cambia la etiqueta de volumen de una partición montada
+    Label(LabelArgs),
+}
+
+#[derive(Args)]
+struct LabelArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Número de partición
+    #[arg(long)]
+    partition: u32,
+    /// Nueva etiqueta del volumen (vacía para quitarla)
+    #[arg(long, default_value = "")]
+    label: String,
+    /// Confirma la operación
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar el sistema
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -222,6 +242,12 @@ struct EditArgs {
     /// Quita la marca activa de la partición MBR
     #[arg(long)]
     inactive: bool,
+    /// Oculta la partición (subtipo oculto MBR o atributo GPT bit 62)
+    #[arg(long)]
+    hide: bool,
+    /// Muestra la partición (quita el subtipo oculto MBR o el atributo GPT bit 62)
+    #[arg(long)]
+    show: bool,
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
@@ -321,6 +347,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Mkfs(args) => mkfs_command(args),
         Command::Letter(args) => letter_command(args),
         Command::Convert(args) => convert_command(args),
+        Command::Label(args) => label_command(args),
     }
 }
 
@@ -978,6 +1005,9 @@ fn edit_command(args: EditArgs) -> Result<(), String> {
     if args.active && args.inactive {
         return Err("No se pueden usar --active e --inactive a la vez.".into());
     }
+    if args.hide && args.show {
+        return Err("No se pueden usar --hide y --show a la vez.".into());
+    }
     let partition = args.partition;
     let gpt_type_guid = match &args.gpt_type {
         Some(text) => Some(
@@ -1001,18 +1031,27 @@ fn edit_command(args: EditArgs) -> Result<(), String> {
     } else {
         None
     };
+    let hidden = if args.hide {
+        Some(true)
+    } else if args.show {
+        Some(false)
+    } else {
+        None
+    };
     let update = PartitionMetadataUpdate {
         name: args.name.clone(),
         gpt_type_guid,
         attributes,
         mbr_type,
         active,
+        hidden,
     };
     if update.name.is_none()
         && update.gpt_type_guid.is_none()
         && update.attributes.is_none()
         && update.mbr_type.is_none()
         && update.active.is_none()
+        && update.hidden.is_none()
     {
         return Err("No se indicó ningún cambio para la partición.".into());
     }
@@ -1193,5 +1232,49 @@ fn convert_command(args: ConvertArgs) -> Result<(), String> {
         outcome.to.to_uppercase(),
         outcome.partitions
     );
+    Ok(())
+}
+
+fn label_command(args: LabelArgs) -> Result<(), String> {
+    let target = args.device.resolve()?;
+    let partition = args.partition;
+    if let Target::Image(_) = target {
+        return Err(
+            "la edición de la etiqueta de volumen solo está soportada para discos físicos (volúmenes montados); usá mkfs para formatear con etiqueta en una imagen"
+                .into(),
+        );
+    }
+    if args.dry_run {
+        let disk = inspect_target(&target)?;
+        find_partition(&disk, partition)?;
+        if args.label.is_empty() {
+            println!(
+                "[dry-run] Se quitaría la etiqueta del volumen de la partición {partition} de {}; no se realizaron cambios.",
+                disk.path
+            );
+        } else {
+            println!(
+                "[dry-run] Se cambiaría la etiqueta del volumen de la partición {partition} de {} a '{}'; no se realizaron cambios.",
+                disk.path, args.label
+            );
+        }
+        return Ok(());
+    }
+    require_yes(args.yes, "cambiar la etiqueta del volumen")?;
+    match target {
+        Target::Disk(index) => {
+            service::set_partition_volume_label(index, partition, &args.label)
+                .map_err(|err| err.to_string())?;
+        }
+        Target::Image(_) => unreachable!("image targets are rejected above"),
+    }
+    if args.label.is_empty() {
+        println!("Etiqueta de volumen de la partición {partition} quitada.");
+    } else {
+        println!(
+            "Etiqueta de volumen de la partición {partition} cambiada a '{}'.",
+            args.label
+        );
+    }
     Ok(())
 }

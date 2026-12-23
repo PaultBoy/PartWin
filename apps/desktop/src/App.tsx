@@ -10,8 +10,9 @@ type Partition = {
   typeName: string | null;
   name: string | null;
   uniqueId: string | null;
-  attributes: number | null;
+  attributes: string | null;
   active: boolean | null;
+  hidden: boolean;
 };
 
 type Disk = {
@@ -48,7 +49,8 @@ type DialogState =
   | { kind: "move"; disk: Disk; partition: Partition }
   | { kind: "edit"; disk: Disk; partition: Partition }
   | { kind: "format-fs"; disk: Disk; partition: Partition }
-  | { kind: "letter"; disk: Disk; partition: Partition };
+  | { kind: "letter"; disk: Disk; partition: Partition }
+  | { kind: "label"; disk: Disk; partition: Partition };
 
 const GPT_TYPES = [
   { id: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", label: "Datos básicos (Microsoft)" },
@@ -122,6 +124,8 @@ function dialogTitle(dialog: DialogState): string {
       return `Formatear partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
     case "letter":
       return `Letra de unidad de la partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
+    case "label":
+      return `Etiqueta de volumen de la partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
   }
 }
 
@@ -145,18 +149,22 @@ function confirmLabel(dialog: DialogState): string {
       return "Formatear";
     case "letter":
       return "Aplicar letra";
+    case "label":
+      return "Cambiar etiqueta";
   }
 }
 
-function parseU64Input(value: string): number | null {
+function isValidU64Input(value: string): boolean {
   const trimmed = value.trim();
-  if (trimmed === "") return null;
-  const parsed = /^0x[0-9a-f]+$/i.test(trimmed)
-    ? Number.parseInt(trimmed.slice(2), 16)
-    : /^\d+$/.test(trimmed)
-      ? Number.parseInt(trimmed, 10)
-      : Number.NaN;
-  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
+  if (trimmed === "") return false;
+  const isHex = /^0x[0-9a-f]+$/i.test(trimmed);
+  if (!isHex && !/^\d+$/.test(trimmed)) return false;
+  try {
+    const parsed = BigInt(trimmed);
+    return parsed >= 0n && parsed <= (1n << 64n) - 1n;
+  } catch {
+    return false;
+  }
 }
 
 function parseMbrTypeInput(value: string): number | null {
@@ -189,6 +197,8 @@ function App() {
   const [editAttributes, setEditAttributes] = useState("0x0");
   const [editMbrType, setEditMbrType] = useState("0x07");
   const [editActive, setEditActive] = useState(false);
+  const [editHidden, setEditHidden] = useState(false);
+  const [volumeLabelValue, setVolumeLabelValue] = useState("");
   const [fsName, setFsName] = useState("ntfs");
   const [fsLabel, setFsLabel] = useState("");
   const [fsQuick, setFsQuick] = useState(true);
@@ -254,9 +264,13 @@ function App() {
     if (next.kind === "edit") {
       setEditName(next.partition.name ?? "");
       setEditGptType(next.partition.typeId);
-      setEditAttributes(`0x${(next.partition.attributes ?? 0).toString(16).toUpperCase()}`);
+      setEditAttributes(next.partition.attributes ?? "0x0");
       setEditMbrType(next.partition.typeId);
       setEditActive(next.partition.active === true);
+      setEditHidden(next.partition.hidden);
+    }
+    if (next.kind === "label") {
+      setVolumeLabelValue("");
     }
     if (next.kind === "format-fs") {
       setFsName("ntfs");
@@ -346,8 +360,7 @@ function App() {
       case "edit": {
         command = "edit_partition";
         if (dialog.disk.scheme === "gpt") {
-          const attrs = parseU64Input(editAttributes);
-          if (attrs === null) {
+          if (!isValidU64Input(editAttributes)) {
             setDialogError("Ingresá atributos GPT válidos (0x... o decimal).");
             return;
           }
@@ -356,9 +369,10 @@ function App() {
             partitionNumber: dialog.partition.number,
             name: editName,
             gptTypeGuid: editGptType,
-            attributes: attrs,
+            attributes: editAttributes.trim(),
             mbrType: null,
             active: null,
+            hidden: editHidden,
           };
         } else if (dialog.disk.scheme === "mbr") {
           const mbrType = parseMbrTypeInput(editMbrType);
@@ -373,7 +387,8 @@ function App() {
             gptTypeGuid: null,
             attributes: null,
             mbrType,
-            active: editActive,
+            active: dialog.partition.number <= 4 ? editActive : null,
+            hidden: editHidden,
           };
         } else {
           setDialogError("Este disco no tiene un esquema de particiones editable.");
@@ -381,6 +396,14 @@ function App() {
         }
         break;
       }
+      case "label":
+        command = "set_partition_volume_label";
+        args = {
+          diskIndex: dialog.disk.index,
+          partitionNumber: dialog.partition.number,
+          label: volumeLabelValue.trim(),
+        };
+        break;
       case "format":
         command = "format_disk";
         args = { diskIndex: dialog.disk.index, scheme: dialog.scheme };
@@ -603,6 +626,14 @@ function App() {
                               disabled={busy || isExtendedPartition(partition)}
                             >
                               Letra
+                            </button>
+                            <button
+                              type="button"
+                              className="small"
+                              onClick={() => openDialog({ kind: "label", disk, partition })}
+                              disabled={busy || isExtendedPartition(partition)}
+                            >
+                              Etiqueta
                             </button>
                             <button
                               type="button"
@@ -878,6 +909,28 @@ function App() {
                 </>
               )}
 
+              {dialog.kind === "label" && (
+                <>
+                  <div className="field">
+                    <label htmlFor="volume-label-input">Nueva etiqueta de volumen</label>
+                    <input
+                      id="volume-label-input"
+                      type="text"
+                      maxLength={32}
+                      value={volumeLabelValue}
+                      onChange={(event) => setVolumeLabelValue(event.currentTarget.value)}
+                      disabled={busy}
+                      placeholder="Datos"
+                      autoFocus
+                    />
+                    <p className="hint">
+                      Cambia la etiqueta del volumen montado (NTFS, FAT32 o exFAT) sin formatear ni
+                      perder datos. Dejá el campo vacío para quitar la etiqueta.
+                    </p>
+                  </div>
+                </>
+              )}
+
               {dialog.kind === "letter" && (
                 <>
                   <div className="field">
@@ -1055,9 +1108,19 @@ function App() {
                       )}
                     </>
                   )}
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={editHidden}
+                      onChange={(event) => setEditHidden(event.currentTarget.checked)}
+                      disabled={busy}
+                    />
+                    Ocultar partición
+                  </label>
                   <p className="hint">
-                    Solo se modifican los metadatos de la partición; no se toca el sistema de
-                    archivos ni los datos.
+                    En GPT usa el atributo 62; en MBR cambia el tipo por su variante oculta
+                    emparejada (por ejemplo 0x07 ↔ 0x17). Solo se modifican los metadatos de la
+                    partición; no se toca el sistema de archivos ni los datos.
                   </p>
                 </>
               )}

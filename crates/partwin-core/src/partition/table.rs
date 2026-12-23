@@ -13,6 +13,9 @@ use crate::journal::WriteSession;
 
 pub const BASIC_DATA_GUID: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
 
+/// GPT attribute bit 62: partition is hidden.
+pub const GPT_ATTRIBUTE_HIDDEN: u64 = 1 << 62;
+
 pub(crate) fn new_guid() -> [u8; 16] {
     Uuid::new_v4().to_bytes_le()
 }
