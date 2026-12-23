@@ -471,8 +471,10 @@ fn move_extents(
 /// This lets a subsequent filesystem shrink succeed when files or directories
 /// occupy clusters near the end of the volume.
 ///
-/// NTFS requires moving complete extents (`allow_partial = false`); FAT and
-/// exFAT accept partial extent moves into multiple free runs.
+/// NTFS requires moving complete extents (`allow_partial = false`) and
+/// consolidates fragmented free space by relocating whole extents of other
+/// files when no single free run is large enough. exFAT accepts partial extent
+/// moves into multiple free runs (`allow_partial = true`).
 pub fn relocate_volume_tail(
     volume_path: &str,
     keep_lcn_exclusive: u64,
@@ -490,81 +492,28 @@ pub fn relocate_volume_tail(
         // Move files first, then directories (whose contents stay addressable).
         entries.sort_by_key(|(_, is_dir)| *is_dir);
 
-        let mut cursor = bitmap.start_lcn;
-        let mut skipped = Vec::new();
-        for (path, is_dir) in entries {
-            let (mut file, mut writable) = match open_entry(&path, is_dir, true) {
-                Ok(handle) => (handle, true),
-                Err(_) => match open_entry(&path, is_dir, false) {
-                    Ok(handle) => (handle, false),
-                    Err(err) => {
-                        skipped.push(format!("{path} ({err})"));
-                        continue;
-                    }
-                },
-            };
-            let extents = match query_extents(file, &path) {
-                Ok(extents) => extents,
-                Err(err) => {
-                    skipped.push(format!("{path} ({err})"));
-                    unsafe {
-                        CloseHandle(file);
-                    }
-                    continue;
-                }
-            };
-            let needs_move = extents.iter().any(|(vcn_start, vcn_end, lcn)| {
-                *lcn >= 0
-                    && *vcn_end > *vcn_start
-                    && (*lcn as u64)
-                        .saturating_add((*vcn_end - *vcn_start) as u64)
-                        > keep_lcn_exclusive
-            });
-            if needs_move && !writable {
-                unsafe {
-                    CloseHandle(file);
-                }
-                match open_entry(&path, is_dir, true) {
-                    Ok(handle) => {
-                        file = handle;
-                        writable = true;
-                    }
-                    Err(err) => {
-                        skipped.push(format!("{path} (sin acceso de escritura: {err})"));
-                        continue;
-                    }
-                }
-            }
-            if needs_move {
-                let move_result = move_extents(
-                    volume,
-                    file,
-                    &path,
-                    keep_lcn_exclusive,
-                    &mut bitmap,
-                    allow_partial,
-                    &mut cursor,
-                );
-                if let Err(err) = move_result {
-                    skipped.push(format!("{path} ({err})"));
-                }
-            }
-            let _ = writable;
-            unsafe {
-                CloseHandle(file);
-            }
-        }
+        let relocated = if allow_partial {
+            relocate_partial_entries(volume, entries, keep_lcn_exclusive, &mut bitmap)?
+        } else {
+            relocate_whole_extents(volume, entries, keep_lcn_exclusive, &mut bitmap)?
+        };
 
         let refreshed = read_volume_bitmap(volume)?;
         let remaining = refreshed.allocated_at_or_above(keep_lcn_exclusive);
         if remaining > 0 {
-            let detail = if skipped.is_empty() {
+            let detail = if relocated.skipped.is_empty() {
                 String::new()
             } else {
                 format!(
                     "; no se pudieron procesar {} entradas (por ejemplo: {})",
-                    skipped.len(),
-                    skipped.iter().take(3).cloned().collect::<Vec<_>>().join("; ")
+                    relocated.skipped.len(),
+                    relocated
+                        .skipped
+                        .iter()
+                        .take(3)
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
                 )
             };
             return Err(Error::Operation(format!(
@@ -577,6 +526,412 @@ pub fn relocate_volume_tail(
         CloseHandle(volume);
     }
     result
+}
+
+struct RelocationOutcome {
+    skipped: Vec<String>,
+}
+
+fn relocate_partial_entries(
+    volume: HANDLE,
+    entries: Vec<(String, bool)>,
+    keep_lcn_exclusive: u64,
+    bitmap: &mut VolumeBitmap,
+) -> Result<RelocationOutcome> {
+    let mut cursor = bitmap.start_lcn;
+    let mut skipped = Vec::new();
+    for (path, is_dir) in entries {
+        let (mut file, mut writable) = match open_entry(&path, is_dir, true) {
+            Ok(handle) => (handle, true),
+            Err(_) => match open_entry(&path, is_dir, false) {
+                Ok(handle) => (handle, false),
+                Err(err) => {
+                    skipped.push(format!("{path} ({err})"));
+                    continue;
+                }
+            },
+        };
+        let extents = match query_extents(file, &path) {
+            Ok(extents) => extents,
+            Err(err) => {
+                skipped.push(format!("{path} ({err})"));
+                unsafe {
+                    CloseHandle(file);
+                }
+                continue;
+            }
+        };
+        let needs_move = extents.iter().any(|(vcn_start, vcn_end, lcn)| {
+            *lcn >= 0
+                && *vcn_end > *vcn_start
+                && (*lcn as u64).saturating_add((*vcn_end - *vcn_start) as u64)
+                    > keep_lcn_exclusive
+        });
+        if needs_move && !writable {
+            unsafe {
+                CloseHandle(file);
+            }
+            match open_entry(&path, is_dir, true) {
+                Ok(handle) => {
+                    file = handle;
+                    writable = true;
+                }
+                Err(err) => {
+                    skipped.push(format!("{path} (sin acceso de escritura: {err})"));
+                    continue;
+                }
+            }
+        }
+        if needs_move {
+            let move_result = move_extents(
+                volume,
+                file,
+                &path,
+                keep_lcn_exclusive,
+                bitmap,
+                true,
+                &mut cursor,
+            );
+            if let Err(err) = move_result {
+                skipped.push(format!("{path} ({err})"));
+            }
+        }
+        let _ = writable;
+        unsafe {
+            CloseHandle(file);
+        }
+    }
+    Ok(RelocationOutcome { skipped })
+}
+
+#[derive(Debug, Clone)]
+struct FreeRuns {
+    runs: Vec<(u64, u64)>,
+}
+
+impl FreeRuns {
+    fn from_bitmap(bitmap: &VolumeBitmap, keep_lcn: u64) -> Self {
+        let limit = keep_lcn.min(bitmap.start_lcn.saturating_add(bitmap.bit_count));
+        let mut lcn = bitmap.start_lcn;
+        let mut runs = Vec::new();
+        while lcn < limit {
+            while lcn < limit && bitmap.allocated(lcn) {
+                lcn += 1;
+            }
+            let start = lcn;
+            while lcn < limit && !bitmap.allocated(lcn) {
+                lcn += 1;
+            }
+            if lcn > start {
+                runs.push((start, lcn - start));
+            }
+        }
+        Self { runs }
+    }
+
+    fn allocate_prefix(&mut self, index: usize, count: u64) -> u64 {
+        let (start, len) = self.runs[index];
+        if count >= len {
+            self.runs.remove(index);
+        } else {
+            self.runs[index] = (start + count, len - count);
+        }
+        start
+    }
+
+    fn free_range(&mut self, start: u64, length: u64, keep_lcn: u64) {
+        let end = start.saturating_add(length).min(keep_lcn);
+        if start >= end {
+            return;
+        }
+        let mut new_start = start;
+        let mut new_end = end;
+        let index = self
+            .runs
+            .partition_point(|&(run_start, run_len)| run_start.saturating_add(run_len) < new_start);
+        while index < self.runs.len() && self.runs[index].0 <= new_end {
+            let (run_start, run_len) = self.runs[index];
+            new_start = new_start.min(run_start);
+            new_end = new_end.max(run_start.saturating_add(run_len));
+            self.runs.remove(index);
+        }
+        self.runs.insert(index, (new_start, new_end - new_start));
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FileExtent {
+    path: String,
+    is_dir: bool,
+    vcn_start: i64,
+    lcn: u64,
+    length: u64,
+    movable: bool,
+}
+
+fn find_destination_run(
+    runs: &[(u64, u64)],
+    need: u64,
+    skip_index: usize,
+    is_right_adjacent: bool,
+    source_lcn: u64,
+) -> Option<usize> {
+    for (index, &(start, len)) in runs.iter().enumerate() {
+        if index == skip_index || len < need {
+            continue;
+        }
+        if is_right_adjacent {
+            if start >= source_lcn {
+                continue;
+            }
+        } else if start <= source_lcn {
+            continue;
+        }
+        return Some(index);
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn consolidate_free_space_once(
+    volume: HANDLE,
+    keep_lcn: u64,
+    bitmap: &mut VolumeBitmap,
+    runs: &mut FreeRuns,
+    below_extents: &mut [FileExtent],
+    skipped: &mut Vec<String>,
+) -> Result<bool> {
+    let mut order: Vec<usize> = (0..runs.runs.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(runs.runs[index].1));
+    below_extents.sort_unstable_by_key(|extent| extent.lcn);
+
+    for &run_index in &order {
+        if run_index >= runs.runs.len() {
+            continue;
+        }
+        let (start, len) = runs.runs[run_index];
+        let end = start.saturating_add(len);
+        let mut candidates = Vec::new();
+        if let Some(index) = below_extents
+            .iter()
+            .position(|extent| extent.movable && extent.lcn.saturating_add(extent.length) == start)
+        {
+            candidates.push((index, false));
+        }
+        if let Some(index) = below_extents
+            .iter()
+            .position(|extent| extent.movable && extent.lcn == end)
+        {
+            candidates.push((index, true));
+        }
+
+        for (extent_index, is_right_adjacent) in candidates {
+            if extent_index >= below_extents.len() || !below_extents[extent_index].movable {
+                continue;
+            }
+            let path = below_extents[extent_index].path.clone();
+            let is_dir = below_extents[extent_index].is_dir;
+            let vcn_start = below_extents[extent_index].vcn_start;
+            let source_lcn = below_extents[extent_index].lcn;
+            let length = below_extents[extent_index].length;
+            let Some(destination_index) = find_destination_run(
+                &runs.runs,
+                length,
+                run_index,
+                is_right_adjacent,
+                source_lcn,
+            ) else {
+                continue;
+            };
+            let file = match open_entry(&path, is_dir, true) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    below_extents[extent_index].movable = false;
+                    skipped.push(format!("{path} (sin acceso de escritura: {err})"));
+                    continue;
+                }
+            };
+            let destination = runs.runs[destination_index].0;
+            let allocated = runs.allocate_prefix(destination_index, length);
+            debug_assert_eq!(allocated, destination);
+            bitmap.set(destination, length, true);
+            let request = ExtentMove {
+                path: &path,
+                vcn_start,
+                target_lcn: destination,
+                count: length,
+                source_lcn,
+            };
+            let move_result = move_extent(volume, file, &request, bitmap);
+            unsafe {
+                CloseHandle(file);
+            }
+            match move_result {
+                Ok(()) => {
+                    runs.free_range(source_lcn, length, keep_lcn);
+                    below_extents[extent_index].movable = false;
+                    return Ok(true);
+                }
+                Err(err) => {
+                    runs.free_range(destination, length, keep_lcn);
+                    below_extents[extent_index].movable = false;
+                    skipped.push(format!("{path} ({err})"));
+                    continue;
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn allocate_contiguous_with_compaction(
+    volume: HANDLE,
+    keep_lcn: u64,
+    need: u64,
+    bitmap: &mut VolumeBitmap,
+    runs: &mut FreeRuns,
+    below_extents: &mut [FileExtent],
+    skipped: &mut Vec<String>,
+) -> Result<u64> {
+    let mut moves = 0usize;
+    loop {
+        if let Some(index) = runs.runs.iter().position(|&(_, len)| len >= need) {
+            let start = runs.allocate_prefix(index, need);
+            bitmap.set(start, need, true);
+            return Ok(start);
+        }
+        let largest = runs.runs.iter().map(|&(_, len)| len).max().unwrap_or(0);
+        if !consolidate_free_space_once(volume, keep_lcn, bitmap, runs, below_extents, skipped)? {
+            return Err(Error::Operation(format!(
+                "no hay {need} clusters libres contiguos por debajo del límite del volumen para reubicar datos (mayor hueco libre: {largest})"
+            )));
+        }
+        moves += 1;
+        if moves > 100_000 {
+            return Err(Error::Operation(
+                "demasiados movimientos para consolidar el espacio libre del volumen".into(),
+            ));
+        }
+    }
+}
+
+fn relocate_whole_extents(
+    volume: HANDLE,
+    entries: Vec<(String, bool)>,
+    keep_lcn_exclusive: u64,
+    bitmap: &mut VolumeBitmap,
+) -> Result<RelocationOutcome> {
+    let mut tail_extents = Vec::new();
+    let mut below_extents = Vec::new();
+    let mut skipped = Vec::new();
+    for (path, is_dir) in entries {
+        let file = match open_entry(&path, is_dir, true) {
+            Ok(handle) => handle,
+            Err(_) => match open_entry(&path, is_dir, false) {
+                Ok(handle) => handle,
+                Err(err) => {
+                    skipped.push(format!("{path} ({err})"));
+                    continue;
+                }
+            },
+        };
+        let extents = match query_extents(file, &path) {
+            Ok(extents) => extents,
+            Err(err) => {
+                skipped.push(format!("{path} ({err})"));
+                unsafe {
+                    CloseHandle(file);
+                }
+                continue;
+            }
+        };
+        unsafe {
+            CloseHandle(file);
+        }
+        for (vcn_start, vcn_end, lcn) in extents {
+            if lcn < 0 || vcn_end <= vcn_start {
+                continue;
+            }
+            let lcn = lcn as u64;
+            let length = (vcn_end - vcn_start) as u64;
+            let end = lcn
+                .checked_add(length)
+                .ok_or_else(|| Error::Operation("rango de clusters desbordado".into()))?;
+            let extent = FileExtent {
+                path: path.clone(),
+                is_dir,
+                vcn_start,
+                lcn,
+                length,
+                movable: true,
+            };
+            if end <= keep_lcn_exclusive {
+                below_extents.push(extent);
+            } else {
+                tail_extents.push(extent);
+            }
+        }
+    }
+
+    below_extents.sort_unstable_by_key(|extent| extent.lcn);
+    let mut runs = FreeRuns::from_bitmap(bitmap, keep_lcn_exclusive);
+    tail_extents.sort_by(|left, right| {
+        right
+            .length
+            .cmp(&left.length)
+            .then(left.lcn.cmp(&right.lcn))
+    });
+
+    for extent in tail_extents {
+        let target = allocate_contiguous_with_compaction(
+            volume,
+            keep_lcn_exclusive,
+            extent.length,
+            bitmap,
+            &mut runs,
+            &mut below_extents,
+            &mut skipped,
+        )
+        .map_err(|err| {
+            Error::Operation(format!(
+                "no se pudo reubicar el extent de '{}' (LCN {}): {err}",
+                extent.path, extent.lcn
+            ))
+        })?;
+        let file = match open_entry(&extent.path, extent.is_dir, true) {
+            Ok(handle) => handle,
+            Err(err) => {
+                bitmap.set(target, extent.length, false);
+                runs.free_range(target, extent.length, keep_lcn_exclusive);
+                skipped.push(format!(
+                    "{} (sin acceso de escritura: {err})",
+                    extent.path
+                ));
+                continue;
+            }
+        };
+        let request = ExtentMove {
+            path: &extent.path,
+            vcn_start: extent.vcn_start,
+            target_lcn: target,
+            count: extent.length,
+            source_lcn: extent.lcn,
+        };
+        let move_result = move_extent(volume, file, &request, bitmap);
+        unsafe {
+            CloseHandle(file);
+        }
+        match move_result {
+            Ok(()) => runs.free_range(extent.lcn, extent.length, keep_lcn_exclusive),
+            Err(err) => {
+                runs.free_range(target, extent.length, keep_lcn_exclusive);
+                skipped.push(format!("{} ({err})", extent.path));
+            }
+        }
+    }
+
+    Ok(RelocationOutcome { skipped })
 }
 
 #[cfg(test)]
@@ -614,5 +969,35 @@ mod tests {
         let (chunk_target, chunk_count) = allocate_free_chunk(&mut bitmap, 16, 2, &mut cursor).unwrap();
         assert_eq!(chunk_target, 13);
         assert_eq!(chunk_count, 2);
+    }
+
+    #[test]
+    fn free_runs_merge_and_allocate_prefixes() {
+        let mut bitmap = VolumeBitmap {
+            start_lcn: 0,
+            bit_count: 32,
+            bits: vec![0; 4],
+        };
+        bitmap.set(4, 4, true);
+        bitmap.set(12, 4, true);
+        bitmap.set(20, 4, true);
+        let mut runs = FreeRuns::from_bitmap(&bitmap, 28);
+        assert_eq!(runs.runs, vec![(0, 4), (8, 4), (16, 4), (24, 4)]);
+        let start = runs.allocate_prefix(1, 2);
+        assert_eq!(start, 8);
+        assert_eq!(runs.runs, vec![(0, 4), (10, 2), (16, 4), (24, 4)]);
+        runs.free_range(4, 8, 28);
+        assert_eq!(runs.runs, vec![(0, 12), (16, 4), (24, 4)]);
+        runs.free_range(18, 6, 28);
+        assert_eq!(runs.runs, vec![(0, 12), (16, 12)]);
+    }
+
+    #[test]
+    fn destination_run_respects_direction_and_skips_target() {
+        let runs = vec![(0, 4), (8, 4), (16, 4), (24, 4)];
+        assert_eq!(find_destination_run(&runs, 4, 3, true, 30), Some(0));
+        assert_eq!(find_destination_run(&runs, 4, 0, false, 2), Some(1));
+        assert_eq!(find_destination_run(&runs, 5, 0, true, 30), None);
+        assert_eq!(find_destination_run(&runs, 4, 0, true, 0), None);
     }
 }
