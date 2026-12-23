@@ -18,9 +18,10 @@ use crate::partition::mbr;
 use crate::partition::table::TableModel;
 use crate::physical::PhysicalDiskDevice;
 
-const BACKUP_MAGIC: &[u8; 8] = b"PWBACK01";
+const BACKUP_MAGIC: &[u8; 8] = b"PWBACK02";
 const BACKUP_TRAILER_MAGIC: &[u8; 8] = b"PWEND001";
-const HEADER_LEN: usize = 8 + 4 + 1 + 4 + 8 + 8 + 8 + 8 + 4 + 4;
+/// Fixed header prefix before the optional partition metadata blob and CRC.
+const HEADER_PREFIX_LEN: usize = 8 + 4 + 1 + 4 + 8 + 8 + 8 + 8 + 4 + 4;
 const CHUNK_HEADER_LEN: usize = 13;
 const TRAILER_LEN: usize = 8 + 32;
 const FLAG_COMPRESSED: u32 = 1;
@@ -88,7 +89,82 @@ pub struct RestoreReport {
     pub chunks_written: u64,
     pub dest_offset_bytes: u64,
     pub dest_partition: u32,
+    pub new_partition: bool,
     pub sha256: String,
+}
+
+/// Geometry preview for a restore without modifying the destination.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestorePreview {
+    pub kind: BackupKind,
+    pub payload_bytes: u64,
+    pub dest_offset_bytes: u64,
+    pub dest_partition: u32,
+    pub new_partition: bool,
+    pub dest_size_bytes: u64,
+}
+
+/// Partition metadata stored in a partition backup header so it can be
+/// restored into a new partition.
+#[derive(Debug, Clone)]
+struct PartitionBackupMetadata {
+    source_is_gpt: bool,
+    gpt_type_guid: [u8; 16],
+    attributes: u64,
+    name: String,
+    mbr_type: u8,
+    boot_indicator: u8,
+    logical: bool,
+}
+
+impl PartitionBackupMetadata {
+    fn encoded_len(&self) -> usize {
+        1 + 16 + 8 + 4 + self.name.len() + 3
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(self.encoded_len());
+        bytes.push(u8::from(self.source_is_gpt));
+        bytes.extend_from_slice(&self.gpt_type_guid);
+        bytes.extend_from_slice(&self.attributes.to_le_bytes());
+        bytes.extend_from_slice(&(self.name.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(self.name.as_bytes());
+        bytes.push(self.mbr_type);
+        bytes.push(self.boot_indicator);
+        bytes.push(u8::from(self.logical));
+        bytes
+    }
+
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.len() < 1 + 16 + 8 + 4 + 3 {
+            return Err(Error::Operation(
+                "partition metadata in backup header is truncated".into(),
+            ));
+        }
+        let source_is_gpt = bytes[0] != 0;
+        let gpt_type_guid: [u8; 16] = bytes[1..17].try_into().unwrap();
+        let attributes = u64::from_le_bytes(bytes[17..25].try_into().unwrap());
+        let name_len = u32::from_le_bytes(bytes[25..29].try_into().unwrap()) as usize;
+        let name_end = 29usize
+            .checked_add(name_len)
+            .ok_or_else(|| Error::Operation("partition metadata name overflow".into()))?;
+        if name_end + 3 != bytes.len() {
+            return Err(Error::Operation(
+                "invalid partition metadata length in backup header".into(),
+            ));
+        }
+        let name = String::from_utf8(bytes[29..name_end].to_vec())
+            .map_err(|_| Error::Operation("invalid partition name in backup header".into()))?;
+        Ok(Self {
+            source_is_gpt,
+            gpt_type_guid,
+            attributes,
+            name,
+            mbr_type: bytes[name_end],
+            boot_indicator: bytes[name_end + 1],
+            logical: bytes[name_end + 2] != 0,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -101,6 +177,7 @@ struct BackupHeader {
     payload_bytes: u64,
     source_offset: u64,
     source_partition: u32,
+    partition_meta: Option<PartitionBackupMetadata>,
 }
 
 impl BackupHeader {
@@ -108,8 +185,23 @@ impl BackupHeader {
         self.flags & FLAG_COMPRESSED != 0
     }
 
+    fn meta_len(&self) -> usize {
+        self.partition_meta
+            .as_ref()
+            .map_or(0, PartitionBackupMetadata::encoded_len)
+    }
+
+    fn total_len(&self) -> usize {
+        HEADER_PREFIX_LEN + self.meta_len() + 4
+    }
+
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(HEADER_LEN);
+        let meta = self
+            .partition_meta
+            .as_ref()
+            .map(PartitionBackupMetadata::encode)
+            .unwrap_or_default();
+        let mut bytes = Vec::with_capacity(HEADER_PREFIX_LEN + meta.len() + 4);
         bytes.extend_from_slice(BACKUP_MAGIC);
         bytes.extend_from_slice(&self.flags.to_le_bytes());
         bytes.push(self.kind.tag());
@@ -119,20 +211,31 @@ impl BackupHeader {
         bytes.extend_from_slice(&self.payload_bytes.to_le_bytes());
         bytes.extend_from_slice(&self.source_offset.to_le_bytes());
         bytes.extend_from_slice(&self.source_partition.to_le_bytes());
+        bytes.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&meta);
         let crc = crc32(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != HEADER_LEN {
+        if bytes.len() < HEADER_PREFIX_LEN + 4 {
             return Err(Error::Operation("invalid backup header length".into()));
         }
         if &bytes[..8] != BACKUP_MAGIC {
             return Err(Error::Operation("invalid backup file magic".into()));
         }
-        let stored_crc = u32::from_le_bytes(bytes[HEADER_LEN - 4..].try_into().unwrap());
-        if crc32(&bytes[..HEADER_LEN - 4]) != stored_crc {
+        let meta_len =
+            u32::from_le_bytes(bytes[53..57].try_into().unwrap()) as usize;
+        let total_len = HEADER_PREFIX_LEN
+            .checked_add(meta_len)
+            .and_then(|value| value.checked_add(4))
+            .ok_or_else(|| Error::Operation("backup header length overflow".into()))?;
+        if bytes.len() != total_len {
+            return Err(Error::Operation("invalid backup header length".into()));
+        }
+        let stored_crc = u32::from_le_bytes(bytes[total_len - 4..].try_into().unwrap());
+        if crc32(&bytes[..total_len - 4]) != stored_crc {
             return Err(Error::Operation("backup header checksum mismatch".into()));
         }
         let read_u64 = |offset: usize| -> u64 {
@@ -140,6 +243,13 @@ impl BackupHeader {
         };
         let read_u32 = |offset: usize| -> u32 {
             u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
+        };
+        let partition_meta = if meta_len == 0 {
+            None
+        } else {
+            Some(PartitionBackupMetadata::decode(
+                &bytes[HEADER_PREFIX_LEN..HEADER_PREFIX_LEN + meta_len],
+            )?)
         };
         let header = Self {
             flags: read_u32(8),
@@ -150,6 +260,7 @@ impl BackupHeader {
             payload_bytes: read_u64(33),
             source_offset: read_u64(41),
             source_partition: read_u32(49),
+            partition_meta,
         };
         if header.sector_size < 512
             || !header.sector_size.is_power_of_two()
@@ -159,6 +270,7 @@ impl BackupHeader {
             || !header.payload_bytes.is_multiple_of(header.sector_size as u64)
             || header.chunk_count != header.payload_bytes.div_ceil(header.chunk_size)
             || !header.source_offset.is_multiple_of(header.sector_size as u64)
+            || (header.kind == BackupKind::Disk && header.partition_meta.is_some())
         {
             return Err(Error::Operation("invalid backup header geometry".into()));
         }
@@ -182,13 +294,24 @@ fn hex_digest(bytes: &[u8]) -> String {
 
 fn read_backup_file(backup_path: &Path) -> Result<(File, BackupHeader, [u8; 32])> {
     let mut file = File::open(backup_path)?;
-    let mut header_bytes = [0u8; HEADER_LEN];
-    file.read_exact(&mut header_bytes)?;
-    let header = BackupHeader::decode(&header_bytes)?;
     let len = file.metadata()?.len();
-    if len < HEADER_LEN as u64 + TRAILER_LEN as u64 {
+    if len < HEADER_PREFIX_LEN as u64 + 4 + TRAILER_LEN as u64 {
         return Err(Error::Operation("backup file is truncated".into()));
     }
+    let mut prefix = [0u8; HEADER_PREFIX_LEN];
+    file.read_exact(&mut prefix)?;
+    let meta_len = u32::from_le_bytes(prefix[53..57].try_into().unwrap()) as usize;
+    let total_header = HEADER_PREFIX_LEN
+        .checked_add(meta_len)
+        .and_then(|value| value.checked_add(4))
+        .ok_or_else(|| Error::Operation("backup header length overflow".into()))?;
+    if len < total_header as u64 + TRAILER_LEN as u64 {
+        return Err(Error::Operation("backup file is truncated".into()));
+    }
+    let mut header_bytes = vec![0u8; total_header];
+    header_bytes[..HEADER_PREFIX_LEN].copy_from_slice(&prefix);
+    file.read_exact(&mut header_bytes[HEADER_PREFIX_LEN..])?;
+    let header = BackupHeader::decode(&header_bytes)?;
     file.seek(SeekFrom::End(-(TRAILER_LEN as i64)))?;
     let mut trailer = [0u8; TRAILER_LEN];
     file.read_exact(&mut trailer)?;
@@ -216,14 +339,78 @@ pub fn inspect_backup(backup_path: &Path) -> Result<BackupInfo> {
     })
 }
 
-fn open_source_location(location: &CloneLocation) -> Result<Box<dyn BlockDevice>> {
-    crate::clone::open_source_location(location)
+fn partition_backup_metadata(
+    table: &TableModel,
+    number: u32,
+) -> Result<PartitionBackupMetadata> {
+    match table {
+        TableModel::Gpt(model) => {
+            if number == 0 {
+                return Err(Error::Operation(
+                    "el número de partición debe ser >= 1".into(),
+                ));
+            }
+            let entry = model
+                .entries
+                .get((number - 1) as usize)
+                .and_then(Option::as_ref)
+                .ok_or_else(|| Error::Operation(format!("la partición {number} no existe")))?;
+            Ok(PartitionBackupMetadata {
+                source_is_gpt: true,
+                gpt_type_guid: entry.type_guid,
+                attributes: entry.attributes,
+                name: entry.name.clone(),
+                mbr_type: 0,
+                boot_indicator: 0,
+                logical: false,
+            })
+        }
+        TableModel::Mbr(model) => {
+            if number >= 5 {
+                let logical = model.logicals.get((number - 5) as usize).ok_or_else(|| {
+                    Error::Operation(format!("la partición lógica {number} no existe"))
+                })?;
+                Ok(PartitionBackupMetadata {
+                    source_is_gpt: false,
+                    gpt_type_guid: [0u8; 16],
+                    attributes: 0,
+                    name: String::new(),
+                    mbr_type: logical.entry.partition_type,
+                    boot_indicator: logical.entry.boot_indicator,
+                    logical: true,
+                })
+            } else {
+                let entry = model
+                    .raw
+                    .entries
+                    .get((number - 1) as usize)
+                    .and_then(Option::as_ref)
+                    .ok_or_else(|| Error::Operation(format!("la partición {number} no existe")))?;
+                Ok(PartitionBackupMetadata {
+                    source_is_gpt: false,
+                    gpt_type_guid: [0u8; 16],
+                    attributes: 0,
+                    name: String::new(),
+                    mbr_type: entry.partition_type,
+                    boot_indicator: entry.boot_indicator,
+                    logical: false,
+                })
+            }
+        }
+    }
 }
 
 fn source_payload_geometry(
     source: &mut dyn BlockDevice,
     partition: Option<u32>,
-) -> Result<(BackupKind, u64, u64, u32, u32)> {
+) -> Result<(
+    BackupKind,
+    u64,
+    u64,
+    u32,
+    u32,
+    Option<PartitionBackupMetadata>,
+)> {
     let sector_size = source.sector_size();
     match partition {
         Some(number) => {
@@ -250,12 +437,14 @@ fn source_payload_geometry(
                     "la partición origen no está alineada al tamaño de sector".into(),
                 ));
             }
+            let meta = partition_backup_metadata(&table, number)?;
             Ok((
                 BackupKind::Partition,
                 partition.offset_bytes,
                 partition.size_bytes,
                 sector_size,
                 number,
+                Some(meta),
             ))
         }
         None => {
@@ -265,7 +454,7 @@ fn source_payload_geometry(
                     "el dispositivo origen no es un múltiplo del tamaño de sector".into(),
                 ));
             }
-            Ok((BackupKind::Disk, 0, size, sector_size, 0))
+            Ok((BackupKind::Disk, 0, size, sector_size, 0, None))
         }
     }
 }
@@ -290,8 +479,8 @@ pub fn backup_between_locations(
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<BackupReport> {
-    let mut source = open_source_location(source_location)?;
-    let (kind, source_offset, payload_bytes, sector_size, source_partition) =
+    let mut source = crate::clone::open_source_location_with_mode(source_location, true, None)?;
+    let (kind, source_offset, payload_bytes, sector_size, source_partition, partition_meta) =
         source_payload_geometry(&mut *source, partition)?;
     let chunk_size = ((CHUNK_BYTES / sector_size as u64).max(1)) * sector_size as u64;
     let chunk_count = payload_bytes.div_ceil(chunk_size);
@@ -304,6 +493,7 @@ pub fn backup_between_locations(
         payload_bytes,
         source_offset,
         source_partition,
+        partition_meta,
     };
     if let Some(parent) = backup_path.parent()
         && !parent.as_os_str().is_empty()
@@ -398,7 +588,7 @@ pub fn backup_between_locations(
     }
 }
 
-const RESTORE_PLAN_MAGIC: &[u8; 8] = b"PWREST01";
+const RESTORE_PLAN_MAGIC: &[u8; 8] = b"PWREST02";
 
 #[derive(Debug, Clone)]
 struct RestorePlan {
@@ -411,6 +601,7 @@ struct RestorePlan {
     chunk_count: u64,
     next_chunk: u64,
     dest_partition: u32,
+    new_finalize_blob: Vec<u8>,
 }
 
 impl RestorePlan {
@@ -427,13 +618,15 @@ impl RestorePlan {
         bytes.extend_from_slice(&self.chunk_count.to_le_bytes());
         bytes.extend_from_slice(&self.next_chunk.to_le_bytes());
         bytes.extend_from_slice(&self.dest_partition.to_le_bytes());
+        bytes.extend_from_slice(&(self.new_finalize_blob.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(&self.new_finalize_blob);
         let crc = crc32(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
         bytes
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() < 8 + 4 + 1 + 4 + 8 * 5 + 4 + 4 {
+        if bytes.len() < 8 + 4 + 1 + 4 + 8 * 5 + 4 + 4 + 4 {
             return Err(Error::Operation("restore plan is truncated".into()));
         }
         if &bytes[..8] != RESTORE_PLAN_MAGIC {
@@ -474,6 +667,17 @@ impl RestorePlan {
         let dest_partition =
             u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap());
         offset += 4;
+        let blob_len =
+            u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap()) as usize;
+        offset += 4;
+        let blob_end = offset
+            .checked_add(blob_len)
+            .ok_or_else(|| Error::Operation("restore plan blob overflow".into()))?;
+        if blob_end > body_len {
+            return Err(Error::Operation("invalid restore plan finalize blob".into()));
+        }
+        let new_finalize_blob = bytes[offset..blob_end].to_vec();
+        offset = blob_end;
         if offset != body_len {
             return Err(Error::Operation("trailing data in restore plan".into()));
         }
@@ -490,6 +694,7 @@ impl RestorePlan {
             chunk_count,
             next_chunk,
             dest_partition,
+            new_finalize_blob,
         })
     }
 
@@ -514,7 +719,7 @@ fn seek_to_chunk(file: &mut File, header: &BackupHeader, target_index: u64) -> R
     if target_index >= header.chunk_count {
         return Err(Error::Operation("chunk index out of range".into()));
     }
-    file.seek(SeekFrom::Start(HEADER_LEN as u64))?;
+    file.seek(SeekFrom::Start(header.total_len() as u64))?;
     for _ in 0..target_index {
         let mut chunk_header = [0u8; CHUNK_HEADER_LEN];
         file.read_exact(&mut chunk_header)?;
@@ -669,6 +874,10 @@ fn finalize_restore(
         BackupKind::Partition => {
             let mut engine = DiskEngine::open(dest, Some(journal_path.to_path_buf()))?;
             engine.patch_boot_sectors(plan.dest_offset, header.payload_bytes)?;
+            if !plan.new_finalize_blob.is_empty() {
+                let fin = clone::decode_new_partition_finalize(&plan.new_finalize_blob)?;
+                clone::finalize_new_partition_entry(&mut engine, &fin)?;
+            }
             engine.commit()?;
             Ok(())
         }
@@ -698,16 +907,18 @@ fn verify_restored_payload(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
-fn restore_on_device(
-    backup_path: &Path,
+struct ResolvedRestoreTarget {
+    dest_offset: u64,
+    dest_partition: u32,
+    new_partition: bool,
+    new_finalize_blob: Vec<u8>,
+}
+
+fn resolve_restore_target(
     dest: &mut dyn BlockDevice,
-    journal_path: &Path,
+    header: &BackupHeader,
     dest_partition: Option<u32>,
-    progress: &mut dyn FnMut(u64, u64),
-    cancel: &dyn Fn() -> bool,
-) -> Result<RestoreReport> {
-    let (mut file, header, sha) = read_backup_file(backup_path)?;
+) -> Result<ResolvedRestoreTarget> {
     if dest.sector_size() != header.sector_size {
         return Err(Error::Operation(format!(
             "el tamaño de sector del destino ({}) no coincide con el backup ({})",
@@ -722,7 +933,7 @@ fn restore_on_device(
             header.payload_bytes
         )));
     }
-    let (dest_offset, dest_partition_number) = match header.kind {
+    match header.kind {
         BackupKind::Disk => {
             if dest_partition.is_some() {
                 return Err(Error::Operation(
@@ -730,41 +941,108 @@ fn restore_on_device(
                         .into(),
                 ));
             }
-            (0u64, 0u32)
+            Ok(ResolvedRestoreTarget {
+                dest_offset: 0,
+                dest_partition: 0,
+                new_partition: false,
+                new_finalize_blob: Vec::new(),
+            })
         }
-        BackupKind::Partition => {
-            let number = dest_partition.ok_or_else(|| {
-                Error::Operation(
-                    "restaurar un backup de partición requiere indicar la partición destino existente (--partition N)"
-                        .into(),
-                )
-            })?;
-            let table = TableModel::read_from(dest)?;
-            let partition = table
-                .partitions(dest.sector_size())
-                .into_iter()
-                .find(|partition| partition.number == number)
-                .ok_or_else(|| {
-                    Error::Operation(format!("la partición destino {number} no existe"))
+        BackupKind::Partition => match dest_partition {
+            Some(number) => {
+                let table = TableModel::read_from(dest)?;
+                let partition = table
+                    .partitions(dest.sector_size())
+                    .into_iter()
+                    .find(|partition| partition.number == number)
+                    .ok_or_else(|| {
+                        Error::Operation(format!("la partición destino {number} no existe"))
+                    })?;
+                if let Some(hex) = partition.type_id.strip_prefix("0x")
+                    && let Ok(kind) = u8::from_str_radix(hex, 16)
+                    && mbr::is_extended_type(kind)
+                {
+                    return Err(Error::Operation(
+                        "no se puede restaurar sobre la partición extendida; elegí una partición de datos"
+                            .into(),
+                    ));
+                }
+                if partition.size_bytes < header.payload_bytes {
+                    return Err(Error::Operation(format!(
+                        "la partición destino ({}) es más chica que el backup ({})",
+                        partition.size_bytes, header.payload_bytes
+                    )));
+                }
+                Ok(ResolvedRestoreTarget {
+                    dest_offset: partition.offset_bytes,
+                    dest_partition: partition.number,
+                    new_partition: false,
+                    new_finalize_blob: Vec::new(),
+                })
+            }
+            None => {
+                let meta = header.partition_meta.as_ref().ok_or_else(|| {
+                    Error::Operation(
+                        "el backup no contiene metadatos de partición para crear una partición nueva; indicá --partition N para restaurar sobre una partición existente"
+                            .into(),
+                    )
                 })?;
-            if let Some(hex) = partition.type_id.strip_prefix("0x")
-                && let Ok(kind) = u8::from_str_radix(hex, 16)
-                && mbr::is_extended_type(kind)
-            {
-                return Err(Error::Operation(
-                    "no se puede restaurar sobre la partición extendida; elegí una partición de datos"
-                        .into(),
-                ));
+                let source = clone::NewPartitionSource {
+                    source_is_gpt: meta.source_is_gpt,
+                    gpt_type_guid: meta.gpt_type_guid,
+                    attributes: meta.attributes,
+                    name: meta.name.clone(),
+                    mbr_type: meta.mbr_type,
+                    boot_indicator: meta.boot_indicator,
+                    logical: meta.logical,
+                };
+                let fin = clone::plan_new_partition_finalize(dest, header.payload_bytes, &source)?;
+                let dest_offset = fin.placement.first_lba * header.sector_size as u64;
+                let blob = clone::encode_new_partition_finalize(&fin);
+                Ok(ResolvedRestoreTarget {
+                    dest_offset,
+                    dest_partition: fin.placement.number,
+                    new_partition: true,
+                    new_finalize_blob: blob,
+                })
             }
-            if partition.size_bytes < header.payload_bytes {
-                return Err(Error::Operation(format!(
-                    "la partición destino ({}) es más chica que el backup ({})",
-                    partition.size_bytes, header.payload_bytes
-                )));
-            }
-            (partition.offset_bytes, partition.number)
-        }
-    };
+        },
+    }
+}
+
+/// Previews a restore without modifying the destination.
+pub fn preview_restore_backup(
+    backup_path: &Path,
+    dest_location: &CloneLocation,
+    dest_partition: Option<u32>,
+) -> Result<RestorePreview> {
+    let (_file, header, _sha) = read_backup_file(backup_path)?;
+    let mut dest = crate::clone::open_source_location(dest_location)?;
+    let target = resolve_restore_target(&mut *dest, &header, dest_partition)?;
+    Ok(RestorePreview {
+        kind: header.kind,
+        payload_bytes: header.payload_bytes,
+        dest_offset_bytes: target.dest_offset,
+        dest_partition: target.dest_partition,
+        new_partition: target.new_partition,
+        dest_size_bytes: dest.size_bytes(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn restore_on_device(
+    backup_path: &Path,
+    dest: &mut dyn BlockDevice,
+    journal_path: &Path,
+    dest_partition: Option<u32>,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &dyn Fn() -> bool,
+) -> Result<RestoreReport> {
+    let (mut file, header, sha) = read_backup_file(backup_path)?;
+    let target = resolve_restore_target(dest, &header, dest_partition)?;
+    let dest_offset = target.dest_offset;
+    let dest_partition_number = target.dest_partition;
+    let new_partition = target.new_partition;
     let plan_path = restore_plan_path(journal_path);
     if plan_path.exists() {
         return Err(Error::Operation(
@@ -782,6 +1060,7 @@ fn restore_on_device(
         chunk_count: header.chunk_count,
         next_chunk: 0,
         dest_partition: dest_partition_number,
+        new_finalize_blob: target.new_finalize_blob,
     };
     plan.save_atomic(&plan_path)?;
     let outcome = (|| -> Result<RestoreReport> {
@@ -803,6 +1082,7 @@ fn restore_on_device(
             chunks_written: plan.chunk_count,
             dest_offset_bytes: dest_offset,
             dest_partition: dest_partition_number,
+            new_partition,
             sha256: hex_digest(&sha),
         })
     })();
@@ -844,7 +1124,7 @@ pub fn restore_backup_between_locations(
             let journal = default_journal_path(*disk_index);
             recover_journal(&mut dest, &journal)?;
             recover_move_plan(&mut dest, &journal)?;
-            clone::recover_clone_plan(&mut dest, &journal)?;
+            clone::recover_clone_plan_for_disk(&mut dest, &journal, *disk_index)?;
             clone::recover_disk_clone_plan(&mut dest, &journal)?;
             recover_restore_plan(&mut dest, &journal)?;
             let report = restore_on_device(
@@ -886,7 +1166,11 @@ pub fn recover_restore_plan(dest: &mut dyn BlockDevice, journal_path: &Path) -> 
             "el tamaño de sector del destino no coincide con el plan de restore".into(),
         ));
     }
-    if dest.size_bytes() < plan.dest_offset + plan.payload_bytes {
+    let end = plan
+        .dest_offset
+        .checked_add(plan.payload_bytes)
+        .ok_or_else(|| Error::Operation("rango del plan de restore desbordado".into()))?;
+    if dest.size_bytes() < end {
         return Err(Error::Operation(
             "el destino es más chico que el rango del plan de restore".into(),
         ));
@@ -937,9 +1221,9 @@ mod tests {
         table.write(&mut session, size_bytes / 512, 512).unwrap();
         session.commit().unwrap();
         let mut engine = DiskEngine::open(&mut device, Some(journal)).unwrap();
-        engine
-            .create_partition(&CreatePartitionOptions::new(2 * 1024 * 1024))
-            .unwrap();
+        let mut options = CreatePartitionOptions::new(2 * 1024 * 1024);
+        options.name = Some("BackupData".into());
+        engine.create_partition(&options).unwrap();
         engine.commit().unwrap();
         let offset = TableModel::read_from(&mut device).unwrap().partitions(512)[0].offset_bytes;
         let data: Vec<u8> = (0..(2 * 1024 * 1024))
@@ -1037,15 +1321,35 @@ mod tests {
         let mut copied = vec![0u8; data.len()];
         dest.read_at(parts[0].offset_bytes, &mut copied).unwrap();
         assert_eq!(copied, data);
-        // Restoring a partition backup without a target partition is rejected.
-        let missing_target = restore_backup_between_locations(
+        // Restoring without a target partition creates a new partition in free space.
+        let preview = preview_restore_backup(
+            &backup_path,
+            &CloneLocation::Image(dest_path.clone()),
+            None,
+        )
+        .unwrap();
+        assert!(preview.new_partition);
+        assert_eq!(preview.dest_partition, 2);
+        assert_eq!(preview.payload_bytes, data.len() as u64);
+        let new_target = restore_backup_between_locations(
             &backup_path,
             &CloneLocation::Image(dest_path.clone()),
             None,
             &mut |_, _| {},
             &|| false,
-        );
-        assert!(missing_target.is_err());
+        )
+        .unwrap();
+        assert!(new_target.new_partition);
+        assert_eq!(new_target.dest_partition, 2);
+        let mut dest = ImageDevice::open(&dest_path, 512).unwrap();
+        let parts = TableModel::read_from(&mut dest).unwrap().partitions(512);
+        assert_eq!(parts.len(), 2);
+        assert_eq!(parts[1].number, 2);
+        assert_eq!(parts[1].name.as_deref(), Some("BackupData"));
+        assert_eq!(parts[1].size_bytes, data.len() as u64);
+        let mut copied_new = vec![0u8; data.len()];
+        dest.read_at(parts[1].offset_bytes, &mut copied_new).unwrap();
+        assert_eq!(copied_new, data);
         let _ = std::fs::remove_file(&backup_path);
         let _ = std::fs::remove_file(&source_path);
         let _ = std::fs::remove_file(&dest_path);
@@ -1088,6 +1392,7 @@ mod tests {
             chunk_count: header.chunk_count,
             next_chunk: 0,
             dest_partition: 0,
+            new_finalize_blob: Vec::new(),
         };
         seek_to_chunk(&mut file, &header, 0).unwrap();
         let first_chunk = read_chunk(&mut file, &header, 0).unwrap();
@@ -1125,7 +1430,8 @@ mod tests {
             &|| false,
         )
         .unwrap();
-        let corrupt_offset = (HEADER_LEN + CHUNK_HEADER_LEN + 32) as u64;
+        let (_, header, _) = read_backup_file(&backup_path).unwrap();
+        let corrupt_offset = (header.total_len() + CHUNK_HEADER_LEN + 32) as u64;
         let mut file = OpenOptions::new()
             .read(true)
             .write(true)

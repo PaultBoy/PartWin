@@ -90,7 +90,7 @@ struct RestoreArgs {
     /// Imagen destino
     #[arg(long, value_name = "PATH")]
     to_image: Option<PathBuf>,
-    /// Partición destino existente (requerida para backups de partición)
+    /// Partición destino existente (si se omite en un backup de partición, crea una partición nueva)
     #[arg(long)]
     partition: Option<u32>,
     /// Confirma la operación destructiva
@@ -114,6 +114,9 @@ struct CloneDiskArgs {
     /// Conservar firmas/GUIDs del origen (para arranque con BCD existente)
     #[arg(long)]
     preserve_ids: bool,
+    /// Regenerar identificadores aunque el disco contenga particiones de arranque
+    #[arg(long)]
+    force_new_ids: bool,
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
@@ -539,56 +542,43 @@ fn restore_command(args: RestoreArgs) -> Result<(), String> {
     let info = partwin_core::inspect_backup(&args.file).map_err(|err| err.to_string())?;
     if args.dry_run {
         let disk = inspect_target(&dest_target)?;
-        if disk.sector_size != info.sector_size {
-            return Err(format!(
-                "el tamaño de sector del destino ({}) no coincide con el backup ({})",
-                disk.sector_size, info.sector_size
-            ));
-        }
-        if disk.size_bytes < info.payload_bytes {
-            return Err(format!(
-                "el destino ({}) es más chico que el contenido del backup ({})",
-                format_size(disk.size_bytes),
-                format_size(info.payload_bytes)
-            ));
-        }
-        match info.kind {
+        let preview = partwin_core::preview_restore_backup(
+            &args.file,
+            &dest_location,
+            args.partition,
+        )
+        .map_err(|err| err.to_string())?;
+        match preview.kind {
             partwin_core::BackupKind::Disk => {
-                if args.partition.is_some() {
-                    return Err(
-                        "un backup de disco completo no acepta --partition.".into(),
-                    );
-                }
                 println!(
                     "[dry-run] Se restauraría el backup del disco ({} datos, SHA-256 {}) sobre {} ({}); no se realizaron cambios.",
                     format_size(info.payload_bytes),
                     info.sha256,
                     disk.path,
-                    format_size(disk.size_bytes)
+                    format_size(preview.dest_size_bytes)
                 );
             }
             partwin_core::BackupKind::Partition => {
-                let number = args.partition.ok_or_else(|| {
-                    "restaurar un backup de partición requiere indicar --partition N (partición destino existente)."
-                        .to_string()
-                })?;
-                let partition = find_partition(&disk, number)?;
-                if partition.size_bytes < info.payload_bytes {
-                    return Err(format!(
-                        "la partición destino {} ({}) es más chica que el backup ({})",
-                        number,
-                        format_size(partition.size_bytes),
-                        format_size(info.payload_bytes)
-                    ));
+                if preview.new_partition {
+                    println!(
+                        "[dry-run] Se restauraría el backup de la partición ({} datos, SHA-256 {}) creando la partición nueva {} en offset {} de {} ({}); no se realizaron cambios.",
+                        format_size(info.payload_bytes),
+                        info.sha256,
+                        preview.dest_partition,
+                        format_size(preview.dest_offset_bytes),
+                        disk.path,
+                        format_size(preview.dest_size_bytes)
+                    );
+                } else {
+                    println!(
+                        "[dry-run] Se restauraría el backup de la partición ({} datos, SHA-256 {}) sobre la partición {} (offset {}) de {}; no se realizaron cambios.",
+                        format_size(info.payload_bytes),
+                        info.sha256,
+                        preview.dest_partition,
+                        format_size(preview.dest_offset_bytes),
+                        disk.path
+                    );
                 }
-                println!(
-                    "[dry-run] Se restauraría el backup de la partición ({} datos, SHA-256 {}) sobre la partición {} ({}) de {}; no se realizaron cambios.",
-                    format_size(info.payload_bytes),
-                    info.sha256,
-                    number,
-                    format_size(partition.size_bytes),
-                    disk.path
-                );
             }
         }
         return Ok(());
@@ -613,7 +603,11 @@ fn restore_command(args: RestoreArgs) -> Result<(), String> {
         partwin_core::BackupKind::Partition => println!(
             "Backup de partición restaurado en la partición {} de {} (offset {}): {} escritos, SHA-256 {}.",
             report.dest_partition,
-            dest_target_name(&dest_target),
+            if report.new_partition {
+                format!("{} (partición nueva)", dest_target_name(&dest_target))
+            } else {
+                dest_target_name(&dest_target)
+            },
             format_size(report.dest_offset_bytes),
             format_size(report.bytes_written),
             report.sha256
@@ -660,6 +654,19 @@ fn clone_disk_command(args: CloneDiskArgs) -> Result<(), String> {
                 "identificadores preservados"
             }
         );
+        if preview.boot_partitions {
+            println!(
+                "[dry-run] Aviso: el disco origen contiene una partición de arranque (ESP o activa).{}",
+                if preview.new_ids && !args.force_new_ids {
+                    " Con identificadores nuevos habría que reparar el BCD; usá --preserve-ids o --force-new-ids."
+                } else {
+                    ""
+                }
+            );
+        }
+        if preview.boot_partitions && preview.new_ids && !args.force_new_ids {
+            return Err("el disco origen contiene una partición de arranque (ESP o activa); usá --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD.".into());
+        }
         return Ok(());
     }
     require_yes(args.yes, "clonar un disco completo")?;
@@ -668,6 +675,7 @@ fn clone_disk_command(args: CloneDiskArgs) -> Result<(), String> {
         &source_location,
         &dest_location,
         new_ids,
+        args.force_new_ids,
         &mut progress,
         &|| false,
     )

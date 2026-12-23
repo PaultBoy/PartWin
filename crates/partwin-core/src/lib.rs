@@ -15,8 +15,9 @@ pub mod plan;
 pub mod service;
 
 pub use backup::{
-    BackupInfo, BackupKind, BackupReport, RestoreReport, backup_between_locations,
-    inspect_backup, recover_restore_plan, restore_backup_between_locations,
+    BackupInfo, BackupKind, BackupReport, RestorePreview, RestoreReport,
+    backup_between_locations, inspect_backup, preview_restore_backup, recover_restore_plan,
+    restore_backup_between_locations,
 };
 pub use block::{BlockDevice, ImageDevice};
 pub use clone::{

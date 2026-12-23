@@ -40,6 +40,43 @@ type ConversionResult = {
   partitions: number;
 };
 
+type BackupInfo = {
+  kind: string;
+  compressed: boolean;
+  sectorSize: number;
+  payloadBytes: number;
+  sourceOffset: number;
+  sourcePartition: number;
+  sha256: string;
+};
+
+type ClonePartitionResult = {
+  sourcePartition: number;
+  destPartition: number;
+  bytesCopied: number;
+  sha256: string;
+};
+
+type CloneDiskResult = {
+  partitionsCopied: number;
+  bytesCopied: number;
+  sha256: string;
+};
+
+type BackupResult = {
+  info: BackupInfo;
+  archiveBytes: number;
+};
+
+type RestoreResult = {
+  kind: string;
+  bytesWritten: number;
+  destOffsetBytes: number;
+  destPartition: number;
+  newPartition: boolean;
+  sha256: string;
+};
+
 type SizeUnit = "MiB" | "GiB";
 
 type PlanOperationDto =
@@ -104,7 +141,11 @@ type DialogState =
   | { kind: "edit"; disk: Disk; partition: Partition }
   | { kind: "format-fs"; disk: Disk; partition: Partition }
   | { kind: "letter"; disk: Disk; partition: Partition }
-  | { kind: "label"; disk: Disk; partition: Partition };
+  | { kind: "label"; disk: Disk; partition: Partition }
+  | { kind: "clone"; disk: Disk; partition: Partition }
+  | { kind: "clone-disk"; disk: Disk }
+  | { kind: "backup"; disk: Disk; partition: Partition | null }
+  | { kind: "restore" };
 
 const GPT_TYPES = [
   { id: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7", label: "Datos básicos (Microsoft)" },
@@ -162,7 +203,22 @@ function parseSizeInput(value: string, unit: SizeUnit): number | null {
   return bytes;
 }
 
+function isBootPartition(partition: Partition): boolean {
+  return (
+    partition.active === true ||
+    partition.typeId.toUpperCase() === "0XEF" ||
+    partition.typeId.toUpperCase() === "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+  );
+}
+
+function isBootDisk(disk: Disk): boolean {
+  return disk.partitions.some(isBootPartition);
+}
+
 function dialogTitle(dialog: DialogState): string {
+  if (dialog.kind === "restore") {
+    return "Restaurar backup";
+  }
   const target = diskLabel(dialog.disk);
   switch (dialog.kind) {
     case "create":
@@ -185,6 +241,14 @@ function dialogTitle(dialog: DialogState): string {
       return `Letra de unidad de la partición ${dialog.partition.number} de ${target}`;
     case "label":
       return `Etiqueta de volumen de la partición ${dialog.partition.number} de ${target}`;
+    case "clone":
+      return `Clonar partición ${dialog.partition.number} de ${target}`;
+    case "clone-disk":
+      return `Clonar ${target} como disco completo`;
+    case "backup":
+      return dialog.partition
+        ? `Backup de la partición ${dialog.partition.number} de ${target}`
+        : `Backup de ${target}`;
   }
 }
 
@@ -210,6 +274,14 @@ function confirmLabel(dialog: DialogState): string {
       return "Aplicar letra";
     case "label":
       return "Cambiar etiqueta";
+    case "clone":
+      return "Clonar partición";
+    case "clone-disk":
+      return "Clonar disco";
+    case "backup":
+      return "Crear backup";
+    case "restore":
+      return "Restaurar";
   }
 }
 
@@ -273,6 +345,18 @@ function App() {
   const [images, setImages] = useState<Disk[]>([]);
   const imagePathsRef = useRef<string[]>([]);
   const [resizeTableOnly, setResizeTableOnly] = useState(false);
+  const [cloneDestKey, setCloneDestKey] = useState("");
+  const [cloneDestPartition, setCloneDestPartition] = useState("");
+  const [cloneName, setCloneName] = useState("");
+  const [clonePreserveIds, setClonePreserveIds] = useState(false);
+  const [cloneForceNewIds, setCloneForceNewIds] = useState(false);
+  const [backupFile, setBackupFile] = useState("");
+  const [backupCompress, setBackupCompress] = useState(true);
+  const [restoreFile, setRestoreFile] = useState("");
+  const [restoreInfo, setRestoreInfo] = useState<BackupInfo | null>(null);
+  const [restoreDestKey, setRestoreDestKey] = useState("");
+  const [restoreDestPartition, setRestoreDestPartition] = useState("");
+  const allTargets = [...disks, ...images];
 
   const refresh = useCallback(async () => {
     setLoading(true);
@@ -411,6 +495,24 @@ function App() {
     }
     if (next.kind === "letter") {
       setDriveLetterValue("");
+    }
+    if (next.kind === "clone" || next.kind === "clone-disk") {
+      const candidates = allTargets.filter((target) => diskKey(target) !== diskKey(next.disk));
+      setCloneDestKey(candidates[0] ? diskKey(candidates[0]) : "");
+      setCloneDestPartition("");
+      setCloneName("");
+      setClonePreserveIds(isBootDisk(next.disk));
+      setCloneForceNewIds(false);
+    }
+    if (next.kind === "backup") {
+      setBackupFile("");
+      setBackupCompress(true);
+    }
+    if (next.kind === "restore") {
+      setRestoreFile("");
+      setRestoreInfo(null);
+      setRestoreDestKey(allTargets[0] ? diskKey(allTargets[0]) : "");
+      setRestoreDestPartition("");
     }
     setDialog(next);
   };
@@ -622,6 +724,96 @@ function App() {
           label: volumeLabelValue.trim(),
         };
         break;
+      case "clone": {
+        const dest = allTargets.find((target) => diskKey(target) === cloneDestKey);
+        if (!dest) {
+          setDialogError("Elegí un destino para el clonado.");
+          return;
+        }
+        const rawPartition = cloneDestPartition.trim();
+        let destPartition: number | null = null;
+        if (rawPartition !== "") {
+          if (!/^\d+$/.test(rawPartition) || Number(rawPartition) < 1) {
+            setDialogError(
+              "Ingresá un número de partición destino válido o dejalo vacío para crear una nueva.",
+            );
+            return;
+          }
+          destPartition = Number(rawPartition);
+        }
+        command = "clone_partition";
+        args = {
+          sourceDiskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
+          sourceImagePath: dialog.disk.imagePath,
+          sourcePartition: dialog.partition.number,
+          destDiskIndex: dest.imagePath ? null : dest.index,
+          destImagePath: dest.imagePath,
+          destPartition,
+          name: cloneName.trim() || null,
+        };
+        break;
+      }
+      case "clone-disk": {
+        const dest = allTargets.find((target) => diskKey(target) === cloneDestKey);
+        if (!dest) {
+          setDialogError("Elegí un destino para el clonado.");
+          return;
+        }
+        command = "clone_disk";
+        args = {
+          sourceDiskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
+          sourceImagePath: dialog.disk.imagePath,
+          destDiskIndex: dest.imagePath ? null : dest.index,
+          destImagePath: dest.imagePath,
+          newIds: !clonePreserveIds,
+          forceNewIds: cloneForceNewIds,
+        };
+        break;
+      }
+      case "backup":
+        if (backupFile.trim() === "") {
+          setDialogError("Elegí un archivo de destino para el backup.");
+          return;
+        }
+        command = "create_backup";
+        args = {
+          sourceDiskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
+          sourceImagePath: dialog.disk.imagePath,
+          partition: dialog.partition ? dialog.partition.number : null,
+          file: backupFile.trim(),
+          compress: backupCompress,
+        };
+        break;
+      case "restore": {
+        if (restoreFile.trim() === "") {
+          setDialogError("Elegí un archivo de backup.");
+          return;
+        }
+        const dest = allTargets.find((target) => diskKey(target) === restoreDestKey);
+        if (!dest) {
+          setDialogError("Elegí un destino para el restore.");
+          return;
+        }
+        const rawPartition = restoreInfo?.kind === "disco" ? "" : restoreDestPartition.trim();
+        let destPartition: number | null = null;
+        if (rawPartition !== "") {
+          if (!/^\d+$/.test(rawPartition) || Number(rawPartition) < 1) {
+            setDialogError(
+              "Ingresá un número de partición destino válido o dejalo vacío para crear una nueva.",
+            );
+            return;
+          }
+          destPartition = Number(rawPartition);
+        }
+        command = "restore_backup";
+        args = {
+          file: restoreFile.trim(),
+          destDiskIndex: dest.imagePath ? null : dest.index,
+          destImagePath: dest.imagePath,
+          destPartition,
+        };
+        break;
+      }
       case "format":
         command = "format_disk";
         args = {
@@ -694,6 +886,32 @@ function App() {
           `${diskLabel(dialog.disk)} convertido de ${conversion.from.toUpperCase()} a ${conversion.to.toUpperCase()} (${conversion.partitions} particiones conservadas).`,
         );
       }
+      if (dialog.kind === "clone" && result && typeof result === "object") {
+        const clone = result as ClonePartitionResult;
+        setRecoveryNotice(
+          `Partición ${clone.sourcePartition} clonada en la partición ${clone.destPartition} (${formatSize(clone.bytesCopied)} copiados, SHA-256 ${clone.sha256.slice(0, 16)}…).`,
+        );
+      }
+      if (dialog.kind === "clone-disk" && result && typeof result === "object") {
+        const clone = result as CloneDiskResult;
+        setRecoveryNotice(
+          `Disco clonado: ${clone.partitionsCopied} particiones, ${formatSize(clone.bytesCopied)} copiados, SHA-256 ${clone.sha256.slice(0, 16)}….`,
+        );
+      }
+      if (dialog.kind === "backup" && result && typeof result === "object") {
+        const backup = result as BackupResult;
+        setRecoveryNotice(
+          `Backup creado en ${backupFile.trim()}: ${formatSize(backup.info.payloadBytes)} de datos, archivo ${formatSize(backup.archiveBytes)}, SHA-256 ${backup.info.sha256.slice(0, 16)}….`,
+        );
+      }
+      if (dialog.kind === "restore" && result && typeof result === "object") {
+        const restore = result as RestoreResult;
+        setRecoveryNotice(
+          restore.kind === "disco"
+            ? `Backup de disco restaurado: ${formatSize(restore.bytesWritten)} escritos, SHA-256 ${restore.sha256.slice(0, 16)}….`
+            : `Backup de partición restaurado en la partición ${restore.destPartition}${restore.newPartition ? " (nueva)" : ""}: ${formatSize(restore.bytesWritten)} escritos, SHA-256 ${restore.sha256.slice(0, 16)}….`,
+        );
+      }
       setDialog(null);
       await refresh();
     } catch (err) {
@@ -704,7 +922,12 @@ function App() {
   };
 
   const dangerDialog =
-    dialog?.kind === "format" || dialog?.kind === "delete" || dialog?.kind === "convert";
+    dialog?.kind === "format" ||
+    dialog?.kind === "delete" ||
+    dialog?.kind === "convert" ||
+    dialog?.kind === "clone" ||
+    dialog?.kind === "clone-disk" ||
+    dialog?.kind === "restore";
   const isExtendedPartition = (partition: Partition) =>
     ["0x05", "0x0F", "0x85"].includes(partition.typeId);
 
@@ -722,6 +945,13 @@ function App() {
             disabled={busy || applyingPlan}
           >
             Abrir imagen...
+          </button>
+          <button
+            type="button"
+            onClick={() => openDialog({ kind: "restore" })}
+            disabled={busy || applyingPlan}
+          >
+            Restaurar backup...
           </button>
           <button
             type="button"
@@ -824,6 +1054,22 @@ function App() {
                       {disk.scheme === "gpt" ? "Convertir a MBR" : "Convertir a GPT"}
                     </button>
                   )}
+                  <button
+                    type="button"
+                    className="small"
+                    onClick={() => openDialog({ kind: "clone-disk", disk })}
+                    disabled={busy || hasQueue || applyingPlan}
+                  >
+                    Clonar disco...
+                  </button>
+                  <button
+                    type="button"
+                    className="small"
+                    onClick={() => openDialog({ kind: "backup", disk, partition: null })}
+                    disabled={busy || applyingPlan}
+                  >
+                    Backup disco...
+                  </button>
                 </div>
               </div>
             </header>
@@ -911,6 +1157,31 @@ function App() {
                         <td>{formatSize(partition.sizeBytes)}</td>
                         <td>
                           <div className="button-group">
+                            <button
+                              type="button"
+                              className="small"
+                              onClick={() => openDialog({ kind: "clone", disk, partition })}
+                              disabled={
+                                busy ||
+                                applyingPlan ||
+                                hasQueue ||
+                                isExtendedPartition(partition)
+                              }
+                            >
+                              Clonar
+                            </button>
+                            <button
+                              type="button"
+                              className="small"
+                              onClick={() => openDialog({ kind: "backup", disk, partition })}
+                              disabled={
+                                busy ||
+                                applyingPlan ||
+                                isExtendedPartition(partition)
+                              }
+                            >
+                              Backup
+                            </button>
                             <button
                               type="button"
                               className="small"
@@ -1099,6 +1370,295 @@ function App() {
                   Esta operación se agrega a la cola del disco; se aplicará al pulsar "Aplicar
                   todo" en la tarjeta del disco.
                 </p>
+              )}
+
+              {dialog.kind === "clone" && (
+                <>
+                  <p className="hint">
+                    Se copiará la partición {dialog.partition.number} (
+                    {dialog.partition.typeName ?? dialog.partition.typeId},{" "}
+                    {formatSize(dialog.partition.sizeBytes)}) sector a sector, con verificación
+                    SHA-256. La partición nueva conserva tipo, atributos y nombre; en GPT recibe un
+                    GUID único nuevo.
+                  </p>
+                  <div className="field">
+                    <label htmlFor="clone-dest">Destino</label>
+                    <select
+                      id="clone-dest"
+                      value={cloneDestKey}
+                      onChange={(event) => setCloneDestKey(event.currentTarget.value)}
+                      disabled={busy}
+                    >
+                      {allTargets.map((target) => (
+                        <option key={diskKey(target)} value={diskKey(target)}>
+                          {diskLabel(target)} ({formatSize(target.sizeBytes)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="clone-dest-partition">
+                      Partición destino existente (vacío = crear nueva)
+                    </label>
+                    <input
+                      id="clone-dest-partition"
+                      type="text"
+                      value={cloneDestPartition}
+                      onChange={(event) => setCloneDestPartition(event.currentTarget.value)}
+                      disabled={busy}
+                      placeholder="Nueva partición"
+                    />
+                    <p className="hint">
+                      Si se indica una partición existente se sobrescribe su contenido (debe ser
+                      igual o más grande que el origen). Si se deja vacío se crea una partición
+                      nueva del mismo tamaño en el primer hueco libre.
+                    </p>
+                  </div>
+                  <div className="field">
+                    <label htmlFor="clone-name">Nombre de la nueva partición (opcional, GPT)</label>
+                    <input
+                      id="clone-name"
+                      type="text"
+                      maxLength={36}
+                      value={cloneName}
+                      onChange={(event) => setCloneName(event.currentTarget.value)}
+                      disabled={busy}
+                      placeholder="Copia"
+                    />
+                  </div>
+                  <div className="warning-box">
+                    <strong>Atención:</strong> si se sobrescribe una partición destino, sus datos
+                    actuales se pierden. Si se crea una partición nueva, se modifica la tabla del
+                    destino. Esta acción no se puede deshacer.
+                  </div>
+                </>
+              )}
+
+              {dialog.kind === "clone-disk" && (
+                <>
+                  <p className="hint">
+                    Se copiarán la tabla y todas las particiones de {diskLabel(dialog.disk)} (
+                    {formatSize(dialog.disk.sizeBytes)}, {dialog.disk.partitions.length} partición
+                    {dialog.disk.partitions.length === 1 ? "" : "es"}) con verificación SHA-256. El
+                    destino puede ser más grande o más chico si todas las particiones entran.
+                  </p>
+                  <div className="field">
+                    <label htmlFor="clone-disk-dest">Destino</label>
+                    <select
+                      id="clone-disk-dest"
+                      value={cloneDestKey}
+                      onChange={(event) => setCloneDestKey(event.currentTarget.value)}
+                      disabled={busy}
+                    >
+                      {allTargets
+                        .filter((target) => diskKey(target) !== diskKey(dialog.disk))
+                        .map((target) => (
+                          <option key={diskKey(target)} value={diskKey(target)}>
+                            {diskLabel(target)} ({formatSize(target.sizeBytes)})
+                          </option>
+                        ))}
+                    </select>
+                  </div>
+                  {isBootDisk(dialog.disk) && !clonePreserveIds && (
+                    <div className="warning-box">
+                      <strong>Atención:</strong> el disco origen contiene una partición de arranque
+                      (ESP o activa). Con identificadores nuevos puede requerir reparar el BCD con
+                      herramientas de Windows; se recomienda conservar los identificadores.
+                    </div>
+                  )}
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={clonePreserveIds}
+                      onChange={(event) => {
+                        setClonePreserveIds(event.currentTarget.checked);
+                        if (event.currentTarget.checked) {
+                          setCloneForceNewIds(false);
+                        }
+                      }}
+                      disabled={busy}
+                    />
+                    Conservar firmas e identificadores del origen (recomendado para discos de
+                    arranque)
+                  </label>
+                  {isBootDisk(dialog.disk) && !clonePreserveIds && (
+                    <label className="checkbox-field">
+                      <input
+                        type="checkbox"
+                        checked={cloneForceNewIds}
+                        onChange={(event) => setCloneForceNewIds(event.currentTarget.checked)}
+                        disabled={busy}
+                      />
+                      Forzar identificadores nuevos asumiendo que habrá que reparar el BCD
+                    </label>
+                  )}
+                  <div className="warning-box">
+                    <strong>Atención:</strong> se reescribirán la tabla y las particiones del destino.
+                    Sus datos actuales quedarán inaccesibles o se perderán. Esta acción no se puede
+                    deshacer.
+                  </div>
+                </>
+              )}
+
+              {dialog.kind === "backup" && (
+                <>
+                  <p className="hint">
+                    Se creará un backup{" "}
+                    {dialog.partition
+                      ? `de la partición ${dialog.partition.number} (${formatSize(dialog.partition.sizeBytes)})`
+                      : `del disco completo ${diskLabel(dialog.disk)} (${formatSize(dialog.disk.sizeBytes)})`}{" "}
+                    en formato .pwb con verificación SHA-256.
+                  </p>
+                  <div className="field">
+                    <label htmlFor="backup-file">Archivo de destino</label>
+                    <div className="button-group">
+                      <input
+                        id="backup-file"
+                        type="text"
+                        value={backupFile}
+                        onChange={(event) => setBackupFile(event.currentTarget.value)}
+                        disabled={busy}
+                        placeholder="C:\Backups\disco.pwb"
+                        style={{ flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="small"
+                        onClick={() => {
+                          void (async () => {
+                            try {
+                              const path = await invoke<string | null>("pick_backup_save_file");
+                              if (path) {
+                                setBackupFile(path);
+                              }
+                            } catch (err) {
+                              setDialogError(String(err));
+                            }
+                          })();
+                        }}
+                        disabled={busy}
+                      >
+                        Elegir archivo...
+                      </button>
+                    </div>
+                  </div>
+                  <label className="checkbox-field">
+                    <input
+                      type="checkbox"
+                      checked={backupCompress}
+                      onChange={(event) => setBackupCompress(event.currentTarget.checked)}
+                      disabled={busy}
+                    />
+                    Comprimir chunks (deflate)
+                  </label>
+                  <p className="hint">
+                    En discos físicos con volúmenes montados, PartWin los bloquea y desmonta durante
+                    la lectura para obtener una copia consistente; el disco del sistema no se puede
+                    leer de esta forma.
+                  </p>
+                </>
+              )}
+
+              {dialog.kind === "restore" && (
+                <>
+                  <div className="field">
+                    <label htmlFor="restore-file">Archivo de backup</label>
+                    <div className="button-group">
+                      <input
+                        id="restore-file"
+                        type="text"
+                        value={restoreFile}
+                        onChange={(event) => {
+                          setRestoreFile(event.currentTarget.value);
+                          setRestoreInfo(null);
+                        }}
+                        disabled={busy}
+                        placeholder="C:\Backups\disco.pwb"
+                        style={{ flex: 1 }}
+                      />
+                      <button
+                        type="button"
+                        className="small"
+                        onClick={() => {
+                          void (async () => {
+                            try {
+                              const path = await invoke<string | null>("pick_backup_file");
+                              if (!path) {
+                                return;
+                              }
+                              setRestoreFile(path);
+                              const info = await invoke<BackupInfo>("inspect_backup_file", {
+                                path,
+                              });
+                              setRestoreInfo(info);
+                              if (info.kind === "disco") {
+                                setRestoreDestPartition("");
+                              }
+                              setDialogError(null);
+                            } catch (err) {
+                              setRestoreInfo(null);
+                              setDialogError(String(err));
+                            }
+                          })();
+                        }}
+                        disabled={busy}
+                      >
+                        Elegir backup...
+                      </button>
+                    </div>
+                  </div>
+                  {restoreInfo && (
+                    <p className="hint">
+                      Contenido:{" "}
+                      {restoreInfo.kind === "disco"
+                        ? "disco completo"
+                        : `partición ${restoreInfo.sourcePartition}`}{" "}
+                      · {formatSize(restoreInfo.payloadBytes)} ·{" "}
+                      {restoreInfo.compressed ? "comprimido" : "sin compresión"} · SHA-256{" "}
+                      {restoreInfo.sha256.slice(0, 16)}…
+                    </p>
+                  )}
+                  <div className="field">
+                    <label htmlFor="restore-dest">Destino</label>
+                    <select
+                      id="restore-dest"
+                      value={restoreDestKey}
+                      onChange={(event) => setRestoreDestKey(event.currentTarget.value)}
+                      disabled={busy}
+                    >
+                      {allTargets.map((target) => (
+                        <option key={diskKey(target)} value={diskKey(target)}>
+                          {diskLabel(target)} ({formatSize(target.sizeBytes)})
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                  {restoreInfo?.kind !== "disco" && (
+                    <div className="field">
+                      <label htmlFor="restore-dest-partition">
+                        Partición destino existente (vacío = crear nueva)
+                      </label>
+                      <input
+                        id="restore-dest-partition"
+                        type="text"
+                        value={restoreDestPartition}
+                        onChange={(event) => setRestoreDestPartition(event.currentTarget.value)}
+                        disabled={busy}
+                        placeholder="Nueva partición"
+                      />
+                      <p className="hint">
+                        Si se deja vacío, un backup de partición crea una partición nueva con el
+                        tipo y nombre guardados. Si se indica una partición existente de igual o
+                        mayor tamaño, se sobrescribe su contenido.
+                      </p>
+                    </div>
+                  )}
+                  <div className="warning-box">
+                    <strong>Atención:</strong> el contenido del destino se sobrescribe. Si se
+                    restaura un backup de disco, se reemplaza la tabla de particiones y todos los
+                    datos del destino. Esta acción no se puede deshacer.
+                  </div>
+                </>
               )}
 
               {dialog.kind === "format" && (

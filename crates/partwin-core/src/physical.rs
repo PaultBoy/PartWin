@@ -486,6 +486,46 @@ impl PhysicalDiskDevice {
         })
     }
 
+    /// Opens the raw disk for reading after locking and dismounting all of its
+    /// volumes, keeping the volume locks alive while the handle exists.
+    ///
+    /// Used for consistent raw sector reads (clone/backup) of non-system disks.
+    /// System or boot volumes fail because they cannot be locked online.
+    pub fn open_read_only_locked(disk_index: u32) -> Result<Self> {
+        let volume_locks = lock_and_dismount_volumes(disk_index)?;
+        let path = format!(r"\\.\PhysicalDrive{disk_index}");
+        let wide = to_wide(&path);
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_NO_BUFFERING,
+                null_mut(),
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE {
+            let err = io::Error::last_os_error();
+            return Err(Error::Operation(format!(
+                "cannot open {path} for reading: {err}. Administrator privileges are required."
+            )));
+        }
+        let handle = OwnedHandle(handle);
+        let (size_bytes, sector_size) = query_geometry(handle.0).map_err(|err| {
+            Error::Operation(format!("cannot query geometry of {path}: {err}"))
+        })?;
+        Ok(Self {
+            handle,
+            disk_index,
+            sector_size,
+            size_bytes,
+            writable: false,
+            _volume_locks: volume_locks,
+        })
+    }
+
     /// Opens the raw disk for reading without locking or dismounting volumes.
     pub fn open_read_only(disk_index: u32) -> Result<Self> {
         let path = format!(r"\\.\PhysicalDrive{disk_index}");

@@ -6,8 +6,9 @@ use partwin_core::partition::gpt;
 use partwin_core::plan::{CancelToken, PlanOperation, PlanProgress};
 use partwin_core::service;
 use partwin_core::{
-    CreatePartitionOptions, DiskInfo, Error, PartitionInfo, PartitionMetadataUpdate, PartitionTable,
-    enumerate_disks,
+    BackupInfo, BackupKind, CloneDiskReport, CloneLocation, ClonePartitionReport,
+    ClonePartitionTarget, CreatePartitionOptions, DiskInfo, Error, PartitionInfo,
+    PartitionMetadataUpdate, PartitionTable, RestoreReport, enumerate_disks,
 };
 use serde::{Deserialize, Serialize};
 use tauri::Emitter;
@@ -68,6 +69,115 @@ struct ConversionDto {
     from: String,
     to: String,
     partitions: usize,
+}
+
+fn backup_kind_label(kind: BackupKind) -> &'static str {
+    kind.label()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ClonePartitionReportDto {
+    source_partition: u32,
+    dest_partition: u32,
+    bytes_copied: u64,
+    sha256: String,
+}
+
+impl From<ClonePartitionReport> for ClonePartitionReportDto {
+    fn from(report: ClonePartitionReport) -> Self {
+        Self {
+            source_partition: report.source_partition,
+            dest_partition: report.dest_partition,
+            bytes_copied: report.bytes_copied,
+            sha256: report.sha256,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloneDiskReportDto {
+    partitions_copied: usize,
+    bytes_copied: u64,
+    sha256: String,
+}
+
+impl From<CloneDiskReport> for CloneDiskReportDto {
+    fn from(report: CloneDiskReport) -> Self {
+        Self {
+            partitions_copied: report.partitions_copied,
+            bytes_copied: report.bytes_copied,
+            sha256: report.sha256,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupInfoDto {
+    kind: String,
+    compressed: bool,
+    sector_size: u32,
+    payload_bytes: u64,
+    source_offset: u64,
+    source_partition: u32,
+    sha256: String,
+}
+
+impl From<BackupInfo> for BackupInfoDto {
+    fn from(info: BackupInfo) -> Self {
+        Self {
+            kind: backup_kind_label(info.kind).to_string(),
+            compressed: info.compressed,
+            sector_size: info.sector_size,
+            payload_bytes: info.payload_bytes,
+            source_offset: info.source_offset,
+            source_partition: info.source_partition,
+            sha256: info.sha256,
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BackupReportDto {
+    info: BackupInfoDto,
+    archive_bytes: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RestoreReportDto {
+    kind: String,
+    bytes_written: u64,
+    dest_offset_bytes: u64,
+    dest_partition: u32,
+    new_partition: bool,
+    sha256: String,
+}
+
+impl From<RestoreReport> for RestoreReportDto {
+    fn from(report: RestoreReport) -> Self {
+        Self {
+            kind: backup_kind_label(report.kind).to_string(),
+            bytes_written: report.bytes_written,
+            dest_offset_bytes: report.dest_offset_bytes,
+            dest_partition: report.dest_partition,
+            new_partition: report.new_partition,
+            sha256: report.sha256,
+        }
+    }
+}
+
+fn resolve_location(
+    disk_index: Option<u32>,
+    image_path: Option<String>,
+) -> Result<CloneLocation, String> {
+    match resolve_target(disk_index, image_path)? {
+        Target::Disk(index) => Ok(CloneLocation::Physical(index)),
+        Target::Image(path) => Ok(CloneLocation::Image(std::path::PathBuf::from(path))),
+    }
 }
 
 #[derive(Serialize)]
@@ -638,6 +748,175 @@ fn set_partition_drive_letter(
         .map_err(error_message)
 }
 
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn clone_partition(
+    source_disk_index: Option<u32>,
+    source_image_path: Option<String>,
+    source_partition: u32,
+    dest_disk_index: Option<u32>,
+    dest_image_path: Option<String>,
+    dest_partition: Option<u32>,
+    name: Option<String>,
+) -> Result<ClonePartitionReportDto, String> {
+    let source = resolve_location(source_disk_index, source_image_path)?;
+    let dest = resolve_location(dest_disk_index, dest_image_path)?;
+    let target = match dest_partition {
+        Some(partition_number) => ClonePartitionTarget::Existing { partition_number },
+        None => ClonePartitionTarget::New {
+            name: name.filter(|value| !value.trim().is_empty()),
+        },
+    };
+    let mut progress = |_done: u64, _total: u64| {};
+    partwin_core::clone_partition_between_locations(
+        &source,
+        source_partition,
+        &dest,
+        target,
+        &mut progress,
+        &|| false,
+    )
+    .map(Into::into)
+    .map_err(error_message)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn clone_disk(
+    source_disk_index: Option<u32>,
+    source_image_path: Option<String>,
+    dest_disk_index: Option<u32>,
+    dest_image_path: Option<String>,
+    new_ids: bool,
+    force_new_ids: bool,
+) -> Result<CloneDiskReportDto, String> {
+    let source = resolve_location(source_disk_index, source_image_path)?;
+    let dest = resolve_location(dest_disk_index, dest_image_path)?;
+    let mut progress = |_done: u64, _total: u64| {};
+    partwin_core::clone_disk_between_locations(
+        &source,
+        &dest,
+        new_ids,
+        force_new_ids,
+        &mut progress,
+        &|| false,
+    )
+    .map(Into::into)
+    .map_err(error_message)
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+fn create_backup(
+    source_disk_index: Option<u32>,
+    source_image_path: Option<String>,
+    partition: Option<u32>,
+    file: String,
+    compress: bool,
+) -> Result<BackupReportDto, String> {
+    if file.trim().is_empty() {
+        return Err("Elegí un archivo de destino para el backup.".into());
+    }
+    let source = resolve_location(source_disk_index, source_image_path)?;
+    let mut progress = |_done: u64, _total: u64| {};
+    let report = partwin_core::backup_between_locations(
+        &source,
+        partition,
+        Path::new(&file),
+        compress,
+        &mut progress,
+        &|| false,
+    )
+    .map_err(error_message)?;
+    Ok(BackupReportDto {
+        info: report.info.into(),
+        archive_bytes: report.archive_bytes,
+    })
+}
+
+#[tauri::command]
+fn inspect_backup_file(path: String) -> Result<BackupInfoDto, String> {
+    partwin_core::inspect_backup(Path::new(&path))
+        .map(Into::into)
+        .map_err(error_message)
+}
+
+#[tauri::command]
+fn restore_backup(
+    file: String,
+    dest_disk_index: Option<u32>,
+    dest_image_path: Option<String>,
+    dest_partition: Option<u32>,
+) -> Result<RestoreReportDto, String> {
+    let dest = resolve_location(dest_disk_index, dest_image_path)?;
+    let mut progress = |_done: u64, _total: u64| {};
+    partwin_core::restore_backup_between_locations(
+        Path::new(&file),
+        &dest,
+        dest_partition,
+        &mut progress,
+        &|| false,
+    )
+    .map(Into::into)
+    .map_err(error_message)
+}
+
+#[tauri::command]
+fn pick_backup_file() -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buffer = vec![0u16; 1024];
+    let filter: Vec<u16> =
+        "Backups PartWin (*.pwb)\0*.pwb\0Todos los archivos (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    let ok = unsafe { GetOpenFileNameW(&mut dialog) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
+}
+
+#[tauri::command]
+fn pick_backup_save_file() -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buffer = vec![0u16; 1024];
+    let filter: Vec<u16> =
+        "Backups PartWin (*.pwb)\0*.pwb\0Todos los archivos (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let extension: Vec<u16> = "pwb".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.lpstrDefExt = extension.as_ptr();
+    dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    let ok = unsafe { GetSaveFileNameW(&mut dialog) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -657,6 +936,13 @@ pub fn run() {
             format_partition_filesystem,
             set_partition_volume_label,
             set_partition_drive_letter,
+            clone_partition,
+            clone_disk,
+            create_backup,
+            inspect_backup_file,
+            restore_backup,
+            pick_backup_file,
+            pick_backup_save_file,
             apply_plan,
             cancel_plan
         ])

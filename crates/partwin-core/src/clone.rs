@@ -257,15 +257,28 @@ pub fn remove_copy_plan(journal_path: &Path) {
     let _ = std::fs::remove_file(copy_plan_path(journal_path));
 }
 
+/// Metadata needed to publish a copied/restored partition as a new table entry.
 #[derive(Debug, Clone)]
-struct NewPartitionFinalize {
-    placement: PlannedPartitionPlacement,
-    gpt_type_guid: [u8; 16],
-    unique_guid: [u8; 16],
-    attributes: u64,
-    name: String,
-    mbr_type: u8,
-    boot_indicator: u8,
+pub(crate) struct NewPartitionFinalize {
+    pub(crate) placement: PlannedPartitionPlacement,
+    pub(crate) gpt_type_guid: [u8; 16],
+    pub(crate) unique_guid: [u8; 16],
+    pub(crate) attributes: u64,
+    pub(crate) name: String,
+    pub(crate) mbr_type: u8,
+    pub(crate) boot_indicator: u8,
+}
+
+/// Source partition metadata used when restoring a backup into a new partition.
+#[derive(Debug, Clone)]
+pub(crate) struct NewPartitionSource {
+    pub(crate) source_is_gpt: bool,
+    pub(crate) gpt_type_guid: [u8; 16],
+    pub(crate) attributes: u64,
+    pub(crate) name: String,
+    pub(crate) mbr_type: u8,
+    pub(crate) boot_indicator: u8,
+    pub(crate) logical: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -356,6 +369,123 @@ impl<'a> Cursor<'a> {
     }
 }
 
+fn write_new_partition_finalize(bytes: &mut Vec<u8>, fin: &NewPartitionFinalize) {
+    bytes.extend_from_slice(&(fin.placement.slot as u32).to_le_bytes());
+    bytes.push(u8::from(fin.placement.logical));
+    bytes.extend_from_slice(&fin.placement.first_lba.to_le_bytes());
+    bytes.extend_from_slice(&fin.placement.last_lba.to_le_bytes());
+    bytes.extend_from_slice(&fin.placement.number.to_le_bytes());
+    bytes.extend_from_slice(&fin.placement.ebr_lba.to_le_bytes());
+    bytes.extend_from_slice(&fin.gpt_type_guid);
+    bytes.extend_from_slice(&fin.unique_guid);
+    bytes.extend_from_slice(&fin.attributes.to_le_bytes());
+    bytes.extend_from_slice(&(fin.name.len() as u32).to_le_bytes());
+    bytes.extend_from_slice(fin.name.as_bytes());
+    bytes.push(fin.mbr_type);
+    bytes.push(fin.boot_indicator);
+}
+
+fn read_new_partition_finalize(cursor: &mut Cursor<'_>) -> Result<NewPartitionFinalize> {
+    let slot = cursor.u32()? as usize;
+    let logical = cursor.u8()? != 0;
+    let first_lba = cursor.u64()?;
+    let last_lba = cursor.u64()?;
+    let number = cursor.u32()?;
+    let ebr_lba = cursor.u64()?;
+    let gpt_type_guid = cursor.array16()?;
+    let unique_guid = cursor.array16()?;
+    let attributes = cursor.u64()?;
+    let name_len = cursor.u32()? as usize;
+    let name = String::from_utf8(cursor.take(name_len)?.to_vec())
+        .map_err(|_| Error::Operation("invalid clone partition name".into()))?;
+    let mbr_type = cursor.u8()?;
+    let boot_indicator = cursor.u8()?;
+    Ok(NewPartitionFinalize {
+        placement: PlannedPartitionPlacement {
+            slot,
+            logical,
+            first_lba,
+            last_lba,
+            number,
+            ebr_lba,
+        },
+        gpt_type_guid,
+        unique_guid,
+        attributes,
+        name,
+        mbr_type,
+        boot_indicator,
+    })
+}
+
+pub(crate) fn encode_new_partition_finalize(fin: &NewPartitionFinalize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    write_new_partition_finalize(&mut bytes, fin);
+    bytes
+}
+
+pub(crate) fn decode_new_partition_finalize(bytes: &[u8]) -> Result<NewPartitionFinalize> {
+    let mut cursor = Cursor::new(bytes);
+    let fin = read_new_partition_finalize(&mut cursor)?;
+    if cursor.offset != bytes.len() {
+        return Err(Error::Operation(
+            "trailing data in new partition finalize".into(),
+        ));
+    }
+    Ok(fin)
+}
+
+/// Plans a new destination partition for a partition restore using the backup's
+/// source metadata and the destination table's free space.
+pub(crate) fn plan_new_partition_finalize(
+    dest: &mut dyn BlockDevice,
+    size_bytes: u64,
+    source: &NewPartitionSource,
+) -> Result<NewPartitionFinalize> {
+    let sector_size = dest.sector_size();
+    let ss = sector_size as u64;
+    let dest_table = TableModel::read_from(dest)?;
+    let dest_total_sectors = dest.size_bytes() / ss;
+    let dest_is_mbr = matches!(dest_table, TableModel::Mbr(_));
+    let mbr_type = if source.mbr_type == 0 {
+        DEFAULT_MBR_TYPE
+    } else {
+        source.mbr_type
+    };
+    let options = CreatePartitionOptions {
+        size_bytes,
+        name: Some(source.name.clone()),
+        alignment_bytes: DEFAULT_ALIGNMENT_BYTES,
+        gpt_type_guid: if source.source_is_gpt {
+            Some(source.gpt_type_guid)
+        } else {
+            None
+        },
+        mbr_type: Some(mbr_type),
+        logical: dest_is_mbr && source.logical,
+    };
+    let placement = plan_partition_placement(&dest_table, dest_total_sectors, sector_size, &options)?;
+    let gpt_type_guid = if source.source_is_gpt {
+        source.gpt_type_guid
+    } else {
+        table::default_gpt_type()
+    };
+    let unique_guid = if dest_is_mbr {
+        [0u8; 16]
+    } else {
+        table::new_guid()
+    };
+    Ok(NewPartitionFinalize {
+        placement,
+        gpt_type_guid,
+        unique_guid,
+        attributes: source.attributes,
+        name: source.name.clone(),
+        mbr_type,
+        boot_indicator: source.boot_indicator,
+    })
+}
+
 fn encode_context(context: &CloneContext) -> Vec<u8> {
     let mut bytes = Vec::new();
     push_location(&mut bytes, &context.source);
@@ -363,19 +493,7 @@ fn encode_context(context: &CloneContext) -> Vec<u8> {
         CloneFinalize::Plain => bytes.push(CONTEXT_PLAIN),
         CloneFinalize::NewPartition(fin) => {
             bytes.push(CONTEXT_NEW_PARTITION);
-            bytes.extend_from_slice(&(fin.placement.slot as u32).to_le_bytes());
-            bytes.push(u8::from(fin.placement.logical));
-            bytes.extend_from_slice(&fin.placement.first_lba.to_le_bytes());
-            bytes.extend_from_slice(&fin.placement.last_lba.to_le_bytes());
-            bytes.extend_from_slice(&fin.placement.number.to_le_bytes());
-            bytes.extend_from_slice(&fin.placement.ebr_lba.to_le_bytes());
-            bytes.extend_from_slice(&fin.gpt_type_guid);
-            bytes.extend_from_slice(&fin.unique_guid);
-            bytes.extend_from_slice(&fin.attributes.to_le_bytes());
-            bytes.extend_from_slice(&(fin.name.len() as u32).to_le_bytes());
-            bytes.extend_from_slice(fin.name.as_bytes());
-            bytes.push(fin.mbr_type);
-            bytes.push(fin.boot_indicator);
+            write_new_partition_finalize(&mut bytes, fin);
         }
         CloneFinalize::ExistingPartition(fin) => {
             bytes.push(CONTEXT_EXISTING_PARTITION);
@@ -390,38 +508,7 @@ fn decode_context(bytes: &[u8]) -> Result<CloneContext> {
     let source = cursor.location()?;
     let finalize = match cursor.u8()? {
         CONTEXT_PLAIN => CloneFinalize::Plain,
-        CONTEXT_NEW_PARTITION => {
-            let slot = cursor.u32()? as usize;
-            let logical = cursor.u8()? != 0;
-            let first_lba = cursor.u64()?;
-            let last_lba = cursor.u64()?;
-            let number = cursor.u32()?;
-            let ebr_lba = cursor.u64()?;
-            let gpt_type_guid = cursor.array16()?;
-            let unique_guid = cursor.array16()?;
-            let attributes = cursor.u64()?;
-            let name_len = cursor.u32()? as usize;
-            let name = String::from_utf8(cursor.take(name_len)?.to_vec())
-                .map_err(|_| Error::Operation("invalid clone partition name".into()))?;
-            let mbr_type = cursor.u8()?;
-            let boot_indicator = cursor.u8()?;
-            CloneFinalize::NewPartition(NewPartitionFinalize {
-                placement: PlannedPartitionPlacement {
-                    slot,
-                    logical,
-                    first_lba,
-                    last_lba,
-                    number,
-                    ebr_lba,
-                },
-                gpt_type_guid,
-                unique_guid,
-                attributes,
-                name,
-                mbr_type,
-                boot_indicator,
-            })
-        }
+        CONTEXT_NEW_PARTITION => CloneFinalize::NewPartition(read_new_partition_finalize(&mut cursor)?),
         CONTEXT_EXISTING_PARTITION => {
             let dest_partition_number = cursor.u32()?;
             CloneFinalize::ExistingPartition(ExistingPartitionFinalize {
@@ -647,8 +734,25 @@ fn plan_clone_blueprint(
 }
 
 pub(crate) fn open_source_location(location: &CloneLocation) -> Result<Box<dyn BlockDevice>> {
+    open_source_location_with_mode(location, false, None)
+}
+
+/// Opens a source device for reading. When `lock_physical` is true, physical
+/// disks have their volumes locked and dismounted for consistent raw reads,
+/// except when `unlocked_disk` names a disk already locked by the caller.
+pub(crate) fn open_source_location_with_mode(
+    location: &CloneLocation,
+    lock_physical: bool,
+    unlocked_disk: Option<u32>,
+) -> Result<Box<dyn BlockDevice>> {
     match location {
-        CloneLocation::Physical(index) => Ok(Box::new(PhysicalDiskDevice::open_read_only(*index)?)),
+        CloneLocation::Physical(index) => {
+            if lock_physical && unlocked_disk != Some(*index) {
+                Ok(Box::new(PhysicalDiskDevice::open_read_only_locked(*index)?))
+            } else {
+                Ok(Box::new(PhysicalDiskDevice::open_read_only(*index)?))
+            }
+        }
         CloneLocation::Image(path) => Ok(Box::new(ImageDevice::open(path, IMAGE_SECTOR_SIZE)?)),
     }
 }
@@ -831,6 +935,19 @@ fn insert_clone_entry(table: &mut TableModel, fin: &NewPartitionFinalize) -> Res
     Ok(())
 }
 
+/// Inserts a planned new partition entry if it is not already present and
+/// flushes the partition table under the engine's journaled session.
+pub(crate) fn finalize_new_partition_entry(
+    engine: &mut DiskEngine<'_>,
+    fin: &NewPartitionFinalize,
+) -> Result<u32> {
+    if !clone_entry_present(&engine.table, fin) {
+        insert_clone_entry(&mut engine.table, fin)?;
+    }
+    engine.flush_table()?;
+    Ok(fin.placement.number)
+}
+
 fn finalize_clone(
     engine: &mut DiskEngine<'_>,
     plan: &CopyPlan,
@@ -952,7 +1069,7 @@ pub fn clone_partition_between_locations(
             recover_journal(&mut dest, &journal)?;
             recover_move_plan(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
-            let mut source = open_source_location(source_location)?;
+            let mut source = open_source_location_with_mode(source_location, true, None)?;
             clone_partition_on_devices(
                 &mut *source,
                 source_partition_number,
@@ -970,8 +1087,14 @@ pub fn clone_partition_between_locations(
             let journal = default_journal_path(*disk_index);
             recover_journal(&mut dest, &journal)?;
             recover_move_plan(&mut dest, &journal)?;
-            recover_clone_plan(&mut dest, &journal)?;
-            let mut source = open_source_location(source_location)?;
+            recover_clone_plan_for_disk(&mut dest, &journal, *disk_index)?;
+            let unlocked_disk =
+                locations_equal(source_location, dest_location).then_some(*disk_index);
+            let mut source = open_source_location_with_mode(
+                source_location,
+                true,
+                unlocked_disk,
+            )?;
             let report = clone_partition_on_devices(
                 &mut *source,
                 source_partition_number,
@@ -1023,13 +1146,31 @@ pub fn preview_clone_partition(
 /// `dest` must be the destination device and `journal_path` its journal path.
 /// Returns `true` when a pending clone plan was recovered.
 pub fn recover_clone_plan(dest: &mut dyn BlockDevice, journal_path: &Path) -> Result<bool> {
+    recover_clone_plan_internal(dest, journal_path, None)
+}
+
+/// Like [`recover_clone_plan`], naming the physical destination disk so a
+/// pending same-disk partition clone does not try to lock its volumes twice.
+pub(crate) fn recover_clone_plan_for_disk(
+    dest: &mut dyn BlockDevice,
+    journal_path: &Path,
+    dest_disk: u32,
+) -> Result<bool> {
+    recover_clone_plan_internal(dest, journal_path, Some(dest_disk))
+}
+
+fn recover_clone_plan_internal(
+    dest: &mut dyn BlockDevice,
+    journal_path: &Path,
+    dest_disk: Option<u32>,
+) -> Result<bool> {
     let plan_path = copy_plan_path(journal_path);
     if !plan_path.exists() {
         return Ok(false);
     }
     let mut plan = CopyPlan::load(&plan_path)?;
     let context = decode_context(&plan.context)?;
-    let mut source = open_source_location(&context.source)?;
+    let mut source = open_source_location_with_mode(&context.source, true, dest_disk)?;
     let mut noop = |_done: u64, _total: u64| {};
     let cancel = || false;
     let completed = run_copy_plan(
@@ -1074,6 +1215,9 @@ pub struct CloneDiskPreview {
     pub source_size_bytes: u64,
     pub dest_size_bytes: u64,
     pub new_ids: bool,
+    /// True when the source disk contains an EFI System Partition or an MBR
+    /// active/ESP partition, so regenerating identifiers can break booting.
+    pub boot_partitions: bool,
 }
 
 const DISK_CLONE_MAGIC: &[u8; 8] = b"PWDCLN01";
@@ -1417,12 +1561,31 @@ pub(crate) fn build_disk_clone_table(
     }
 }
 
+fn source_has_boot_partitions(table: &TableModel) -> bool {
+    match table {
+        TableModel::Gpt(gpt) => {
+            let esp = crate::partition::gpt::parse_guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B");
+            gpt.entries
+                .iter()
+                .flatten()
+                .any(|entry| Some(entry.type_guid) == esp)
+        }
+        TableModel::Mbr(mbr) => mbr
+            .raw
+            .entries
+            .iter()
+            .flatten()
+            .any(|entry| entry.boot_indicator == 0x80 || entry.partition_type == 0xEF),
+    }
+}
+
 struct DiskCloneBlueprint {
     source_size_bytes: u64,
     dest_size_bytes: u64,
     sector_size: u32,
     table_blob: Vec<u8>,
     segments: Vec<DiskCloneSegment>,
+    boot_partitions: bool,
 }
 
 fn plan_disk_clone_blueprint(
@@ -1486,12 +1649,14 @@ fn plan_disk_clone_blueprint(
         });
     }
     let table_blob = encode_table_blob(&table);
+    let boot_partitions = source_has_boot_partitions(&source_table);
     Ok(DiskCloneBlueprint {
         source_size_bytes,
         dest_size_bytes,
         sector_size,
         table_blob,
         segments,
+        boot_partitions,
     })
 }
 
@@ -1548,10 +1713,17 @@ fn clone_disk_on_devices(
     journal_path: &Path,
     source_location: &CloneLocation,
     new_ids: bool,
+    force_new_ids: bool,
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<CloneDiskReport> {
     let blueprint = plan_disk_clone_blueprint(source, dest, new_ids)?;
+    if new_ids && !force_new_ids && blueprint.boot_partitions {
+        return Err(Error::Operation(
+            "el disco origen contiene una partición de arranque (ESP o activa); usá --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD"
+                .into(),
+        ));
+    }
     let total_bytes: u64 = blueprint.segments.iter().map(|segment| segment.size).sum();
     let plan_path = disk_clone_plan_path(journal_path);
     if plan_path.exists() {
@@ -1645,6 +1817,7 @@ pub fn clone_disk_between_locations(
     source_location: &CloneLocation,
     dest_location: &CloneLocation,
     new_ids: bool,
+    force_new_ids: bool,
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<CloneDiskReport> {
@@ -1661,13 +1834,14 @@ pub fn clone_disk_between_locations(
             recover_move_plan(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
             recover_disk_clone_plan(&mut dest, &journal)?;
-            let mut source = open_source_location(source_location)?;
+            let mut source = open_source_location_with_mode(source_location, true, None)?;
             clone_disk_on_devices(
                 &mut *source,
                 &mut dest,
                 &journal,
                 source_location,
                 new_ids,
+                force_new_ids,
                 progress,
                 cancel,
             )
@@ -1679,13 +1853,14 @@ pub fn clone_disk_between_locations(
             recover_move_plan(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
             recover_disk_clone_plan(&mut dest, &journal)?;
-            let mut source = open_source_location(source_location)?;
+            let mut source = open_source_location_with_mode(source_location, true, None)?;
             let report = clone_disk_on_devices(
                 &mut *source,
                 &mut dest,
                 &journal,
                 source_location,
                 new_ids,
+                force_new_ids,
                 progress,
                 cancel,
             )?;
@@ -1716,6 +1891,7 @@ pub fn preview_clone_disk(
         source_size_bytes: blueprint.source_size_bytes,
         dest_size_bytes: blueprint.dest_size_bytes,
         new_ids,
+        boot_partitions: blueprint.boot_partitions,
     })
 }
 
@@ -1732,7 +1908,7 @@ pub fn recover_disk_clone_plan(dest: &mut dyn BlockDevice, journal_path: &Path) 
             "el tamaño de sector del destino no coincide con el plan de clonado de disco".into(),
         ));
     }
-    let mut source = open_source_location(&manifest.source)?;
+    let mut source = open_source_location_with_mode(&manifest.source, true, None)?;
     if source.sector_size() != manifest.sector_size {
         return Err(Error::Operation(
             "el tamaño de sector del origen no coincide con el plan de clonado de disco".into(),
@@ -2138,6 +2314,7 @@ mod tests {
             &CloneLocation::Image(source_path.clone()),
             &CloneLocation::Image(dest_path.clone()),
             true,
+            false,
             &mut |_, _| {},
             &|| false,
         )
@@ -2216,6 +2393,7 @@ mod tests {
         let report = clone_disk_between_locations(
             &CloneLocation::Image(source_path.clone()),
             &CloneLocation::Image(dest_path.clone()),
+            false,
             false,
             &mut |_, _| {},
             &|| false,
@@ -2296,6 +2474,7 @@ mod tests {
         let report = clone_disk_between_locations(
             &CloneLocation::Image(source_path.clone()),
             &CloneLocation::Image(dest_path.clone()),
+            false,
             false,
             &mut |_, _| {},
             &|| false,
@@ -2450,6 +2629,65 @@ mod tests {
         assert_eq!(copied_two, data_two);
 
         let _ = std::fs::remove_file(image_journal_path(&source_path));
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&dest_path);
+    }
+
+    #[test]
+    fn clone_disk_requires_preserve_or_force_for_boot_partitions() {
+        let source_path = temp_path("diskcln-boot-src");
+        let dest_path = temp_path("diskcln-boot-dst");
+        format_gpt_image(&source_path, 8 * 1024 * 1024);
+        {
+            let journal = image_journal_path(&source_path);
+            let mut source = ImageDevice::open(&source_path, 512).unwrap();
+            let mut engine = DiskEngine::open(&mut source, Some(journal)).unwrap();
+            let mut options = CreatePartitionOptions::new(2 * 1024 * 1024);
+            options.gpt_type_guid =
+                Some(crate::partition::gpt::parse_guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").unwrap());
+            engine.create_partition(&options).unwrap();
+            engine.commit().unwrap();
+        }
+        format_gpt_image(&dest_path, 8 * 1024 * 1024);
+        let preview = preview_clone_disk(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            true,
+        )
+        .unwrap();
+        assert!(preview.boot_partitions);
+        let blocked = clone_disk_between_locations(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            true,
+            false,
+            &mut |_, _| {},
+            &|| false,
+        );
+        assert!(blocked.is_err());
+        assert!(blocked.unwrap_err().to_string().contains("arranque"));
+        let forced = clone_disk_between_locations(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            true,
+            true,
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        assert_eq!(forced.partitions_copied, 1);
+        let preserved = clone_disk_between_locations(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            false,
+            false,
+            &mut |_, _| {},
+            &|| false,
+        );
+        assert!(preserved.is_ok());
+
+        let _ = std::fs::remove_file(image_journal_path(&source_path));
+        let _ = std::fs::remove_file(image_journal_path(&dest_path));
         let _ = std::fs::remove_file(&source_path);
         let _ = std::fs::remove_file(&dest_path);
     }
