@@ -3,16 +3,19 @@ use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, DUPLICATE_SAME_ACCESS, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE,
+    CloseHandle, DUPLICATE_SAME_ACCESS, ERROR_MORE_DATA, ERROR_SUCCESS, GENERIC_READ, HANDLE,
+    INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
-    GetFinalPathNameByHandleW, GetVolumeInformationW, VOLUME_NAME_DOS,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
+    GetFinalPathNameByHandleW, GetVolumeInformationW, OPEN_EXISTING, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::RestartManager::{
     CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmForceShutdown, RmGetList,
     RmRegisterResources, RmShutdown, RmStartSession,
 };
+use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
 
 use crate::error::{Error, Result};
@@ -22,6 +25,21 @@ use crate::physical::to_wide;
 fn wide_to_string(buffer: &[u16]) -> String {
     let len = buffer.iter().position(|&unit| unit == 0).unwrap_or(buffer.len());
     String::from_utf16_lossy(&buffer[..len])
+}
+
+fn debug_log(message: &str) {
+    if std::env::var_os("PARTWIN_DEBUG_HANDLES").is_none() {
+        return;
+    }
+    use std::io::Write;
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(std::env::temp_dir().join("partwin-handles-debug.log"))
+    {
+        let _ = writeln!(file, "{message}");
+        let _ = file.flush();
+    }
 }
 
 /// Resource paths passed to Restart Manager for a volume: the exact paths of
@@ -59,9 +77,11 @@ const HANDLE_ENTRY_SIZE: usize = 40;
 struct RawHandleEntry {
     pid: u32,
     handle: usize,
+    object_type_index: u16,
 }
 
 fn enumerate_system_handles() -> Result<Vec<RawHandleEntry>> {
+    debug_log("enumerate_system_handles: start");
     let mut len = 1usize << 20;
     for _ in 0..8 {
         let mut buffer = vec![0u8; len];
@@ -93,14 +113,18 @@ fn enumerate_system_handles() -> Result<Vec<RawHandleEntry>> {
             let pid = u64::from_le_bytes(buffer[offset + 8..offset + 16].try_into().unwrap());
             let handle =
                 u64::from_le_bytes(buffer[offset + 16..offset + 24].try_into().unwrap());
-            if pid == 0 || pid > u32::MAX as u64 {
+            let object_type_index =
+                u16::from_le_bytes(buffer[offset + 30..offset + 32].try_into().unwrap());
+            if pid <= 4 || pid > u32::MAX as u64 {
                 continue;
             }
             entries.push(RawHandleEntry {
                 pid: pid as u32,
                 handle: handle as usize,
+                object_type_index,
             });
         }
+        debug_log(&format!("enumerate_system_handles: end count={}", entries.len()));
         return Ok(entries);
     }
     Err(Error::Operation(
@@ -160,15 +184,93 @@ fn get_volume_serial(volume_path: &str, mount_points: &[String]) -> Option<u32> 
 fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
     let mount_points = volume_mount_points(volume_path)?;
     let target_serial = get_volume_serial(volume_path, &mount_points);
-    let handles = enumerate_system_handles()?;
+    debug_log(&format!("enumerate_open_files: serial={target_serial:?} mounts={mount_points:?}"));
     let current_pid = std::process::id();
     let current_process = unsafe { GetCurrentProcess() };
+    let mut current_session = 0u32;
+    unsafe {
+        ProcessIdToSessionId(current_pid, &mut current_session);
+    }
+    let mut session_cache: HashMap<u32, bool> = HashMap::new();
+
+    // Determine the object type index used for File objects by opening a
+    // known file in our own process and locating its handle entry.
+    let probe_path_string = std::env::current_exe()
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| r"C:\Windows\System32\kernel32.dll".to_string());
+    let probe_path = to_wide(&probe_path_string);
+    let probe_handle = unsafe {
+        CreateFileW(
+            probe_path.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            FILE_ATTRIBUTE_NORMAL,
+            null_mut(),
+        )
+    };
+    if probe_handle == INVALID_HANDLE_VALUE {
+        debug_log(&format!("probe open failed: {}", std::io::Error::last_os_error()));
+        return Err(Error::Operation(
+            "no se pudo abrir un archivo de sondeo para identificar el tipo File".into(),
+        ));
+    }
+    let probe_value = probe_handle as usize;
+    let handles = enumerate_system_handles()?;
+    debug_log(&format!("enumerate_open_files: entries={}", handles.len()));
+    debug_log(&format!(
+        "probe handle={probe_value:#x} pid={current_pid} own_entries={}",
+        handles.iter().filter(|entry| entry.pid == current_pid).count()
+    ));
+    let found_probe = handles
+        .iter()
+        .find(|entry| entry.pid == current_pid && entry.handle == probe_value);
+    if let Some(entry) = found_probe {
+        debug_log(&format!(
+            "probe found object_type_index={} handle={:#x}",
+            entry.object_type_index, entry.handle
+        ));
+    } else {
+        let sample: Vec<String> = handles
+            .iter()
+            .filter(|entry| entry.pid == current_pid)
+            .take(5)
+            .map(|entry| format!("{:#x}/{}", entry.handle, entry.object_type_index))
+            .collect();
+        debug_log(&format!("probe NOT found; own sample={sample:?}"));
+    }
+    let file_type_index = found_probe.map(|entry| entry.object_type_index);
+    unsafe {
+        CloseHandle(probe_handle);
+    }
+    let Some(file_type_index) = file_type_index else {
+        return Err(Error::Operation(
+            "no se encontró el tipo de objeto File en la tabla de handles".into(),
+        ));
+    };
+    debug_log(&format!("enumerate_open_files: file_type_index={file_type_index}"));
     let mut process_cache: HashMap<u32, HANDLE> = HashMap::new();
     let mut paths: BTreeSet<String> = BTreeSet::new();
     let mut path_buffer = vec![0u16; 1024];
 
+    let mut processed = 0usize;
+    let started = std::time::Instant::now();
     for entry in handles {
-        if entry.pid == current_pid {
+        processed += 1;
+        if processed.is_multiple_of(256) && started.elapsed() > std::time::Duration::from_secs(8) {
+            debug_log("enumerate_open_files: time budget exceeded");
+            break;
+        }
+        if entry.pid <= 4 || entry.pid == current_pid || entry.object_type_index != file_type_index {
+            continue;
+        }
+        let same_session = *session_cache.entry(entry.pid).or_insert_with(|| {
+            let mut session = 0u32;
+            let ok = unsafe { ProcessIdToSessionId(entry.pid, &mut session) };
+            ok != 0 && session == current_session
+        });
+        if !same_session {
             continue;
         }
         let process = *process_cache.entry(entry.pid).or_insert_with(|| unsafe {
@@ -214,6 +316,7 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
                     if let Some(normalized) =
                         normalize_volume_path(&path, volume_path, &mount_points)
                     {
+                        debug_log(&format!("enumerate_open_files: matched {normalized}"));
                         paths.insert(normalized);
                     }
                 }
@@ -230,6 +333,7 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
             }
         }
     }
+    debug_log(&format!("enumerate_open_files: done paths={}", paths.len()));
     Ok(paths.into_iter().collect())
 }
 
@@ -348,8 +452,11 @@ pub fn list_volume_handle_holders(volume_path: &str) -> Result<Vec<String>> {
 /// Manager and returns their names. Tries a graceful shutdown first and falls
 /// back to a forced shutdown if needed.
 pub fn close_volume_handle_holders(volume_path: &str) -> Result<Vec<String>> {
+    debug_log("close_volume_handle_holders: start");
     let session = start_session_with_resources(volume_path)?;
+    debug_log("close_volume_handle_holders: session started");
     let holders = query_holders(&session)?;
+    debug_log(&format!("close_volume_handle_holders: holders={}", holders.len()));
     let names: Vec<String> = holders.iter().map(holder_name).collect();
     if holders.is_empty() {
         return Ok(names);
@@ -357,7 +464,9 @@ pub fn close_volume_handle_holders(volume_path: &str) -> Result<Vec<String>> {
 
     // Explicit opt-in: force shutdown avoids waiting indefinitely on
     // applications that do not process graceful close requests.
+    debug_log("close_volume_handle_holders: calling RmShutdown");
     let status = unsafe { RmShutdown(session.0, RmForceShutdown as u32, None) };
+    debug_log(&format!("close_volume_handle_holders: RmShutdown status={status}"));
     if status != ERROR_SUCCESS {
         return Err(Error::Operation(format!(
             "Restart Manager no pudo cerrar las aplicaciones que usan el volumen (código {status}): {}",
