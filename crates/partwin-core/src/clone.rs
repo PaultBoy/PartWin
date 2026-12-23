@@ -915,13 +915,46 @@ fn verify_copy(
         cancel,
     )?;
     if source_hash != dest_hash {
+        let first_diff = first_copy_difference(source, dest, plan, cancel)?;
         return Err(Error::Operation(format!(
-            "la verificación del clonado falló: hash origen {} != hash destino {}",
+            "la verificación del clonado falló: hash origen {} != hash destino {} (primer byte distinto en offset relativo {})",
             hex_digest(&source_hash),
-            hex_digest(&dest_hash)
+            hex_digest(&dest_hash),
+            first_diff
+                .map(|offset| offset.to_string())
+                .unwrap_or_else(|| "desconocido".into())
         )));
     }
     Ok(source_hash)
+}
+
+fn first_copy_difference(
+    source: &mut dyn BlockDevice,
+    dest: &mut dyn BlockDevice,
+    plan: &CopyPlan,
+    cancel: &dyn Fn() -> bool,
+) -> Result<Option<u64>> {
+    let chunk_size = plan.chunk_size as usize;
+    let mut source_buf = vec![0u8; chunk_size];
+    let mut dest_buf = vec![0u8; chunk_size];
+    let mut done = 0u64;
+    while done < plan.total_bytes {
+        if cancel() {
+            return Err(Error::Operation("operación cancelada".into()));
+        }
+        let len = (plan.total_bytes - done).min(chunk_size as u64) as usize;
+        source.read_at(plan.source_offset + done, &mut source_buf[..len])?;
+        dest.read_at(plan.dest_offset + done, &mut dest_buf[..len])?;
+        if let Some(index) = source_buf[..len]
+            .iter()
+            .zip(&dest_buf[..len])
+            .position(|(a, b)| a != b)
+        {
+            return Ok(Some(done + index as u64));
+        }
+        done += len as u64;
+    }
+    Ok(None)
 }
 
 fn clone_entry_present(table: &TableModel, fin: &NewPartitionFinalize) -> bool {

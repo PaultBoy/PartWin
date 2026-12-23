@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::io;
-use std::os::windows::fs::FileExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
@@ -9,7 +8,8 @@ use std::ptr::{null, null_mut};
 use serde::Deserialize;
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileSizeEx, OPEN_EXISTING,
+    CreateFileW, FILE_BEGIN, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileSizeEx, OPEN_EXISTING,
+    ReadFile, SetFilePointerEx,
 };
 
 use crate::block::BlockDevice;
@@ -158,22 +158,49 @@ fn device_file_size(file: &File) -> Option<u64> {
     }
 }
 
-fn read_file_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<()> {
+/// Reads into `buf` from `offset`, returning the number of bytes actually read.
+/// Hitting EOF is not an error: some VSS snapshot devices (notably volumes on
+/// VHDs) reject `GetFileSizeEx` and expose fewer readable bytes than the
+/// partition size; callers fall back to the original disk for that tail.
+fn read_file_some(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    let handle = file.as_raw_handle() as _;
+    let distance = i64::try_from(offset)
+        .map_err(|_| Error::Operation("offset de snapshot VSS fuera de rango".into()))?;
+    // Use the synchronous file pointer explicitly: volume shadow-copy device
+    // handles do not reliably honor the OVERLAPPED offset used by seek_read.
+    let ok = unsafe { SetFilePointerEx(handle, distance, null_mut(), FILE_BEGIN) };
+    if ok == 0 {
+        return Err(Error::Operation(format!(
+            "error posicionando el snapshot VSS: {}",
+            io::Error::last_os_error()
+        )));
+    }
     let mut done = 0usize;
     while done < buf.len() {
-        let read = file
-            .seek_read(&mut buf[done..], offset + done as u64)
-            .map_err(|err| {
-                Error::Operation(format!("error leyendo el snapshot VSS: {err}"))
-            })?;
-        if read == 0 {
-            return Err(Error::Operation(
-                "fin de archivo inesperado leyendo el snapshot VSS".into(),
-            ));
+        let remaining = buf.len() - done;
+        let to_read = remaining.min(u32::MAX as usize) as u32;
+        let mut read = 0u32;
+        let ok = unsafe {
+            ReadFile(
+                handle,
+                buf[done..].as_mut_ptr(),
+                to_read,
+                &mut read,
+                null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::Operation(format!(
+                "error leyendo el snapshot VSS: {}",
+                io::Error::last_os_error()
+            )));
         }
-        done += read;
+        if read == 0 {
+            break;
+        }
+        done += read as usize;
     }
-    Ok(())
+    Ok(done)
 }
 
 /// Block device combining the original disk (for partition table metadata
@@ -234,15 +261,15 @@ impl<D: BlockDevice> BlockDevice for HybridPartitionDevice<D> {
             .base_offset
             .checked_add(self.partition_size)
             .ok_or_else(|| Error::Operation("rango de partición VSS desbordado".into()))?;
-        let snapshot_end = self
-            .base_offset
-            .checked_add(self.snapshot_size)
-            .ok_or_else(|| Error::Operation("rango de snapshot VSS desbordado".into()))?;
         let mut done = 0usize;
         while done < buf.len() {
             let pos = offset
                 .checked_add(done as u64)
                 .ok_or_else(|| Error::Operation("lectura VSS desbordada".into()))?;
+            let snapshot_end = self
+                .base_offset
+                .checked_add(self.snapshot_size)
+                .ok_or_else(|| Error::Operation("rango de snapshot VSS desbordado".into()))?;
             if pos < self.base_offset {
                 let len = (self.base_offset - pos).min((buf.len() - done) as u64) as usize;
                 self.original.read_at(pos, &mut buf[done..done + len])?;
@@ -253,12 +280,23 @@ impl<D: BlockDevice> BlockDevice for HybridPartitionDevice<D> {
                 ));
             } else if pos < snapshot_end {
                 let len = (snapshot_end - pos).min((buf.len() - done) as u64) as usize;
-                read_file_at(
+                let read = read_file_some(
                     &mut self.snapshot,
                     pos - self.base_offset,
                     &mut buf[done..done + len],
                 )?;
-                done += len;
+                if read == 0 {
+                    // The snapshot is shorter than reported; remember the
+                    // actual end so the rest of the partition is read from
+                    // the original disk.
+                    self.snapshot_size = (pos - self.base_offset).min(self.snapshot_size);
+                } else {
+                    done += read;
+                    if read < len {
+                        self.snapshot_size = (pos - self.base_offset + read as u64)
+                            .min(self.snapshot_size);
+                    }
+                }
             } else {
                 // The snapshot device can be slightly shorter than the
                 // partition (for example the trailing backup boot sector);
@@ -374,12 +412,17 @@ impl<D: BlockDevice> BlockDevice for CompositeDiskDevice<D> {
             if let Some(index) = segment_index {
                 let segment = &mut self.segments[index];
                 let len = (segment.end - pos).min((buf.len() - done) as u64) as usize;
-                read_file_at(
+                let read = read_file_some(
                     &mut segment.snapshot,
                     pos - segment.start,
                     &mut buf[done..done + len],
                 )?;
-                done += len;
+                if read < len {
+                    // The snapshot device is shorter than announced; trim the
+                    // segment so this tail is read from the original disk.
+                    segment.end = pos + read as u64;
+                }
+                done += read;
             } else {
                 let next_start = self
                     .segments
@@ -740,9 +783,16 @@ mod tests {
         assert!(snapshot.device_path().contains("HarddiskVolumeShadowCopy"));
         let mut file = open_device_file(snapshot.device_path()).unwrap();
         let mut boot = vec![0u8; 512];
-        read_file_at(&mut file, 0, &mut boot).unwrap();
+        assert_eq!(read_file_some(&mut file, 0, &mut boot).unwrap(), 512);
         assert_eq!(&boot[510..512], &[0x55, 0xAA]);
         assert_eq!(&boot[3..7], b"NTFS");
+        // Reading another offset and then offset 0 again must return the same
+        // bytes on volume shadow-copy device handles.
+        let mut other = vec![0u8; 512];
+        assert_eq!(read_file_some(&mut file, 4096, &mut other).unwrap(), 512);
+        let mut boot_again = vec![0u8; 512];
+        assert_eq!(read_file_some(&mut file, 0, &mut boot_again).unwrap(), 512);
+        assert_eq!(boot, boot_again);
         let id = snapshot.id().to_string();
         assert!(!id.is_empty());
         drop(snapshot);
