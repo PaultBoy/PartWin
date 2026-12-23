@@ -1224,6 +1224,28 @@ fn grow_fat_partition(
             "parámetros FAT inválidos (FATs o sectores por cluster en cero)".into(),
         ));
     }
+    let rough_clusters = new_total_sectors.saturating_sub(boot.data_start_sector())
+        / sectors_per_cluster;
+    let target_type = if rough_clusters < 4085 {
+        fs::fat::FatType::Fat12
+    } else if rough_clusters < 65525 {
+        fs::fat::FatType::Fat16
+    } else {
+        fs::fat::FatType::Fat32
+    };
+    if target_type != boot.fat_type {
+        return grow_convert_fat_partition(
+            disk_index,
+            partition_number,
+            partition_offset_bytes,
+            old_size_bytes,
+            new_size_bytes,
+            boot_sector,
+            boot,
+            new_total_sectors,
+            target_type,
+        );
+    }
 
     // Solve for the FAT size and resulting cluster count. Growing beyond the
     // current FAT capacity increases each FAT, which shifts the data region
@@ -1265,9 +1287,9 @@ fn grow_fat_partition(
         ));
     }
     if !boot.matches_fat_type(new_cluster_count) {
-        return Err(Error::Unsupported(format!(
-            "el nuevo tamaño cambia el tipo de FAT ({} → {} clusters); convertir entre FAT12/16/32 no está soportado",
-            label, new_cluster_count
+        return Err(Error::Operation(format!(
+            "el nuevo tamaño produce {new_cluster_count} clusters, incompatible con el tipo FAT {}",
+            label
         )));
     }
     let needs_extension = new_fat_size > old_fat_size;
@@ -1784,9 +1806,81 @@ pub fn recover_grow_plan(
         crate::grow_plan::PlanKind::Exfat => {
             recover_exfat_grow_plan_impl(device, journal_path, &mut plan, &plan_path, &chunk_path)?;
         }
+        crate::grow_plan::PlanKind::FatConvert => {
+            fs::fat_convert::recover_conversion_plan(
+                device,
+                journal_path,
+                &mut plan,
+                &plan_path,
+                &chunk_path,
+            )?;
+        }
     }
     crate::grow_plan::remove_plan_files(journal_path);
     Ok(true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn grow_convert_fat_partition(
+    disk_index: u32,
+    partition_number: u32,
+    partition_offset_bytes: u64,
+    old_size_bytes: u64,
+    new_size_bytes: u64,
+    boot_sector: &[u8],
+    boot: &fs::fat::FatBootSector,
+    new_total_sectors: u64,
+    target_type: fs::fat::FatType,
+) -> Result<()> {
+    let geometry = fs::fat_convert::compute_conversion_geometry(
+        boot_sector,
+        boot,
+        new_total_sectors,
+        target_type,
+    )?;
+    let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes)
+        .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
+    grow_partition_live(
+        disk_index,
+        partition_number,
+        partition_offset_bytes,
+        grow_bytes,
+    )?;
+    let metadata_result = (|| -> Result<()> {
+        let mut device = PhysicalDiskDevice::open(disk_index)?;
+        let journal_path = default_journal_path(disk_index);
+        recover_journal(&mut device, &journal_path)?;
+        fs::fat_convert::execute_conversion(
+            &mut device,
+            &journal_path,
+            partition_offset_bytes,
+            &geometry,
+        )
+    })();
+    if let Err(err) = metadata_result {
+        let journal_path = default_journal_path(disk_index);
+        let (plan_path, _) = crate::grow_plan::plan_paths(&journal_path);
+        if plan_path.exists() {
+            return Err(Error::Operation(format!(
+                "{err}; quedó un plan de conversión FAT pendiente que se reanudará en la próxima recuperación del disco"
+            )));
+        }
+        let rollback = grow_partition_live(
+            disk_index,
+            partition_number,
+            partition_offset_bytes,
+            -grow_bytes,
+        );
+        return match rollback {
+            Ok(()) => Err(Error::Operation(format!(
+                "{err}; se restauró el tamaño original de la partición"
+            ))),
+            Err(rollback_err) => Err(Error::Operation(format!(
+                "{err}; además falló restaurar el tamaño de la partición: {rollback_err}"
+            ))),
+        };
+    }
+    Ok(())
 }
 fn check_exfat_fat_clusters_free(
     device: &mut dyn BlockDevice,

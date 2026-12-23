@@ -116,11 +116,7 @@ impl FatBootSector {
     /// Returns whether a cluster count keeps the same FAT type, as Windows
     /// derives FAT12/FAT16/FAT32 from the cluster count.
     pub fn matches_fat_type(&self, cluster_count: u32) -> bool {
-        match self.fat_type {
-            FatType::Fat12 => cluster_count < 4085,
-            FatType::Fat16 => (4085..65525).contains(&cluster_count),
-            FatType::Fat32 => cluster_count >= 65525,
-        }
+        fat_type_for_cluster_count(cluster_count) == self.fat_type
     }
 
     pub fn backup_boot_sector_sector(&self) -> Option<u64> {
@@ -309,6 +305,17 @@ pub fn parse_boot_sector(sector: &[u8]) -> Result<FatBootSector> {
 
 pub fn is_fat_boot_sector(sector: &[u8]) -> bool {
     parse_boot_sector(sector).is_ok()
+}
+
+/// Returns the FAT type Windows derives from a cluster count.
+pub fn fat_type_for_cluster_count(cluster_count: u32) -> FatType {
+    if cluster_count < 4085 {
+        FatType::Fat12
+    } else if cluster_count < 65525 {
+        FatType::Fat16
+    } else {
+        FatType::Fat32
+    }
 }
 
 pub fn set_hidden_sectors(sector: &mut [u8], hidden_sectors: u32) -> Result<()> {

@@ -2,6 +2,7 @@ pub mod exfat;
 pub mod format;
 pub mod handles;
 pub mod fat;
+pub mod fat_convert;
 pub mod fat_relocate;
 pub mod ntfs;
 pub mod relocate;

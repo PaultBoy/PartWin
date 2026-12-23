@@ -14,6 +14,7 @@ const CHUNK_MAGIC: &[u8; 8] = b"PWGRCHK1";
 pub enum PlanKind {
     Fat,
     Exfat,
+    FatConvert,
 }
 
 impl PlanKind {
@@ -21,6 +22,7 @@ impl PlanKind {
         match self {
             PlanKind::Fat => 1,
             PlanKind::Exfat => 2,
+            PlanKind::FatConvert => 3,
         }
     }
 
@@ -28,6 +30,7 @@ impl PlanKind {
         match value {
             1 => Ok(PlanKind::Fat),
             2 => Ok(PlanKind::Exfat),
+            3 => Ok(PlanKind::FatConvert),
             _ => Err(Error::Operation(
                 "plan de crecimiento con tipo desconocido".into(),
             )),
@@ -121,6 +124,36 @@ impl GrowPlan {
             0,
             new_total_sectors,
             added_clusters,
+            old_boot_sector,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_fat_convert(
+        partition_offset: u64,
+        old_data_offset: u64,
+        new_data_offset: u64,
+        copy_bytes: u64,
+        chunk_size: u64,
+        old_fat_size: u32,
+        new_fat_size: u32,
+        new_root_cluster: u32,
+        new_total_sectors: u64,
+        target_type_code: u32,
+        old_boot_sector: [u8; 512],
+    ) -> Result<Self> {
+        Self::build(
+            PlanKind::FatConvert,
+            partition_offset,
+            old_data_offset,
+            new_data_offset,
+            copy_bytes,
+            chunk_size,
+            old_fat_size,
+            new_fat_size,
+            new_root_cluster,
+            new_total_sectors,
+            target_type_code,
             old_boot_sector,
         )
     }
