@@ -404,6 +404,8 @@ fn resize_ntfs_partition(
     }
 
     if new_size_bytes < old_size_bytes {
+        let keep_lcn = new_size_bytes / ntfs.cluster_size_bytes() as u64;
+        fs::relocate::relocate_volume_tail(&volume.path, keep_lcn, false)?;
         let fs_shrunk = new_sectors < current_volume_sectors;
         if fs_shrunk {
             fs::volume::shrink_volume(&volume.path, new_sectors)?;
@@ -1034,6 +1036,13 @@ fn resize_exfat_partition(
         ));
     }
 
+    if new_cluster_count < boot.cluster_count
+        && let Some(volume) = volumes_on_disk(disk_index)?
+            .into_iter()
+            .find(|volume| volume.starting_offset == partition_offset_bytes as i64)
+    {
+        fs::relocate::relocate_volume_tail(&volume.path, new_cluster_count as u64, true)?;
+    }
     let bitmap = {
         let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
         let bitmap = find_exfat_primary_bitmap(&mut reader, partition_offset_bytes, &boot)?;

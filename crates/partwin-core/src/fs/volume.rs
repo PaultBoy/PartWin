@@ -116,28 +116,41 @@ pub fn shrink_volume(path: &str, new_number_of_sectors: u64) -> Result<()> {
 
     info.ShrinkRequestType = ShrinkCommit;
     info.NewNumberOfSectors = 0;
-    let commit_result = fsctl(
-        handle.0,
-        FSCTL_SHRINK_VOLUME,
-        &info as *const SHRINK_VOLUME_INFORMATION as *const c_void,
-        size_of::<SHRINK_VOLUME_INFORMATION>() as u32,
-    );
-
-    if let Err(err) = commit_result {
-        let abort_info = SHRINK_VOLUME_INFORMATION {
-            ShrinkRequestType: ShrinkAbort,
-            Flags: 0,
-            NewNumberOfSectors: 0,
-        };
-        let _ = fsctl(
+    let mut commit_attempts = 0u32;
+    loop {
+        let commit_result = fsctl(
             handle.0,
             FSCTL_SHRINK_VOLUME,
-            &abort_info as *const SHRINK_VOLUME_INFORMATION as *const c_void,
+            &info as *const SHRINK_VOLUME_INFORMATION as *const c_void,
             size_of::<SHRINK_VOLUME_INFORMATION>() as u32,
         );
-        return Err(Error::Operation(format!(
-            "cannot shrink {path}: {err}. There may be data allocated near the end of the volume."
-        )));
+        match commit_result {
+            Ok(()) => break,
+            Err(err)
+                if err.raw_os_error() == Some(5) && commit_attempts < 19 =>
+            {
+                // A just-relocated file can be transiently held open by an
+                // antivirus/indexer filter while NTFS commits the shrink.
+                commit_attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(500));
+            }
+            Err(err) => {
+                let abort_info = SHRINK_VOLUME_INFORMATION {
+                    ShrinkRequestType: ShrinkAbort,
+                    Flags: 0,
+                    NewNumberOfSectors: 0,
+                };
+                let _ = fsctl(
+                    handle.0,
+                    FSCTL_SHRINK_VOLUME,
+                    &abort_info as *const SHRINK_VOLUME_INFORMATION as *const c_void,
+                    size_of::<SHRINK_VOLUME_INFORMATION>() as u32,
+                );
+                return Err(Error::Operation(format!(
+                    "cannot shrink {path}: {err}. There may be data allocated near the end of the volume."
+                )));
+            }
+        }
     }
 
     Ok(())
