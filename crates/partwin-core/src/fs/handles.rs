@@ -49,7 +49,7 @@ fn debug_log(message: &str) {
 /// files currently open on the volume (discovered by enumerating system
 /// handles), plus the volume mount points as fallback.
 fn volume_resources(volume_path: &str) -> Result<Vec<String>> {
-    let mut resources: BTreeSet<String> = enumerate_open_files_on_volume(volume_path)
+    let mut resources: BTreeSet<String> = enumerate_open_files_isolated(volume_path)
         .unwrap_or_default()
         .into_iter()
         .collect();
@@ -530,4 +530,55 @@ pub fn close_volume_handle_holders(volume_path: &str) -> Result<Vec<String>> {
         )));
     }
     Ok(names)
+}
+
+/// Runs in a short-lived helper process: enumerates open files on the volume
+/// and prints one path per line on stdout. Isolating this work in a child
+/// process guarantees that any blocked handle-check is terminated by the OS
+/// (releasing all duplicated handles) when the parent kills the helper.
+pub fn run_handle_enumeration_helper(volume_path: &str) -> Result<()> {
+    let paths = enumerate_open_files_on_volume(volume_path)?;
+    use std::io::Write;
+    let stdout = std::io::stdout();
+    let mut handle = stdout.lock();
+    for path in paths {
+        writeln!(handle, "{path}")?;
+    }
+    handle.flush()?;
+    Ok(())
+}
+
+fn enumerate_open_files_isolated(volume_path: &str) -> Result<Vec<String>> {
+    use std::io::Read;
+    let executable = std::env::current_exe()?;
+    let mut child = std::process::Command::new(executable)
+        .arg("--partwin-enum-handles")
+        .arg(volume_path)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    loop {
+        match child.try_wait()? {
+            Some(_) => break,
+            None => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        }
+    }
+    let mut output = String::new();
+    if let Some(mut stdout) = child.stdout.take() {
+        let _ = stdout.read_to_string(&mut output);
+    }
+    Ok(output
+        .lines()
+        .map(|line| line.trim().to_string())
+        .filter(|line| !line.is_empty())
+        .collect())
 }

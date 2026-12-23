@@ -268,6 +268,15 @@ struct RecoverArgs {
 }
 
 fn main() -> ExitCode {
+    let raw_args: Vec<String> = std::env::args().collect();
+    if raw_args.get(1).map(String::as_str) == Some("--partwin-enum-handles") {
+        let volume = raw_args.get(2).map(String::as_str).unwrap_or_default();
+        return if partwin_core::fs::handles::run_handle_enumeration_helper(volume).is_ok() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        };
+    }
     let cli = Cli::parse();
     match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
