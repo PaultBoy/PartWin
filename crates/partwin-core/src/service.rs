@@ -1184,12 +1184,55 @@ fn grow_fat_partition(
     let old_cluster_count = boot
         .cluster_count()
         .ok_or_else(|| Error::Operation("el volumen FAT no tiene clusters válidos".into()))?;
-    let new_cluster_count = boot
-        .cluster_count_for_total(new_total_sectors)
-        .ok_or_else(|| Error::Operation("tamaño de volumen FAT inválido".into()))?;
+    let old_fat_size = boot.fat_size_sectors() as u64;
+    let reserved = boot.reserved_sectors as u64;
+    let num_fats = boot.num_fats as u64;
+    let root_dir_sectors = boot.root_dir_sectors() as u64;
+    let sectors_per_cluster = boot.sectors_per_cluster as u64;
+    if num_fats == 0 || sectors_per_cluster == 0 {
+        return Err(Error::InvalidTable(
+            "parámetros FAT inválidos (FATs o sectores por cluster en cero)".into(),
+        ));
+    }
+
+    // Solve for the FAT size and resulting cluster count. Growing beyond the
+    // current FAT capacity increases each FAT, which shifts the data region
+    // forward by delta sectors and slightly reduces the cluster count.
+    let mut new_fat_size = old_fat_size;
+    for _ in 0..16 {
+        let data_start = reserved + num_fats * new_fat_size + root_dir_sectors;
+        if new_total_sectors <= data_start {
+            return Err(Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el sistema de archivos FAT".into(),
+            ));
+        }
+        let clusters = (new_total_sectors - data_start) / sectors_per_cluster;
+        let clusters = u32::try_from(clusters)
+            .map_err(|_| Error::Operation("demasiados clusters para FAT".into()))?;
+        let required = fat_required_size_sectors(boot, clusters)?;
+        if required <= new_fat_size {
+            break;
+        }
+        new_fat_size = required;
+    }
+    let final_data_start = reserved + num_fats * new_fat_size + root_dir_sectors;
+    if new_total_sectors <= final_data_start {
+        return Err(Error::Operation(
+            "el tamaño nuevo es demasiado pequeño para el sistema de archivos FAT".into(),
+        ));
+    }
+    let new_cluster_count = u32::try_from(
+        (new_total_sectors - final_data_start) / sectors_per_cluster,
+    )
+    .map_err(|_| Error::Operation("demasiados clusters para FAT".into()))?;
+    if fat_required_size_sectors(boot, new_cluster_count)? > new_fat_size {
+        return Err(Error::Operation(
+            "no se pudo calcular un tamaño de tabla FAT suficiente".into(),
+        ));
+    }
     if new_cluster_count < old_cluster_count {
         return Err(Error::Operation(
-            "el tamaño nuevo reduciría la cantidad de clusters".into(),
+            "no hay espacio suficiente para extender la tabla FAT y conservar los clusters actuales".into(),
         ));
     }
     if !boot.matches_fat_type(new_cluster_count) {
@@ -1198,24 +1241,26 @@ fn grow_fat_partition(
             label, new_cluster_count
         )));
     }
-    let capacity_entries = boot.fat_capacity_entries();
-    if new_cluster_count as u64 + 2 > capacity_entries {
-        return Err(Error::Unsupported(format!(
-            "la tabla FAT existente de {label} no tiene capacidad para {} clusters (capacidad {}); ampliar más allá de ese límite requiere extender la FAT y no está soportado",
-            new_cluster_count,
-            capacity_entries.saturating_sub(2)
-        )));
-    }
+    let needs_extension = new_fat_size > old_fat_size;
     let added_clusters = new_cluster_count - old_cluster_count;
-    if added_clusters > 0 {
-        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
-        check_fat_clusters_free(
-            &mut reader,
-            partition_offset_bytes,
-            boot,
-            old_cluster_count + 2,
-            new_cluster_count + 1,
-        )?;
+    if needs_extension || added_clusters > 0 {
+        let first_new = old_cluster_count as u64 + 2;
+        let last_new = if needs_extension {
+            let old_capacity_last = boot.fat_capacity_entries().saturating_sub(1);
+            (new_cluster_count as u64 + 1).min(old_capacity_last)
+        } else {
+            new_cluster_count as u64 + 1
+        };
+        if first_new <= last_new {
+            let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+            check_fat_clusters_free(
+                &mut reader,
+                partition_offset_bytes,
+                boot,
+                first_new as u32,
+                last_new as u32,
+            )?;
+        }
     }
 
     let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes)
@@ -1231,6 +1276,19 @@ fn grow_fat_partition(
         let mut device = PhysicalDiskDevice::open(disk_index)?;
         let journal_path = default_journal_path(disk_index);
         recover_journal(&mut device, &journal_path)?;
+        if needs_extension {
+            return extend_fat_tables_and_shift_data(
+                &mut device,
+                &journal_path,
+                partition_offset_bytes,
+                boot,
+                old_cluster_count,
+                old_fat_size,
+                new_fat_size,
+                new_total_sectors,
+                added_clusters,
+            );
+        }
         let mut originals: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
 
@@ -1335,6 +1393,245 @@ fn grow_fat_partition(
         };
     }
     Ok(())
+}
+
+fn fat_required_size_sectors(
+    boot: &fs::fat::FatBootSector,
+    cluster_count: u32,
+) -> Result<u64> {
+    let entries = cluster_count as u64 + 2;
+    let bytes = match boot.fat_type {
+        fs::fat::FatType::Fat12 => entries
+            .checked_mul(3)
+            .and_then(|value| value.checked_add(1))
+            .map(|value| value / 2)
+            .ok_or_else(|| Error::Operation("tamaño de FAT12 desbordado".into()))?,
+        fs::fat::FatType::Fat16 => entries
+            .checked_mul(2)
+            .ok_or_else(|| Error::Operation("tamaño de FAT16 desbordado".into()))?,
+        fs::fat::FatType::Fat32 => entries
+            .checked_mul(4)
+            .ok_or_else(|| Error::Operation("tamaño de FAT32 desbordado".into()))?,
+    };
+    let sectors = bytes
+        .div_ceil(boot.bytes_per_sector as u64)
+        .max(1);
+    match boot.fat_type {
+        fs::fat::FatType::Fat12 | fs::fat::FatType::Fat16 => {
+            if sectors > u16::MAX as u64 {
+                return Err(Error::Unsupported(
+                    "la tabla FAT12/16 requerida supera el campo de 16 bits del BPB".into(),
+                ));
+            }
+        }
+        fs::fat::FatType::Fat32 => {
+            if sectors > u32::MAX as u64 {
+                return Err(Error::Unsupported(
+                    "la tabla FAT32 requerida supera el campo de 32 bits del BPB".into(),
+                ));
+            }
+        }
+    }
+    Ok(sectors)
+}
+
+fn patch_journal_sector(
+    session: &mut WriteSession<'_>,
+    abs_offset: u64,
+    transform: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<()> {
+    let dss = session.sector_size() as u64;
+    let aligned_start = abs_offset / dss * dss;
+    let within = (abs_offset - aligned_start) as usize;
+    let total = (within + 512).div_ceil(dss as usize) * dss as usize;
+    let mut buffer = vec![0u8; total];
+    session.read_at(aligned_start, &mut buffer)?;
+    transform(&mut buffer[within..within + 512])?;
+    session.write_at(aligned_start, &buffer)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_fat_tables_and_shift_data(
+    device: &mut PhysicalDiskDevice,
+    journal_path: &std::path::Path,
+    partition_offset_bytes: u64,
+    boot: &fs::fat::FatBootSector,
+    old_cluster_count: u32,
+    old_fat_size: u64,
+    new_fat_size: u64,
+    new_total_sectors: u64,
+    added_clusters: u32,
+) -> Result<()> {
+    let bps = boot.bytes_per_sector as u64;
+    let dss = device.sector_size() as u64;
+    let sector_count = boot.sectors_per_cluster as u64;
+    let old_data_start = boot.data_start_sector();
+    let new_data_start = boot.reserved_sectors as u64
+        + boot.num_fats as u64 * new_fat_size
+        + boot.root_dir_sectors() as u64;
+    let old_data_offset = partition_offset_bytes
+        .checked_add(
+            old_data_start
+                .checked_mul(bps)
+                .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?,
+        )
+        .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?;
+    let new_data_offset = partition_offset_bytes
+        .checked_add(
+            new_data_start
+                .checked_mul(bps)
+                .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?,
+        )
+        .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?;
+    let copy_bytes = (old_cluster_count as u64)
+        .checked_mul(sector_count)
+        .and_then(|sectors| sectors.checked_mul(bps))
+        .ok_or_else(|| Error::Operation("tamaño de la región de datos FAT desbordado".into()))?;
+    let new_fat_bytes = new_fat_size
+        .checked_mul(bps)
+        .and_then(|bytes| usize::try_from(bytes).ok())
+        .ok_or_else(|| Error::Unsupported("tabla FAT demasiado grande".into()))?;
+    if !old_data_offset.is_multiple_of(dss)
+        || !new_data_offset.is_multiple_of(dss)
+        || !copy_bytes.is_multiple_of(dss)
+        || !(new_fat_bytes as u64).is_multiple_of(dss)
+    {
+        return Err(Error::Unsupported(
+            "extender la FAT requiere offsets y tamaños alineados al sector físico del dispositivo"
+                .into(),
+        ));
+    }
+    for copy in 0..boot.num_fats as u64 {
+        let offset = partition_offset_bytes
+            + (boot.reserved_sectors as u64 + copy * new_fat_size) * bps;
+        if !offset.is_multiple_of(dss) {
+            return Err(Error::Unsupported(
+                "extender la FAT requiere copias FAT alineadas al sector físico del dispositivo"
+                    .into(),
+            ));
+        }
+    }
+
+    if boot.fat_type == fs::fat::FatType::Fat32 {
+        if let Some(backup_sector) = boot.backup_boot_sector_sector() {
+            let offset = partition_offset_bytes + backup_sector * bps;
+            let sector = read_device_bytes(device, offset, 512)?;
+            let backup = fs::fat::parse_boot_sector(&sector).map_err(|err| {
+                Error::Operation(format!(
+                    "sector de arranque de respaldo FAT32 inválido: {err}"
+                ))
+            })?;
+            if !fs::fat::same_volume(boot, &backup) {
+                return Err(Error::Operation(
+                    "el sector de arranque de respaldo FAT32 no coincide con el primario"
+                        .into(),
+                ));
+            }
+        }
+        if boot.fsinfo_sector != 0 && boot.fsinfo_sector != 0xFFFF {
+            let offset = partition_offset_bytes + boot.fsinfo_sector as u64 * bps;
+            let sector = read_device_bytes(device, offset, 512)?;
+            if fs::fat::parse_fsinfo(&sector).is_none() {
+                return Err(Error::InvalidTable(
+                    "sector FSInfo FAT32 inválido".into(),
+                ));
+            }
+        }
+    }
+
+    let old_fat_bytes = read_device_bytes(
+        device,
+        partition_offset_bytes + boot.reserved_sectors as u64 * bps,
+        usize::try_from(old_fat_size * bps)
+            .map_err(|_| Error::Unsupported("tabla FAT demasiado grande".into()))?,
+    )?;
+    let mut fat_content = vec![0u8; new_fat_bytes];
+    if old_fat_bytes.len() > fat_content.len() {
+        return Err(Error::InvalidTable(
+            "la nueva tabla FAT sería más pequeña que la actual".into(),
+        ));
+    }
+    fat_content[..old_fat_bytes.len()].copy_from_slice(&old_fat_bytes);
+
+    let mut session = WriteSession::begin(device, Some(journal_path.to_path_buf()))?;
+    let chunk_size = ((4 * 1024 * 1024) / dss).max(1) * dss;
+    let mut remaining = copy_bytes;
+    while remaining > 0 {
+        let chunk = remaining.min(chunk_size);
+        let offset_in_data = remaining - chunk;
+        let mut buffer = vec![0u8; chunk as usize];
+        session.read_at(old_data_offset + offset_in_data, &mut buffer)?;
+        session.write_at(new_data_offset + offset_in_data, &buffer)?;
+        remaining = offset_in_data;
+    }
+    for copy in 0..boot.num_fats as u64 {
+        let offset = partition_offset_bytes
+            + (boot.reserved_sectors as u64 + copy * new_fat_size) * bps;
+        session.write_at(offset, &fat_content)?;
+    }
+    let new_fat_size_u32 = u32::try_from(new_fat_size)
+        .map_err(|_| Error::Unsupported("tabla FAT fuera de rango".into()))?;
+
+    if boot.fat_type == fs::fat::FatType::Fat32 {
+        if let Some(backup_sector) = boot.backup_boot_sector_sector() {
+            let offset = partition_offset_bytes + backup_sector * bps;
+            patch_journal_sector(&mut session, offset, |sector| {
+                let backup = fs::fat::parse_boot_sector(sector).map_err(|err| {
+                    Error::Operation(format!(
+                        "sector de arranque de respaldo FAT32 inválido: {err}"
+                    ))
+                })?;
+                if !fs::fat::same_volume(boot, &backup) {
+                    return Err(Error::Operation(
+                        "el sector de arranque de respaldo FAT32 no coincide con el primario"
+                            .into(),
+                    ));
+                }
+                fs::fat::set_total_sectors(sector, new_total_sectors)?;
+                fs::fat::set_fat_size(sector, new_fat_size_u32)
+            })?;
+        }
+        let fsinfo_sector = boot.fsinfo_sector;
+        if fsinfo_sector != 0 && fsinfo_sector != 0xFFFF {
+            let offset = partition_offset_bytes + fsinfo_sector as u64 * bps;
+            patch_journal_sector(&mut session, offset, |sector| {
+                if fs::fat::parse_fsinfo(sector).is_none() {
+                    return Err(Error::InvalidTable(
+                        "sector FSInfo FAT32 inválido".into(),
+                    ));
+                }
+                fs::fat::update_fsinfo_after_grow(sector, added_clusters)
+            })?;
+        }
+        if let Some(backup_sector) = boot.backup_boot_sector_sector() {
+            let backup_fsinfo_sector = backup_sector + 1;
+            if backup_fsinfo_sector < boot.reserved_sectors as u64
+                && backup_fsinfo_sector != fsinfo_sector as u64
+            {
+                let offset = partition_offset_bytes + backup_fsinfo_sector * bps;
+                patch_journal_sector(&mut session, offset, |sector| {
+                    if fs::fat::parse_fsinfo(sector).is_some() {
+                        fs::fat::update_fsinfo_after_grow(sector, added_clusters)?;
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
+
+    patch_journal_sector(&mut session, partition_offset_bytes, |sector| {
+        let primary = fs::fat::parse_boot_sector(sector)?;
+        if primary.volume_id != boot.volume_id
+            || primary.total_sectors() != boot.total_sectors()
+        {
+            return Err(Error::Operation(
+                "el sector de arranque FAT cambió mientras se preparaba la operación".into(),
+            ));
+        }
+        fs::fat::set_total_sectors(sector, new_total_sectors)?;
+        fs::fat::set_fat_size(sector, new_fat_size_u32)
+    })?;
+    session.commit()
 }
 
 fn check_exfat_fat_clusters_free(

@@ -335,14 +335,38 @@ pub fn set_total_sectors(sector: &mut [u8], new_total_sectors: u64) -> Result<()
         }
         FatType::Fat16 | FatType::Fat12 => {
             if boot.total_sectors_16 != 0 {
-                let total = u16::try_from(new_total_sectors)
-                    .map_err(|_| Error::Operation("FAT12/16 volume is too large".into()))?;
-                sector[0x13..0x15].copy_from_slice(&total.to_le_bytes());
+                if let Ok(total) = u16::try_from(new_total_sectors) {
+                    sector[0x13..0x15].copy_from_slice(&total.to_le_bytes());
+                } else {
+                    let total = u32::try_from(new_total_sectors)
+                        .map_err(|_| Error::Operation("FAT volume is too large".into()))?;
+                    sector[0x13..0x15].fill(0);
+                    sector[0x20..0x24].copy_from_slice(&total.to_le_bytes());
+                }
             } else {
                 let total = u32::try_from(new_total_sectors)
                     .map_err(|_| Error::Operation("FAT volume is too large".into()))?;
                 sector[0x20..0x24].copy_from_slice(&total.to_le_bytes());
             }
+        }
+    }
+    Ok(())
+}
+
+/// Updates the FAT size field in a FAT12/16/32 boot sector (primary or backup).
+pub fn set_fat_size(sector: &mut [u8], new_fat_size_sectors: u32) -> Result<()> {
+    if sector.len() < 512 {
+        return Err(Error::InvalidTable("FAT boot sector is too small".into()));
+    }
+    let boot = parse_boot_sector(sector)?;
+    match boot.fat_type {
+        FatType::Fat32 => {
+            sector[0x24..0x28].copy_from_slice(&new_fat_size_sectors.to_le_bytes());
+        }
+        FatType::Fat16 | FatType::Fat12 => {
+            let size = u16::try_from(new_fat_size_sectors)
+                .map_err(|_| Error::Operation("FAT12/16 FAT is too large".into()))?;
+            sector[0x16..0x18].copy_from_slice(&size.to_le_bytes());
         }
     }
     Ok(())
@@ -496,6 +520,24 @@ mod tests {
         assert_eq!(boot.fat_entry_size(), Some(2));
         set_total_sectors(&mut sector, 30_000).unwrap();
         assert_eq!(parse_boot_sector(&sector).unwrap().total_sectors(), 30_000);
+    }
+
+    #[test]
+    fn switches_fat16_total_to_32bit_and_updates_fat_size() {
+        let mut sector = synthetic_fat16();
+        set_total_sectors(&mut sector, 70_000).unwrap();
+        let boot = parse_boot_sector(&sector).unwrap();
+        assert_eq!(boot.total_sectors_16, 0);
+        assert_eq!(boot.total_sectors(), 70_000);
+        set_fat_size(&mut sector, 200).unwrap();
+        assert_eq!(parse_boot_sector(&sector).unwrap().fat_size_sectors(), 200);
+
+        let mut fat32 = synthetic_fat32();
+        set_fat_size(&mut fat32, 1234).unwrap();
+        assert_eq!(
+            parse_boot_sector(&fat32).unwrap().fat_size_sectors(),
+            1234
+        );
     }
 
     #[test]
