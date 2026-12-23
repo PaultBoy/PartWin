@@ -1,4 +1,7 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 
@@ -250,18 +253,8 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
         ));
     };
     debug_log(&format!("enumerate_open_files: file_type_index={file_type_index}"));
-    let mut process_cache: HashMap<u32, HANDLE> = HashMap::new();
-    let mut paths: BTreeSet<String> = BTreeSet::new();
-    let mut path_buffer = vec![0u16; 1024];
-
-    let mut processed = 0usize;
-    let started = std::time::Instant::now();
-    for entry in handles {
-        processed += 1;
-        if processed.is_multiple_of(256) && started.elapsed() > std::time::Duration::from_secs(8) {
-            debug_log("enumerate_open_files: time budget exceeded");
-            break;
-        }
+    let mut candidates: Vec<(u32, usize)> = Vec::new();
+    for entry in &handles {
         if entry.pid <= 4 || entry.pid == current_pid || entry.object_type_index != file_type_index {
             continue;
         }
@@ -270,73 +263,124 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
             let ok = unsafe { ProcessIdToSessionId(entry.pid, &mut session) };
             ok != 0 && session == current_session
         });
-        if !same_session {
-            continue;
+        if same_session {
+            candidates.push((entry.pid, entry.handle));
         }
-        let process = *process_cache.entry(entry.pid).or_insert_with(|| unsafe {
-            OpenProcess(PROCESS_DUP_HANDLE, 0, entry.pid)
-        });
-        if process.is_null() {
-            continue;
-        }
-        let mut duplicated: HANDLE = null_mut();
-        let ok = unsafe {
-            windows_sys::Win32::Foundation::DuplicateHandle(
-                process,
-                entry.handle as HANDLE,
-                current_process,
-                &mut duplicated,
-                0,
-                0,
-                DUPLICATE_SAME_ACCESS,
-            )
-        };
-        if ok == 0 || duplicated.is_null() {
-            continue;
-        }
-        let file_type = unsafe { GetFileType(duplicated) };
-        if file_type == FILE_TYPE_DISK {
-            let mut matches_volume = target_serial.is_none();
-            if let Some(target_serial) = target_serial {
-                let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-                let ok = unsafe { GetFileInformationByHandle(duplicated, &mut info) };
-                matches_volume = ok != 0 && info.dwVolumeSerialNumber == target_serial;
-            }
-            if matches_volume {
-                let length = unsafe {
-                    GetFinalPathNameByHandleW(
-                        duplicated,
-                        path_buffer.as_mut_ptr(),
-                        path_buffer.len() as u32,
-                        VOLUME_NAME_DOS,
+    }
+    debug_log(&format!("enumerate_open_files: candidates={}", candidates.len()));
+
+    enum WorkerMessage {
+        Path(String),
+        Done,
+    }
+
+    let worker_count = 8usize.min(candidates.len().max(1));
+    let candidates = Arc::new(candidates);
+    let cursor = Arc::new(AtomicUsize::new(0));
+    let (sender, receiver) = mpsc::channel::<WorkerMessage>();
+    let current_process_value = current_process as usize;
+    let volume_path_owned = volume_path.to_string();
+    let mount_points_owned = mount_points.clone();
+
+    for _ in 0..worker_count {
+        let candidates = Arc::clone(&candidates);
+        let cursor = Arc::clone(&cursor);
+        let sender = sender.clone();
+        let volume_path = volume_path_owned.clone();
+        let mount_points = mount_points_owned.clone();
+        std::thread::spawn(move || {
+            let mut process_cache: HashMap<u32, usize> = HashMap::new();
+            let mut path_buffer = vec![0u16; 1024];
+            let current_process = current_process_value as HANDLE;
+            loop {
+                let index = cursor.fetch_add(1, Ordering::Relaxed);
+                let Some(&(pid, handle_value)) = candidates.get(index) else {
+                    break;
+                };
+                let process_value = *process_cache.entry(pid).or_insert_with(|| unsafe {
+                    OpenProcess(PROCESS_DUP_HANDLE, 0, pid) as usize
+                });
+                if process_value == 0 {
+                    continue;
+                }
+                let mut duplicated: HANDLE = null_mut();
+                let ok = unsafe {
+                    windows_sys::Win32::Foundation::DuplicateHandle(
+                        process_value as HANDLE,
+                        handle_value as HANDLE,
+                        current_process,
+                        &mut duplicated,
+                        0,
+                        0,
+                        DUPLICATE_SAME_ACCESS,
                     )
-                } as usize;
-                if length > 0 && length <= path_buffer.len() {
-                    let path = String::from_utf16_lossy(&path_buffer[..length]);
-                    if let Some(normalized) =
-                        normalize_volume_path(&path, volume_path, &mount_points)
-                    {
-                        debug_log(&format!("enumerate_open_files: matched {normalized}"));
-                        paths.insert(normalized);
+                };
+                if ok == 0 || duplicated.is_null() {
+                    continue;
+                }
+                let file_type = unsafe { GetFileType(duplicated) };
+                if file_type == FILE_TYPE_DISK {
+                    let mut matches_volume = target_serial.is_none();
+                    if let Some(target_serial) = target_serial {
+                        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                        let ok = unsafe { GetFileInformationByHandle(duplicated, &mut info) };
+                        matches_volume = ok != 0 && info.dwVolumeSerialNumber == target_serial;
+                    }
+                    if matches_volume {
+                        let length = unsafe {
+                            GetFinalPathNameByHandleW(
+                                duplicated,
+                                path_buffer.as_mut_ptr(),
+                                path_buffer.len() as u32,
+                                VOLUME_NAME_DOS,
+                            )
+                        } as usize;
+                        if length > 0 && length <= path_buffer.len() {
+                            let path = String::from_utf16_lossy(&path_buffer[..length]);
+                            if let Some(normalized) =
+                                normalize_volume_path(&path, &volume_path, &mount_points)
+                            {
+                                let _ = sender.send(WorkerMessage::Path(normalized));
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    CloseHandle(duplicated);
+                }
+            }
+            for process in process_cache.values() {
+                if *process != 0 {
+                    unsafe {
+                        CloseHandle(*process as HANDLE);
                     }
                 }
             }
-        }
-        unsafe {
-            CloseHandle(duplicated);
-        }
+            let _ = sender.send(WorkerMessage::Done);
+        });
     }
-    for process in process_cache.values() {
-        if !process.is_null() {
-            unsafe {
-                CloseHandle(*process);
+    drop(sender);
+
+    let mut paths: BTreeSet<String> = BTreeSet::new();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut workers_done = 0usize;
+    while workers_done < worker_count {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            debug_log("enumerate_open_files: worker deadline exceeded");
+            break;
+        }
+        match receiver.recv_timeout(remaining) {
+            Ok(WorkerMessage::Path(path)) => {
+                paths.insert(path);
             }
+            Ok(WorkerMessage::Done) => workers_done += 1,
+            Err(_) => break,
         }
     }
     debug_log(&format!("enumerate_open_files: done paths={}", paths.len()));
     Ok(paths.into_iter().collect())
 }
-
 struct RmSession(u32);
 
 impl Drop for RmSession {
