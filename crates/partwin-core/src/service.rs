@@ -1501,6 +1501,14 @@ pub fn format_partition_filesystem_with_options(
         closed_apps = crate::fs::handles::close_volume_handle_holders(&volume.path)?;
         if !closed_apps.is_empty() {
             std::thread::sleep(std::time::Duration::from_millis(300));
+            // Wait until the closed processes release their handles (bounded).
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                match crate::fs::handles::list_volume_handle_holders(&volume.path) {
+                    Ok(holders) if holders.is_empty() => break,
+                    _ => std::thread::sleep(std::time::Duration::from_millis(250)),
+                }
+            }
         }
     }
 
