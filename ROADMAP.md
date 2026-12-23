@@ -87,8 +87,12 @@ Criterio de salida: clonar un VHD con NTFS/FAT/exFAT y arrancarlo/verificarlo; m
 1. **Servicio/agente de arranque** (XL): cola persistente de operaciones offline, programación de reinicio, entorno WinPE/USB con binario nativo pequeño (`partwin-agent`), comunicación de progreso y recuperación ante cortes.
 2. **Operaciones sobre disco del sistema** (XL): resize/move/clonado de particiones bloqueadas, con VSS para copias consistentes y manejo de BitLocker (desbloqueo/suspensión) como fase posterior.
 3. **Desbloqueo/desmontaje forzado offline** (L): formateo/reformateo y cambio de metadatos de volúmenes que Windows no permite bloquear/desmontar online (volumen del sistema/boot, handles del kernel o de servicios que no se pueden cerrar coordinadamente), ejecutados desde el agente WinPE o programando la operación para el próximo arranque.
+4. **Limitaciones residuales de P5 (explícitas, no omitir)**:
+   - **Copias consistentes del disco/volumen del sistema en ejecución**: `clone`, `clone-disk`, `backup` y copia de particiones bloquean y desmontan los volúmenes origen de discos físicos, pero el disco del sistema no se puede bloquear online y hoy falla de forma segura. Implementar snapshots VSS (o lectura desde WinPE offline) para clonar y respaldar el disco/volumen del sistema en ejecución.
+   - **BCD y arranque de discos clonados/migrados**: `clone-disk` detecta ESP/partición activa y permite conservar identificadores (`--preserve-ids`) o regenerarlos (`--force-new-ids`), pero no edita el BCD ni verifica que el disco clonado arranque. Implementar reparación/actualización de BCD con herramientas oficiales (`bcdboot`/`bcdedit` o equivalentes offline) y verificación de arranque real en VM/VHD arrancada desde WinPE.
+   - **Pruebas de arranque reales**: el criterio de salida de P5 se verificó montando y comprobando datos/hashes de los VHD clonados/restaurados, no arrancando Windows desde ellos; completar esa verificación en el entorno WinPE/VM de P6.
 
-Criterio de salida: operación programada sobre partición del sistema en VHD/VM arrancada desde WinPE, con journal y rollback verificados.
+Criterio de salida: operación programada sobre partición del sistema en VHD/VM arrancada desde WinPE, con journal y rollback verificados; clonado/backup del disco del sistema consistente vía VSS/WinPE y BCD reparado con arranque real verificado en VM/VHD.
 
 ## P7 — Distribución y calidad de producto
 
