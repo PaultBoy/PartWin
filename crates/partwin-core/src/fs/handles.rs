@@ -362,7 +362,8 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
     drop(sender);
 
     let mut paths: BTreeSet<String> = BTreeSet::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_secs(5);
     let mut workers_done = 0usize;
     while workers_done < worker_count {
         let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -372,13 +373,24 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
         }
         match receiver.recv_timeout(remaining) {
             Ok(WorkerMessage::Path(path)) => {
+                debug_log(&format!("enumerate_open_files: path {path}"));
                 paths.insert(path);
             }
             Ok(WorkerMessage::Done) => workers_done += 1,
-            Err(_) => break,
+            Err(err) => {
+                debug_log(&format!(
+                    "enumerate_open_files: receive stopped ({err:?}) workers_done={workers_done}/{worker_count} elapsed={:?}",
+                    started.elapsed()
+                ));
+                break;
+            }
         }
     }
-    debug_log(&format!("enumerate_open_files: done paths={}", paths.len()));
+    debug_log(&format!(
+        "enumerate_open_files: done paths={} workers_done={workers_done}/{worker_count} elapsed={:?}",
+        paths.len(),
+        started.elapsed()
+    ));
     Ok(paths.into_iter().collect())
 }
 struct RmSession(u32);
