@@ -225,7 +225,7 @@ pub fn pending_journal_paths() -> Result<Vec<(u32, PathBuf)>> {
         let entry = entry?;
         let path = entry.path();
         let extension = path.extension().and_then(|ext| ext.to_str());
-        if !matches!(extension, Some("journal") | Some("move")) {
+        if !matches!(extension, Some("journal") | Some("move") | Some("growplan")) {
             continue;
         }
         let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) else {

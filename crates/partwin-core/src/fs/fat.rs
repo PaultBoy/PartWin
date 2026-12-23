@@ -257,9 +257,9 @@ pub fn parse_boot_sector(sector: &[u8]) -> Result<FatBootSector> {
         volume_id,
     };
 
-    let cluster_count = parsed.cluster_count().ok_or_else(|| {
-        Error::InvalidTable("FAT data region is empty or inverted".into())
-    })?;
+    let cluster_count = parsed
+        .cluster_count()
+        .ok_or_else(|| Error::InvalidTable("FAT data region is empty or inverted".into()))?;
     if parsed.fat_type != FatType::Fat32 {
         parsed.fat_type = if cluster_count < 4085 {
             FatType::Fat12
@@ -289,10 +289,7 @@ pub fn parse_boot_sector(sector: &[u8]) -> Result<FatBootSector> {
                 "FAT32 root cluster is outside the data region".into(),
             ));
         }
-        if fsinfo_sector != 0
-            && fsinfo_sector != 0xFFFF
-            && fsinfo_sector >= reserved_sectors
-        {
+        if fsinfo_sector != 0 && fsinfo_sector != 0xFFFF && fsinfo_sector >= reserved_sectors {
             return Err(Error::InvalidTable(
                 "FAT32 FSInfo sector is outside the reserved region".into(),
             ));
@@ -418,16 +415,18 @@ pub fn update_fsinfo_after_shrink(
     let info = parse_fsinfo(sector)
         .ok_or_else(|| Error::InvalidTable("invalid FAT32 FSInfo sector".into()))?;
     if info.free_count != 0xFFFF_FFFF {
-        let new_free = info.free_count.checked_sub(removed_clusters).ok_or_else(|| {
-            Error::Operation(
-                "FAT32 free cluster count is smaller than the number of removed clusters".into(),
-            )
-        })?;
+        let new_free = info
+            .free_count
+            .checked_sub(removed_clusters)
+            .ok_or_else(|| {
+                Error::Operation(
+                    "FAT32 free cluster count is smaller than the number of removed clusters"
+                        .into(),
+                )
+            })?;
         sector[488..492].copy_from_slice(&new_free.to_le_bytes());
     }
-    if info.next_free != 0xFFFF_FFFF
-        && (info.next_free < 2 || info.next_free > new_max_cluster)
-    {
+    if info.next_free != 0xFFFF_FFFF && (info.next_free < 2 || info.next_free > new_max_cluster) {
         sector[492..496].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
     }
     Ok(())
@@ -534,10 +533,7 @@ mod tests {
 
         let mut fat32 = synthetic_fat32();
         set_fat_size(&mut fat32, 1234).unwrap();
-        assert_eq!(
-            parse_boot_sector(&fat32).unwrap().fat_size_sectors(),
-            1234
-        );
+        assert_eq!(parse_boot_sector(&fat32).unwrap().fat_size_sectors(), 1234);
     }
 
     #[test]

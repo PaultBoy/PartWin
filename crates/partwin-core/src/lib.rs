@@ -3,19 +3,18 @@ pub mod disk;
 pub mod engine;
 pub mod error;
 pub mod fs;
+pub mod grow_plan;
 pub mod image;
 pub mod journal;
 pub mod move_plan;
 pub mod partition;
-pub mod plan;
 pub mod physical;
+pub mod plan;
 pub mod service;
 
 pub use block::{BlockDevice, ImageDevice};
 pub use disk::{DiskInfo, enumerate_disks};
-pub use engine::{
-    CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, recover_move_plan,
-};
+pub use engine::{CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, recover_move_plan};
 pub use error::{Error, Result};
 pub use fs::FilesystemKind;
 pub use journal::{

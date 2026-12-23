@@ -56,9 +56,7 @@ fn read_u64(bytes: &[u8], offset: usize) -> u64 {
 /// Parses and validates an exFAT boot sector.
 pub fn parse_boot_sector(sector: &[u8]) -> Result<ExfatBootSector> {
     if sector.len() < 512 {
-        return Err(Error::InvalidTable(
-            "exFAT boot sector is too small".into(),
-        ));
+        return Err(Error::InvalidTable("exFAT boot sector is too small".into()));
     }
     if sector[0] != 0xEB && sector[0] != 0xE9 {
         return Err(Error::InvalidTable(
@@ -121,8 +119,8 @@ pub fn parse_boot_sector(sector: &[u8]) -> Result<ExfatBootSector> {
             "exFAT FAT region overlaps the cluster heap".into(),
         ));
     }
-    let heap_end = cluster_heap_offset as u64
-        + cluster_count as u64 * (1u64 << sectors_per_cluster_shift);
+    let heap_end =
+        cluster_heap_offset as u64 + cluster_count as u64 * (1u64 << sectors_per_cluster_shift);
     if volume_length < heap_end {
         return Err(Error::InvalidTable(
             "exFAT volume is smaller than its cluster heap".into(),
@@ -163,8 +161,7 @@ impl ExfatBootSector {
         if total_sectors < heap_offset {
             return None;
         }
-        let count =
-            (total_sectors - heap_offset) / self.sectors_per_cluster() as u64;
+        let count = (total_sectors - heap_offset) / self.sectors_per_cluster() as u64;
         if count == 0 {
             return None;
         }
@@ -175,9 +172,7 @@ impl ExfatBootSector {
 /// Updates VolumeLength (in sectors) in an exFAT boot sector.
 pub fn set_volume_length(sector: &mut [u8], volume_length: u64) -> Result<()> {
     if sector.len() < 512 {
-        return Err(Error::InvalidTable(
-            "exFAT boot sector is too small".into(),
-        ));
+        return Err(Error::InvalidTable("exFAT boot sector is too small".into()));
     }
     sector[VOLUME_LENGTH_OFFSET..VOLUME_LENGTH_OFFSET + 8]
         .copy_from_slice(&volume_length.to_le_bytes());
@@ -187,11 +182,27 @@ pub fn set_volume_length(sector: &mut [u8], volume_length: u64) -> Result<()> {
 /// Updates ClusterCount in an exFAT boot sector.
 pub fn set_cluster_count(sector: &mut [u8], cluster_count: u32) -> Result<()> {
     if sector.len() < 512 {
-        return Err(Error::InvalidTable(
-            "exFAT boot sector is too small".into(),
-        ));
+        return Err(Error::InvalidTable("exFAT boot sector is too small".into()));
     }
     sector[0x5C..0x60].copy_from_slice(&cluster_count.to_le_bytes());
+    Ok(())
+}
+
+/// Updates FatLength (in sectors) in an exFAT boot sector.
+pub fn set_fat_length(sector: &mut [u8], fat_length: u32) -> Result<()> {
+    if sector.len() < 512 {
+        return Err(Error::InvalidTable("exFAT boot sector is too small".into()));
+    }
+    sector[0x54..0x58].copy_from_slice(&fat_length.to_le_bytes());
+    Ok(())
+}
+
+/// Updates ClusterHeapOffset (in sectors) in an exFAT boot sector.
+pub fn set_cluster_heap_offset(sector: &mut [u8], cluster_heap_offset: u32) -> Result<()> {
+    if sector.len() < 512 {
+        return Err(Error::InvalidTable("exFAT boot sector is too small".into()));
+    }
+    sector[0x58..0x5C].copy_from_slice(&cluster_heap_offset.to_le_bytes());
     Ok(())
 }
 
@@ -201,9 +212,7 @@ pub fn is_exfat_boot_sector(sector: &[u8]) -> bool {
 
 pub fn set_partition_offset(sector: &mut [u8], partition_offset: u64) -> Result<()> {
     if sector.len() < 512 {
-        return Err(Error::InvalidTable(
-            "exFAT boot sector is too small".into(),
-        ));
+        return Err(Error::InvalidTable("exFAT boot sector is too small".into()));
     }
     sector[PARTITION_OFFSET_OFFSET..PARTITION_OFFSET_OFFSET + 8]
         .copy_from_slice(&partition_offset.to_le_bytes());
@@ -267,8 +276,8 @@ pub fn write_boot_region_checksum(region: &mut [u8], bytes_per_sector: usize) ->
     }
     let checksum = boot_region_checksum(region, bytes_per_sector)?;
     let checksum_bytes = checksum.to_le_bytes();
-    let sector =
-        &mut region[BOOT_CHECKSUM_SECTOR * bytes_per_sector..BOOT_REGION_SECTORS * bytes_per_sector];
+    let sector = &mut region
+        [BOOT_CHECKSUM_SECTOR * bytes_per_sector..BOOT_REGION_SECTORS * bytes_per_sector];
     for chunk in sector.as_chunks_mut::<4>().0 {
         chunk.copy_from_slice(&checksum_bytes);
     }
@@ -276,10 +285,7 @@ pub fn write_boot_region_checksum(region: &mut [u8], bytes_per_sector: usize) ->
 }
 
 /// Verifies the checksum sector of a 12-sector exFAT boot region.
-pub fn verify_boot_region_checksum(
-    region: &[u8],
-    bytes_per_sector: usize,
-) -> Result<u32> {
+pub fn verify_boot_region_checksum(region: &[u8], bytes_per_sector: usize) -> Result<u32> {
     let region_len = BOOT_REGION_SECTORS * bytes_per_sector;
     if region.len() < region_len || bytes_per_sector < 512 || !bytes_per_sector.is_multiple_of(4) {
         return Err(Error::InvalidTable(

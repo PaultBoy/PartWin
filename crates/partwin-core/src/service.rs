@@ -6,9 +6,7 @@ use crate::engine::{
 };
 use crate::error::{Error, Result};
 use crate::fs::{self, FilesystemKind};
-use crate::journal::{
-    WriteSession, default_journal_path, pending_journal_paths, recover_journal,
-};
+use crate::journal::{WriteSession, default_journal_path, pending_journal_paths, recover_journal};
 use crate::partition::convert::{self, ConversionOutcome};
 use crate::partition::table::TableModel;
 use crate::physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
@@ -18,6 +16,7 @@ fn open_writable(disk_index: u32) -> Result<(PhysicalDiskDevice, std::path::Path
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     recover_journal(&mut device, &journal_path)?;
     recover_move_plan(&mut device, &journal_path)?;
+    recover_grow_plan(&mut device, &journal_path)?;
     Ok((device, journal_path))
 }
 
@@ -147,10 +146,7 @@ pub fn format_physical_disk(disk_index: u32, scheme: &str) -> Result<()> {
 
 /// Converts a physical disk between MBR and GPT without disturbing partition
 /// data. The disk's volumes are locked and dismounted while the table changes.
-pub fn convert_physical_disk_scheme(
-    disk_index: u32,
-    scheme: &str,
-) -> Result<ConversionOutcome> {
+pub fn convert_physical_disk_scheme(disk_index: u32, scheme: &str) -> Result<ConversionOutcome> {
     convert::normalize_scheme(scheme)?;
     with_engine(disk_index, |engine| engine.convert_partition_table(scheme))
 }
@@ -165,10 +161,7 @@ pub fn plan_physical_disk_conversion(
 }
 
 /// Creates a partition on a physical disk and returns its partition number.
-pub fn create_physical_partition(
-    disk_index: u32,
-    options: &CreatePartitionOptions,
-) -> Result<u32> {
+pub fn create_physical_partition(disk_index: u32, options: &CreatePartitionOptions) -> Result<u32> {
     with_engine(disk_index, |engine| engine.create_partition(options))
 }
 
@@ -198,9 +191,7 @@ pub fn move_physical_partition(
             .partitions(sector_size)
             .into_iter()
             .find(|partition| partition.number == partition_number)
-            .ok_or_else(|| {
-                Error::Operation(format!("la partición {partition_number} no existe"))
-            })?
+            .ok_or_else(|| Error::Operation(format!("la partición {partition_number} no existe")))?
             .offset_bytes
     };
     let old_letter = volumes_on_disk(disk_index)?
@@ -228,18 +219,18 @@ pub fn move_physical_partition(
     restore_drive_letter_at_offset(disk_index, new_offset, letter)
 }
 
-fn restore_drive_letter_at_offset(
-    disk_index: u32,
-    new_offset: u64,
-    letter: char,
-) -> Result<()> {
+fn restore_drive_letter_at_offset(disk_index: u32, new_offset: u64, letter: char) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
         if let Some(volume) = volumes_on_disk(disk_index)?
             .into_iter()
             .find(|volume| volume.starting_offset == new_offset as i64)
         {
-            if crate::fs::volume::current_drive_letter(&volume.path).ok().flatten() == Some(letter) {
+            if crate::fs::volume::current_drive_letter(&volume.path)
+                .ok()
+                .flatten()
+                == Some(letter)
+            {
                 return Ok(());
             }
             return crate::fs::volume::set_drive_letter(&volume.path, Some(letter)).map_err(
@@ -349,12 +340,13 @@ pub fn resize_physical_partition_with_options(
                 engine.resize_partition(partition_number, new_size_bytes)
             })
         }
-        FilesystemKind::BitLocker | FilesystemKind::Refs | FilesystemKind::Ext | FilesystemKind::Unknown => {
-            Err(Error::Unsupported(format!(
-                "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usá --table-only",
-                filesystem.label()
-            )))
-        }
+        FilesystemKind::BitLocker
+        | FilesystemKind::Refs
+        | FilesystemKind::Ext
+        | FilesystemKind::Unknown => Err(Error::Unsupported(format!(
+            "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usá --table-only",
+            filesystem.label()
+        ))),
     }
 }
 
@@ -411,8 +403,9 @@ fn resize_ntfs_partition(
             fs::volume::shrink_volume(&volume.path, new_sectors)?;
         }
 
-        let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes)
-            .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
+        let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes).map_err(|_| {
+            Error::Operation("el tamaño de la partición es demasiado grande".into())
+        })?;
         match grow_partition_live(
             disk_index,
             partition_number,
@@ -438,8 +431,9 @@ fn resize_ntfs_partition(
     } else {
         // Growing: grow the partition first so the filesystem has room to
         // extend into.
-        let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes)
-            .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
+        let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes).map_err(|_| {
+            Error::Operation("el tamaño de la partición es demasiado grande".into())
+        })?;
         grow_partition_live(
             disk_index,
             partition_number,
@@ -481,11 +475,7 @@ fn fat_type_label(fat_type: fs::fat::FatType) -> &'static str {
     }
 }
 
-fn read_device_bytes(
-    device: &mut dyn BlockDevice,
-    abs_offset: u64,
-    len: usize,
-) -> Result<Vec<u8>> {
+fn read_device_bytes(device: &mut dyn BlockDevice, abs_offset: u64, len: usize) -> Result<Vec<u8>> {
     let dss = device.sector_size() as u64;
     let aligned_start = abs_offset / dss * dss;
     let within = (abs_offset - aligned_start) as usize;
@@ -573,9 +563,10 @@ fn check_fat_clusters_free(
         }
         return Ok(());
     }
-    let entry_size = boot.fat_entry_size().ok_or_else(|| {
-        Error::Unsupported("tamaño de entrada FAT desconocido".into())
-    })? as usize;
+    let entry_size = boot
+        .fat_entry_size()
+        .ok_or_else(|| Error::Unsupported("tamaño de entrada FAT desconocido".into()))?
+        as usize;
     let start_byte = first_cluster as u64 * entry_size as u64;
     let end_byte = (last_cluster as u64 + 1) * entry_size as u64;
 
@@ -623,6 +614,7 @@ fn resize_fat_partition(
             partition_offset_bytes,
             old_size_bytes,
             new_size_bytes,
+            boot_sector,
             &boot,
         );
     }
@@ -639,7 +631,11 @@ fn resize_fat_partition(
         .ok_or_else(|| Error::Operation("el volumen FAT no tiene clusters válidos".into()))?;
     let new_cluster_count = boot
         .cluster_count_for_total(new_total_sectors)
-        .ok_or_else(|| Error::Operation("el tamaño nuevo es demasiado pequeño para el sistema de archivos".into()))?;
+        .ok_or_else(|| {
+            Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el sistema de archivos".into(),
+            )
+        })?;
     if new_cluster_count == 0 || new_total_sectors >= old_total_sectors {
         return Err(Error::Operation(
             "el tamaño nuevo debe ser menor que el volumen actual".into(),
@@ -694,7 +690,9 @@ fn resize_fat_partition(
                 512,
                 |sector| {
                     let backup = fs::fat::parse_boot_sector(sector).map_err(|err| {
-                        Error::Operation(format!("sector de arranque de respaldo FAT32 inválido: {err}"))
+                        Error::Operation(format!(
+                            "sector de arranque de respaldo FAT32 inválido: {err}"
+                        ))
                     })?;
                     if !fs::fat::same_volume(&boot, &backup) {
                         return Err(Error::Operation(
@@ -718,9 +716,7 @@ fn resize_fat_partition(
                 512,
                 |sector| {
                     if fs::fat::parse_fsinfo(sector).is_none() {
-                        return Err(Error::InvalidTable(
-                            "sector FSInfo FAT32 inválido".into(),
-                        ));
+                        return Err(Error::InvalidTable("sector FSInfo FAT32 inválido".into()));
                     }
                     fs::fat::update_fsinfo_after_shrink(
                         sector,
@@ -738,8 +734,7 @@ fn resize_fat_partition(
             if backup_fsinfo_sector < boot.reserved_sectors as u64
                 && backup_fsinfo_sector != fsinfo_sector as u64
             {
-                let backup_fsinfo_offset =
-                    partition_offset_bytes + backup_fsinfo_sector * bps;
+                let backup_fsinfo_offset = partition_offset_bytes + backup_fsinfo_sector * bps;
                 prepare_sector_patch(
                     &mut device,
                     backup_fsinfo_offset,
@@ -816,12 +811,14 @@ fn exfat_cluster_abs_offset(
         )));
     }
     let bps = boot.bytes_per_sector() as u64;
-    let relative_sector = boot.cluster_heap_offset as u64
-        + (cluster - 2) as u64 * boot.sectors_per_cluster() as u64;
+    let relative_sector =
+        boot.cluster_heap_offset as u64 + (cluster - 2) as u64 * boot.sectors_per_cluster() as u64;
     partition_offset_bytes
-        .checked_add(relative_sector.checked_mul(bps).ok_or_else(|| {
-            Error::Operation("exFAT cluster offset overflow".into())
-        })?)
+        .checked_add(
+            relative_sector
+                .checked_mul(bps)
+                .ok_or_else(|| Error::Operation("exFAT cluster offset overflow".into()))?,
+        )
         .ok_or_else(|| Error::Operation("exFAT cluster offset overflow".into()))
 }
 
@@ -1003,6 +1000,7 @@ fn resize_exfat_partition(
             partition_offset_bytes,
             old_size_bytes,
             new_size_bytes,
+            boot_sector,
             &boot,
         );
     }
@@ -1081,12 +1079,13 @@ fn resize_exfat_partition(
             fs::exfat::verify_boot_region_checksum(backup_region, bps_usize)?;
             let primary = fs::exfat::parse_boot_sector(&primary_region[..512])?;
             let backup = fs::exfat::parse_boot_sector(&backup_region[..512]).map_err(|err| {
-                Error::Operation(format!("sector de arranque de respaldo exFAT inválido: {err}"))
+                Error::Operation(format!(
+                    "sector de arranque de respaldo exFAT inválido: {err}"
+                ))
             })?;
             if !fs::exfat::same_volume(&primary, &backup) {
                 return Err(Error::Operation(
-                    "el sector de arranque de respaldo exFAT no coincide con el primario"
-                        .into(),
+                    "el sector de arranque de respaldo exFAT no coincide con el primario".into(),
                 ));
             }
             if primary.volume_length != boot.volume_length
@@ -1165,6 +1164,7 @@ fn grow_fat_partition(
     partition_offset_bytes: u64,
     old_size_bytes: u64,
     new_size_bytes: u64,
+    boot_sector: &[u8],
     boot: &fs::fat::FatBootSector,
 ) -> Result<()> {
     let label = fat_type_label(boot.fat_type);
@@ -1221,10 +1221,9 @@ fn grow_fat_partition(
             "el tamaño nuevo es demasiado pequeño para el sistema de archivos FAT".into(),
         ));
     }
-    let new_cluster_count = u32::try_from(
-        (new_total_sectors - final_data_start) / sectors_per_cluster,
-    )
-    .map_err(|_| Error::Operation("demasiados clusters para FAT".into()))?;
+    let new_cluster_count =
+        u32::try_from((new_total_sectors - final_data_start) / sectors_per_cluster)
+            .map_err(|_| Error::Operation("demasiados clusters para FAT".into()))?;
     if fat_required_size_sectors(boot, new_cluster_count)? > new_fat_size {
         return Err(Error::Operation(
             "no se pudo calcular un tamaño de tabla FAT suficiente".into(),
@@ -1281,6 +1280,7 @@ fn grow_fat_partition(
                 &mut device,
                 &journal_path,
                 partition_offset_bytes,
+                boot_sector,
                 boot,
                 old_cluster_count,
                 old_fat_size,
@@ -1335,9 +1335,7 @@ fn grow_fat_partition(
                     512,
                     |sector| {
                         if fs::fat::parse_fsinfo(sector).is_none() {
-                            return Err(Error::InvalidTable(
-                                "sector FSInfo FAT32 inválido".into(),
-                            ));
+                            return Err(Error::InvalidTable("sector FSInfo FAT32 inválido".into()));
                         }
                         fs::fat::update_fsinfo_after_grow(sector, added_clusters)
                     },
@@ -1377,6 +1375,13 @@ fn grow_fat_partition(
     })();
 
     if let Err(err) = metadata_result {
+        let journal_path = default_journal_path(disk_index);
+        let (plan_path, _) = crate::grow_plan::plan_paths(&journal_path);
+        if plan_path.exists() {
+            return Err(Error::Operation(format!(
+                "{err}; quedó un plan de crecimiento pendiente que se reanudará en la próxima recuperación del disco"
+            )));
+        }
         let rollback = grow_partition_live(
             disk_index,
             partition_number,
@@ -1395,10 +1400,7 @@ fn grow_fat_partition(
     Ok(())
 }
 
-fn fat_required_size_sectors(
-    boot: &fs::fat::FatBootSector,
-    cluster_count: u32,
-) -> Result<u64> {
+fn fat_required_size_sectors(boot: &fs::fat::FatBootSector, cluster_count: u32) -> Result<u64> {
     let entries = cluster_count as u64 + 2;
     let bytes = match boot.fat_type {
         fs::fat::FatType::Fat12 => entries
@@ -1413,9 +1415,7 @@ fn fat_required_size_sectors(
             .checked_mul(4)
             .ok_or_else(|| Error::Operation("tamaño de FAT32 desbordado".into()))?,
     };
-    let sectors = bytes
-        .div_ceil(boot.bytes_per_sector as u64)
-        .max(1);
+    let sectors = bytes.div_ceil(boot.bytes_per_sector as u64).max(1);
     match boot.fat_type {
         fs::fat::FatType::Fat12 | fs::fat::FatType::Fat16 => {
             if sectors > u16::MAX as u64 {
@@ -1435,153 +1435,150 @@ fn fat_required_size_sectors(
     Ok(sectors)
 }
 
-fn patch_journal_sector(
+const JOURNAL_PATCH_CHUNK: usize = 4 * 1024 * 1024;
+
+fn patch_journal_bytes(
     session: &mut WriteSession<'_>,
     abs_offset: u64,
+    len: usize,
     transform: impl FnOnce(&mut [u8]) -> Result<()>,
 ) -> Result<()> {
     let dss = session.sector_size() as u64;
     let aligned_start = abs_offset / dss * dss;
     let within = (abs_offset - aligned_start) as usize;
-    let total = (within + 512).div_ceil(dss as usize) * dss as usize;
+    let total = (within + len).div_ceil(dss as usize) * dss as usize;
     let mut buffer = vec![0u8; total];
     session.read_at(aligned_start, &mut buffer)?;
-    transform(&mut buffer[within..within + 512])?;
+    transform(&mut buffer[within..within + len])?;
     session.write_at(aligned_start, &buffer)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn extend_fat_tables_and_shift_data(
-    device: &mut PhysicalDiskDevice,
+fn patch_journal_sector(
+    session: &mut WriteSession<'_>,
+    abs_offset: u64,
+    transform: impl FnOnce(&mut [u8]) -> Result<()>,
+) -> Result<()> {
+    patch_journal_bytes(session, abs_offset, 512, transform)
+}
+
+fn journal_zero_range(session: &mut WriteSession<'_>, abs_offset: u64, len: u64) -> Result<()> {
+    let mut pos = 0u64;
+    while pos < len {
+        let chunk = (len - pos).min(JOURNAL_PATCH_CHUNK as u64) as usize;
+        patch_journal_bytes(session, abs_offset + pos, chunk, |buffer| {
+            buffer.fill(0);
+            Ok(())
+        })?;
+        pos += chunk as u64;
+    }
+    Ok(())
+}
+
+fn journal_copy_range(
+    session: &mut WriteSession<'_>,
+    src_offset: u64,
+    dst_offset: u64,
+    len: u64,
+) -> Result<()> {
+    let dss = session.sector_size() as u64;
+    let mut pos = 0u64;
+    while pos < len {
+        let chunk = (len - pos).min(JOURNAL_PATCH_CHUNK as u64);
+        let src = src_offset + pos;
+        let aligned_start = src / dss * dss;
+        let within = (src - aligned_start) as usize;
+        let total = (within + chunk as usize).div_ceil(dss as usize) * dss as usize;
+        let mut buffer = vec![0u8; total];
+        session.read_at(aligned_start, &mut buffer)?;
+        let payload = buffer[within..within + chunk as usize].to_vec();
+        patch_journal_bytes(session, dst_offset + pos, chunk as usize, |out| {
+            out.copy_from_slice(&payload);
+            Ok(())
+        })?;
+        pos += chunk;
+    }
+    Ok(())
+}
+
+fn write_fat_extension_metadata(
+    device: &mut dyn BlockDevice,
     journal_path: &std::path::Path,
-    partition_offset_bytes: u64,
-    boot: &fs::fat::FatBootSector,
-    old_cluster_count: u32,
-    old_fat_size: u64,
+    partition_offset: u64,
+    old_boot_sector: &[u8; 512],
     new_fat_size: u64,
     new_total_sectors: u64,
     added_clusters: u32,
 ) -> Result<()> {
+    let boot = fs::fat::parse_boot_sector(old_boot_sector)?;
     let bps = boot.bytes_per_sector as u64;
-    let dss = device.sector_size() as u64;
-    let sector_count = boot.sectors_per_cluster as u64;
-    let old_data_start = boot.data_start_sector();
-    let new_data_start = boot.reserved_sectors as u64
-        + boot.num_fats as u64 * new_fat_size
-        + boot.root_dir_sectors() as u64;
-    let old_data_offset = partition_offset_bytes
-        .checked_add(
-            old_data_start
-                .checked_mul(bps)
-                .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?,
-        )
-        .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?;
-    let new_data_offset = partition_offset_bytes
-        .checked_add(
-            new_data_start
-                .checked_mul(bps)
-                .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?,
-        )
-        .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?;
-    let copy_bytes = (old_cluster_count as u64)
-        .checked_mul(sector_count)
-        .and_then(|sectors| sectors.checked_mul(bps))
-        .ok_or_else(|| Error::Operation("tamaño de la región de datos FAT desbordado".into()))?;
+    let old_fat_size = boot.fat_size_sectors() as u64;
+    let old_fat_bytes = old_fat_size
+        .checked_mul(bps)
+        .ok_or_else(|| Error::Unsupported("tabla FAT demasiado grande".into()))?;
     let new_fat_bytes = new_fat_size
         .checked_mul(bps)
-        .and_then(|bytes| usize::try_from(bytes).ok())
         .ok_or_else(|| Error::Unsupported("tabla FAT demasiado grande".into()))?;
-    if !old_data_offset.is_multiple_of(dss)
-        || !new_data_offset.is_multiple_of(dss)
-        || !copy_bytes.is_multiple_of(dss)
-        || !(new_fat_bytes as u64).is_multiple_of(dss)
-    {
-        return Err(Error::Unsupported(
-            "extender la FAT requiere offsets y tamaños alineados al sector físico del dispositivo"
-                .into(),
+    if new_fat_bytes < old_fat_bytes {
+        return Err(Error::InvalidTable(
+            "la nueva tabla FAT sería más pequeña que la actual".into(),
         ));
-    }
-    for copy in 0..boot.num_fats as u64 {
-        let offset = partition_offset_bytes
-            + (boot.reserved_sectors as u64 + copy * new_fat_size) * bps;
-        if !offset.is_multiple_of(dss) {
-            return Err(Error::Unsupported(
-                "extender la FAT requiere copias FAT alineadas al sector físico del dispositivo"
-                    .into(),
-            ));
-        }
     }
 
     if boot.fat_type == fs::fat::FatType::Fat32 {
         if let Some(backup_sector) = boot.backup_boot_sector_sector() {
-            let offset = partition_offset_bytes + backup_sector * bps;
-            let sector = read_device_bytes(device, offset, 512)?;
+            let sector = read_device_bytes(device, partition_offset + backup_sector * bps, 512)?;
             let backup = fs::fat::parse_boot_sector(&sector).map_err(|err| {
                 Error::Operation(format!(
                     "sector de arranque de respaldo FAT32 inválido: {err}"
                 ))
             })?;
-            if !fs::fat::same_volume(boot, &backup) {
+            if !fs::fat::same_volume(&boot, &backup) {
                 return Err(Error::Operation(
-                    "el sector de arranque de respaldo FAT32 no coincide con el primario"
-                        .into(),
+                    "el sector de arranque de respaldo FAT32 no coincide con el primario".into(),
                 ));
             }
         }
         if boot.fsinfo_sector != 0 && boot.fsinfo_sector != 0xFFFF {
-            let offset = partition_offset_bytes + boot.fsinfo_sector as u64 * bps;
+            let offset = partition_offset + boot.fsinfo_sector as u64 * bps;
             let sector = read_device_bytes(device, offset, 512)?;
             if fs::fat::parse_fsinfo(&sector).is_none() {
-                return Err(Error::InvalidTable(
-                    "sector FSInfo FAT32 inválido".into(),
-                ));
+                return Err(Error::InvalidTable("sector FSInfo FAT32 inválido".into()));
             }
         }
     }
 
-    let old_fat_bytes = read_device_bytes(
-        device,
-        partition_offset_bytes + boot.reserved_sectors as u64 * bps,
-        usize::try_from(old_fat_size * bps)
-            .map_err(|_| Error::Unsupported("tabla FAT demasiado grande".into()))?,
-    )?;
-    let mut fat_content = vec![0u8; new_fat_bytes];
-    if old_fat_bytes.len() > fat_content.len() {
-        return Err(Error::InvalidTable(
-            "la nueva tabla FAT sería más pequeña que la actual".into(),
-        ));
-    }
-    fat_content[..old_fat_bytes.len()].copy_from_slice(&old_fat_bytes);
-
+    let source_fat_offset = partition_offset + boot.reserved_sectors as u64 * bps;
     let mut session = WriteSession::begin(device, Some(journal_path.to_path_buf()))?;
-    let chunk_size = ((4 * 1024 * 1024) / dss).max(1) * dss;
-    let mut remaining = copy_bytes;
-    while remaining > 0 {
-        let chunk = remaining.min(chunk_size);
-        let offset_in_data = remaining - chunk;
-        let mut buffer = vec![0u8; chunk as usize];
-        session.read_at(old_data_offset + offset_in_data, &mut buffer)?;
-        session.write_at(new_data_offset + offset_in_data, &buffer)?;
-        remaining = offset_in_data;
-    }
     for copy in 0..boot.num_fats as u64 {
-        let offset = partition_offset_bytes
-            + (boot.reserved_sectors as u64 + copy * new_fat_size) * bps;
-        session.write_at(offset, &fat_content)?;
+        let offset = partition_offset + (boot.reserved_sectors as u64 + copy * new_fat_size) * bps;
+        if copy == 0 {
+            journal_zero_range(
+                &mut session,
+                offset + old_fat_bytes,
+                new_fat_bytes - old_fat_bytes,
+            )?;
+        } else {
+            journal_copy_range(&mut session, source_fat_offset, offset, old_fat_bytes)?;
+            journal_zero_range(
+                &mut session,
+                offset + old_fat_bytes,
+                new_fat_bytes - old_fat_bytes,
+            )?;
+        }
     }
     let new_fat_size_u32 = u32::try_from(new_fat_size)
         .map_err(|_| Error::Unsupported("tabla FAT fuera de rango".into()))?;
 
     if boot.fat_type == fs::fat::FatType::Fat32 {
         if let Some(backup_sector) = boot.backup_boot_sector_sector() {
-            let offset = partition_offset_bytes + backup_sector * bps;
+            let offset = partition_offset + backup_sector * bps;
             patch_journal_sector(&mut session, offset, |sector| {
                 let backup = fs::fat::parse_boot_sector(sector).map_err(|err| {
                     Error::Operation(format!(
                         "sector de arranque de respaldo FAT32 inválido: {err}"
                     ))
                 })?;
-                if !fs::fat::same_volume(boot, &backup) {
+                if !fs::fat::same_volume(&boot, &backup) {
                     return Err(Error::Operation(
                         "el sector de arranque de respaldo FAT32 no coincide con el primario"
                             .into(),
@@ -1593,12 +1590,10 @@ fn extend_fat_tables_and_shift_data(
         }
         let fsinfo_sector = boot.fsinfo_sector;
         if fsinfo_sector != 0 && fsinfo_sector != 0xFFFF {
-            let offset = partition_offset_bytes + fsinfo_sector as u64 * bps;
+            let offset = partition_offset + fsinfo_sector as u64 * bps;
             patch_journal_sector(&mut session, offset, |sector| {
                 if fs::fat::parse_fsinfo(sector).is_none() {
-                    return Err(Error::InvalidTable(
-                        "sector FSInfo FAT32 inválido".into(),
-                    ));
+                    return Err(Error::InvalidTable("sector FSInfo FAT32 inválido".into()));
                 }
                 fs::fat::update_fsinfo_after_grow(sector, added_clusters)
             })?;
@@ -1608,7 +1603,7 @@ fn extend_fat_tables_and_shift_data(
             if backup_fsinfo_sector < boot.reserved_sectors as u64
                 && backup_fsinfo_sector != fsinfo_sector as u64
             {
-                let offset = partition_offset_bytes + backup_fsinfo_sector * bps;
+                let offset = partition_offset + backup_fsinfo_sector * bps;
                 patch_journal_sector(&mut session, offset, |sector| {
                     if fs::fat::parse_fsinfo(sector).is_some() {
                         fs::fat::update_fsinfo_after_grow(sector, added_clusters)?;
@@ -1619,11 +1614,9 @@ fn extend_fat_tables_and_shift_data(
         }
     }
 
-    patch_journal_sector(&mut session, partition_offset_bytes, |sector| {
+    patch_journal_sector(&mut session, partition_offset, |sector| {
         let primary = fs::fat::parse_boot_sector(sector)?;
-        if primary.volume_id != boot.volume_id
-            || primary.total_sectors() != boot.total_sectors()
-        {
+        if primary.volume_id != boot.volume_id || primary.total_sectors() != boot.total_sectors() {
             return Err(Error::Operation(
                 "el sector de arranque FAT cambió mientras se preparaba la operación".into(),
             ));
@@ -1634,6 +1627,137 @@ fn extend_fat_tables_and_shift_data(
     session.commit()
 }
 
+#[allow(clippy::too_many_arguments)]
+fn extend_fat_tables_and_shift_data(
+    device: &mut dyn BlockDevice,
+    journal_path: &std::path::Path,
+    partition_offset_bytes: u64,
+    boot_sector: &[u8],
+    boot: &fs::fat::FatBootSector,
+    old_cluster_count: u32,
+    old_fat_size: u64,
+    new_fat_size: u64,
+    new_total_sectors: u64,
+    added_clusters: u32,
+) -> Result<()> {
+    let bps = boot.bytes_per_sector as u64;
+    let dss = device.sector_size() as u64;
+    let sector_count = boot.sectors_per_cluster as u64;
+    let reserved = boot.reserved_sectors as u64;
+    let num_fats = boot.num_fats as u64;
+    let root_dir_sectors = boot.root_dir_sectors() as u64;
+    // The fixed FAT12/16 root directory sits right after the FAT copies and
+    // moves together with the data region when the FAT copies grow.
+    let old_region_start = reserved + num_fats * old_fat_size;
+    let new_region_start = reserved + num_fats * new_fat_size;
+    let old_data_offset = partition_offset_bytes
+        .checked_add(
+            old_region_start
+                .checked_mul(bps)
+                .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?,
+        )
+        .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?;
+    let new_data_offset = partition_offset_bytes
+        .checked_add(
+            new_region_start
+                .checked_mul(bps)
+                .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?,
+        )
+        .ok_or_else(|| Error::Operation("offset de datos FAT desbordado".into()))?;
+    let copy_bytes = root_dir_sectors
+        .checked_add(
+            (old_cluster_count as u64)
+                .checked_mul(sector_count)
+                .ok_or_else(|| {
+                    Error::Operation("tamaño de la región de datos FAT desbordado".into())
+                })?,
+        )
+        .and_then(|sectors| sectors.checked_mul(bps))
+        .ok_or_else(|| Error::Operation("tamaño de la región de datos FAT desbordado".into()))?;
+    if boot_sector.len() < 512 {
+        return Err(Error::InvalidTable("FAT boot sector is too small".into()));
+    }
+    let mut old_boot_sector = [0u8; 512];
+    old_boot_sector.copy_from_slice(&boot_sector[..512]);
+
+    let (plan_path, chunk_path) = crate::grow_plan::plan_paths(journal_path);
+    let _ = std::fs::remove_file(&chunk_path);
+    let chunk_size = ((4 * 1024 * 1024) / dss).max(1) * dss;
+    let mut plan = crate::grow_plan::GrowPlan::new_fat(
+        partition_offset_bytes,
+        old_data_offset,
+        new_data_offset,
+        copy_bytes,
+        chunk_size,
+        u32::try_from(old_fat_size)
+            .map_err(|_| Error::Unsupported("FAT antigua fuera de rango".into()))?,
+        u32::try_from(new_fat_size)
+            .map_err(|_| Error::Unsupported("tabla FAT fuera de rango".into()))?,
+        new_total_sectors,
+        added_clusters,
+        old_boot_sector,
+    )?;
+    plan.save_atomic(&plan_path)?;
+    crate::grow_plan::run_shift_copy(device, &mut plan, &plan_path, &chunk_path)?;
+    write_fat_extension_metadata(
+        device,
+        journal_path,
+        partition_offset_bytes,
+        &plan.old_boot_sector,
+        new_fat_size,
+        new_total_sectors,
+        added_clusters,
+    )?;
+    crate::grow_plan::remove_plan_files(journal_path);
+    Ok(())
+}
+
+pub fn recover_grow_plan(
+    device: &mut dyn BlockDevice,
+    journal_path: &std::path::Path,
+) -> Result<bool> {
+    let (plan_path, chunk_path) = crate::grow_plan::plan_paths(journal_path);
+    if !plan_path.exists() {
+        return Ok(false);
+    }
+    let mut plan = crate::grow_plan::GrowPlan::load(&plan_path)?;
+    match plan.kind {
+        crate::grow_plan::PlanKind::Fat => {
+            let boot_sector = read_device_bytes(device, plan.partition_offset, 512)?;
+            let current = fs::fat::parse_boot_sector(&boot_sector)?;
+            let old_boot = fs::fat::parse_boot_sector(&plan.old_boot_sector)?;
+            if current.total_sectors() == plan.new_total_sectors
+                && current.fat_size_sectors() == plan.new_fat_size
+            {
+                crate::grow_plan::remove_plan_files(journal_path);
+                return Ok(true);
+            }
+            if current.total_sectors() != old_boot.total_sectors()
+                || current.fat_size_sectors() != plan.old_fat_size
+            {
+                return Err(Error::InvalidTable(
+                    "el sector de arranque FAT no coincide con el plan de extensión pendiente"
+                        .into(),
+                ));
+            }
+            crate::grow_plan::run_shift_copy(device, &mut plan, &plan_path, &chunk_path)?;
+            write_fat_extension_metadata(
+                device,
+                journal_path,
+                plan.partition_offset,
+                &plan.old_boot_sector,
+                plan.new_fat_size as u64,
+                plan.new_total_sectors,
+                plan.added_clusters,
+            )?;
+        }
+        crate::grow_plan::PlanKind::Exfat => {
+            recover_exfat_grow_plan_impl(device, journal_path, &mut plan, &plan_path, &chunk_path)?;
+        }
+    }
+    crate::grow_plan::remove_plan_files(journal_path);
+    Ok(true)
+}
 fn check_exfat_fat_clusters_free(
     device: &mut dyn BlockDevice,
     partition_offset_bytes: u64,
@@ -1646,13 +1770,15 @@ fn check_exfat_fat_clusters_free(
     }
     let bps = boot.bytes_per_sector() as u64;
     let fat_capacity_bytes = boot.fat_length as u64 * bps;
-    let start_byte = first_cluster as u64 * 4;
-    let end_byte = (last_cluster as u64 + 1) * 4;
-    if end_byte > fat_capacity_bytes {
-        return Err(Error::Unsupported(
-            "la FAT exFAT no tiene capacidad para los nuevos clusters".into(),
-        ));
+    let old_capacity_entries = fat_capacity_bytes / 4;
+    // Entries beyond the existing FAT capacity live in the extended, zeroed
+    // part of the FAT table and are free by construction.
+    if first_cluster as u64 >= old_capacity_entries {
+        return Ok(());
     }
+    let capped_last = (last_cluster as u64).min(old_capacity_entries - 1) as u32;
+    let start_byte = first_cluster as u64 * 4;
+    let end_byte = (capped_last as u64 + 1) * 4;
     let fat_start = partition_offset_bytes + boot.fat_offset as u64 * bps;
     let chunk_limit = 1024 * 1024u64;
     let mut position = start_byte;
@@ -1662,9 +1788,7 @@ fn check_exfat_fat_clusters_free(
         for (offset, entry) in bytes.as_chunks::<4>().0.iter().enumerate() {
             let value = u32::from_le_bytes(*entry);
             if value != 0 {
-                let cluster = first_cluster as u64
-                    + (position - start_byte) / 4
-                    + offset as u64;
+                let cluster = first_cluster as u64 + (position - start_byte) / 4 + offset as u64;
                 return Err(Error::Operation(format!(
                     "la entrada FAT del cluster {cluster} no está libre; no se puede ampliar el volumen"
                 )));
@@ -1673,33 +1797,6 @@ fn check_exfat_fat_clusters_free(
         position += chunk_len as u64;
     }
     Ok(())
-}
-
-fn exfat_bitmap_capacity_bytes(
-    device: &mut dyn BlockDevice,
-    partition_offset_bytes: u64,
-    boot: &fs::exfat::ExfatBootSector,
-    bitmap: &ExfatBitmap,
-) -> Result<u64> {
-    let mut cluster = bitmap.first_cluster;
-    let mut cluster_count = 0u64;
-    let mut visited = 0u32;
-    loop {
-        cluster_count += 1;
-        visited += 1;
-        if visited > boot.cluster_count {
-            return Err(Error::InvalidTable(
-                "exFAT allocation bitmap cluster chain loops".into(),
-            ));
-        }
-        match exfat_fat_next(device, partition_offset_bytes, boot, cluster)? {
-            Some(next) => cluster = next,
-            None => break,
-        }
-    }
-    cluster_count
-        .checked_mul(boot.cluster_size_bytes())
-        .ok_or_else(|| Error::Operation("exFAT bitmap capacity overflow".into()))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1780,12 +1877,529 @@ fn prepare_exfat_bitmap_clear_patches(
     Ok(())
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ExfatGrowGeometry {
+    new_total_sectors: u64,
+    new_cluster_count: u32,
+    new_fat_length: u32,
+    new_heap_offset: u32,
+}
+
+fn solve_exfat_grow_geometry(
+    boot: &fs::exfat::ExfatBootSector,
+    new_total_sectors: u64,
+) -> Result<ExfatGrowGeometry> {
+    let bps = boot.bytes_per_sector() as u64;
+    let spc = boot.sectors_per_cluster() as u64;
+    let num_fats = boot.number_of_fats as u64;
+    let fat_offset = boot.fat_offset as u64;
+    let old_fat_length = boot.fat_length as u64;
+    let old_heap_offset = boot.cluster_heap_offset as u64;
+    let old_cluster_count = boot.cluster_count;
+    if new_total_sectors <= old_heap_offset {
+        return Err(Error::Operation(
+            "el tamaño nuevo es demasiado pequeño para el volumen exFAT".into(),
+        ));
+    }
+
+    let mut new_fat_length = old_fat_length;
+    let mut new_heap_offset = old_heap_offset;
+    let mut new_cluster_count: Option<u32> = None;
+    for _ in 0..64 {
+        if new_total_sectors <= new_heap_offset {
+            return Err(Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el volumen exFAT".into(),
+            ));
+        }
+        let clusters = (new_total_sectors - new_heap_offset) / spc;
+        if clusters == 0 {
+            return Err(Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el volumen exFAT".into(),
+            ));
+        }
+        let clusters_u32 = u32::try_from(clusters)
+            .map_err(|_| Error::Operation("demasiados clusters para el volumen exFAT".into()))?;
+        let entries = clusters_u32 as u64 + 2;
+        let required = (entries * 4).div_ceil(bps).max(1);
+        if required <= new_fat_length {
+            new_cluster_count = Some(clusters_u32);
+            break;
+        }
+        new_fat_length = required;
+        let fat_end = fat_offset + num_fats * required;
+        if fat_end <= new_heap_offset {
+            // The existing gap between the FAT and the cluster heap is large
+            // enough; the heap stays in place.
+            continue;
+        }
+        let mut shifted = fat_end;
+        let rem = shifted % spc;
+        if rem != 0 {
+            shifted += spc - rem;
+        }
+        new_heap_offset = shifted;
+        if new_fat_length > u32::MAX as u64 || new_heap_offset > u32::MAX as u64 {
+            return Err(Error::Unsupported("geometría exFAT fuera de rango".into()));
+        }
+    }
+    let Some(new_cluster_count) = new_cluster_count else {
+        return Err(Error::Operation(
+            "no se pudo calcular la geometría exFAT para el nuevo tamaño".into(),
+        ));
+    };
+    if new_cluster_count < old_cluster_count {
+        return Err(Error::Operation(
+            "el crecimiento es demasiado pequeño para extender la FAT exFAT y conservar los clusters actuales"
+                .into(),
+        ));
+    }
+    let new_fat_length = u32::try_from(new_fat_length)
+        .map_err(|_| Error::Unsupported("tabla FAT exFAT fuera de rango".into()))?;
+    let new_heap_offset = u32::try_from(new_heap_offset)
+        .map_err(|_| Error::Unsupported("cluster heap exFAT fuera de rango".into()))?;
+    let fat_end = fat_offset + num_fats * new_fat_length as u64;
+    if fat_end > new_heap_offset as u64 {
+        return Err(Error::InvalidTable(
+            "la geometría exFAT calculada superpone la FAT y el cluster heap".into(),
+        ));
+    }
+    Ok(ExfatGrowGeometry {
+        new_total_sectors,
+        new_cluster_count,
+        new_fat_length,
+        new_heap_offset,
+    })
+}
+
+fn exfat_bitmap_chain_length(
+    device: &mut dyn BlockDevice,
+    partition_offset_bytes: u64,
+    boot: &fs::exfat::ExfatBootSector,
+    first_cluster: u32,
+) -> Result<u32> {
+    let mut cluster = first_cluster;
+    let mut count = 0u32;
+    loop {
+        count += 1;
+        if count > boot.cluster_count {
+            return Err(Error::InvalidTable(
+                "exFAT allocation bitmap cluster chain loops".into(),
+            ));
+        }
+        match exfat_fat_next(device, partition_offset_bytes, boot, cluster)? {
+            Some(next) => cluster = next,
+            None => break,
+        }
+    }
+    Ok(count)
+}
+
+fn journal_write_bytes(session: &mut WriteSession<'_>, abs_offset: u64, data: &[u8]) -> Result<()> {
+    for (index, chunk) in data.chunks(JOURNAL_PATCH_CHUNK).enumerate() {
+        let offset = abs_offset + (index * JOURNAL_PATCH_CHUNK) as u64;
+        patch_journal_bytes(session, offset, chunk.len(), |buffer| {
+            buffer.copy_from_slice(chunk);
+            Ok(())
+        })?;
+    }
+    Ok(())
+}
+
+fn write_exfat_grow_metadata(
+    device: &mut dyn BlockDevice,
+    journal_path: &std::path::Path,
+    partition_offset: u64,
+    old_boot_sector: &[u8; 512],
+    new_fat_length: u32,
+    new_heap_offset: u32,
+    new_total_sectors: u64,
+) -> Result<()> {
+    let old_boot = fs::exfat::parse_boot_sector(old_boot_sector)?;
+    let bps = old_boot.bytes_per_sector() as u64;
+    let cluster_size = old_boot.cluster_size_bytes();
+    let old_fat_length = old_boot.fat_length;
+    let old_heap_offset = old_boot.cluster_heap_offset;
+    let old_cluster_count = old_boot.cluster_count;
+    if new_fat_length < old_fat_length || new_heap_offset < old_heap_offset {
+        return Err(Error::InvalidTable(
+            "geometría exFAT de crecimiento inválida".into(),
+        ));
+    }
+    let mut new_boot = old_boot.clone();
+    new_boot.fat_length = new_fat_length;
+    new_boot.cluster_heap_offset = new_heap_offset;
+    new_boot.volume_length = new_total_sectors;
+    let new_cluster_count = new_boot
+        .cluster_count_for_volume_length(new_total_sectors)
+        .ok_or_else(|| Error::Operation("tamaño de volumen exFAT inválido".into()))?;
+    new_boot.cluster_count = new_cluster_count;
+    if new_cluster_count < old_cluster_count {
+        return Err(Error::Operation(
+            "el nuevo tamaño reduce la cantidad de clusters exFAT".into(),
+        ));
+    }
+    let required_fat_bytes = (new_cluster_count as u64 + 2) * 4;
+    if required_fat_bytes > new_fat_length as u64 * bps {
+        return Err(Error::InvalidTable(
+            "la FAT exFAT extendida no cubre la nueva cantidad de clusters".into(),
+        ));
+    }
+    if old_boot.fat_offset as u64 + old_boot.number_of_fats as u64 * new_fat_length as u64
+        > new_heap_offset as u64
+    {
+        return Err(Error::InvalidTable(
+            "la FAT exFAT extendida se superpone con el cluster heap".into(),
+        ));
+    }
+    let heap_end =
+        new_heap_offset as u64 + new_cluster_count as u64 * old_boot.sectors_per_cluster() as u64;
+    if heap_end > new_total_sectors {
+        return Err(Error::InvalidTable(
+            "el cluster heap exFAT excede el nuevo tamaño del volumen".into(),
+        ));
+    }
+
+    let region_len = 24 * bps as usize;
+    let region = read_device_bytes(device, partition_offset, region_len)?;
+    {
+        let bps_usize = bps as usize;
+        let (primary_region, backup_region) = region.split_at(12 * bps_usize);
+        fs::exfat::verify_boot_region_checksum(primary_region, bps_usize)?;
+        fs::exfat::verify_boot_region_checksum(backup_region, bps_usize)?;
+        let primary = fs::exfat::parse_boot_sector(&primary_region[..512])?;
+        let backup = fs::exfat::parse_boot_sector(&backup_region[..512]).map_err(|err| {
+            Error::Operation(format!(
+                "sector de arranque de respaldo exFAT inválido: {err}"
+            ))
+        })?;
+        if !fs::exfat::same_volume(&primary, &backup) {
+            return Err(Error::Operation(
+                "el sector de arranque de respaldo exFAT no coincide con el primario".into(),
+            ));
+        }
+        if primary.volume_length != old_boot.volume_length
+            || primary.fat_length != old_boot.fat_length
+            || primary.cluster_heap_offset != old_boot.cluster_heap_offset
+            || primary.cluster_count != old_boot.cluster_count
+            || primary.fat_offset != old_boot.fat_offset
+            || primary.volume_serial != old_boot.volume_serial
+        {
+            return Err(Error::Operation(
+                "el volumen exFAT cambió mientras se preparaba la operación".into(),
+            ));
+        }
+    }
+
+    let bitmap = find_exfat_primary_bitmap(device, partition_offset, &new_boot)?;
+    let mut chain = Vec::new();
+    {
+        let mut cluster = bitmap.first_cluster;
+        loop {
+            chain.push(cluster);
+            if chain.len() as u64 > old_cluster_count as u64 {
+                return Err(Error::InvalidTable(
+                    "exFAT allocation bitmap cluster chain loops".into(),
+                ));
+            }
+            match exfat_fat_next(device, partition_offset, &old_boot, cluster)? {
+                Some(next) => cluster = next,
+                None => break,
+            }
+        }
+    }
+    let old_chain_len = chain.len() as u64;
+    let old_capacity_bytes = old_chain_len.checked_mul(cluster_size).ok_or_else(|| {
+        Error::Operation("tamaño de la allocation bitmap exFAT desbordado".into())
+    })?;
+    let old_min_bytes = (old_cluster_count as u64).div_ceil(8);
+    if bitmap.data_length < old_min_bytes || bitmap.data_length > old_capacity_bytes {
+        return Err(Error::InvalidTable(
+            "el tamaño de la allocation bitmap exFAT no coincide con su cadena de clusters".into(),
+        ));
+    }
+    let new_bitmap_bytes = (new_cluster_count as u64)
+        .div_ceil(8)
+        .max(bitmap.data_length);
+    let needed_bitmap_clusters = new_bitmap_bytes.div_ceil(cluster_size);
+    let extra_clusters = needed_bitmap_clusters.saturating_sub(old_chain_len);
+    let first_extra_cluster = if extra_clusters > 0 {
+        if old_boot.number_of_fats != 1 {
+            return Err(Error::Unsupported(
+                "extender la allocation bitmap exFAT requiere una única FAT".into(),
+            ));
+        }
+        let added_clusters = new_cluster_count as u64 - old_cluster_count as u64;
+        if extra_clusters > added_clusters {
+            return Err(Error::Operation(
+                "el crecimiento es demasiado pequeño para extender la allocation bitmap exFAT"
+                    .into(),
+            ));
+        }
+        let value = new_cluster_count as u64 + 2 - extra_clusters;
+        if value < old_cluster_count as u64 + 2 || value > new_cluster_count as u64 + 1 {
+            return Err(Error::Operation(
+                "los clusters para extender la allocation bitmap exFAT están fuera de rango".into(),
+            ));
+        }
+        Some(value as u32)
+    } else {
+        None
+    };
+
+    let affected_start = old_cluster_count as u64 / 8;
+    let old_bit_mod = old_cluster_count as u64 % 8;
+    let old_first_byte = if old_bit_mod != 0 {
+        let cluster_index = (affected_start / cluster_size) as usize;
+        let cluster_number = chain[cluster_index];
+        let cluster_offset = exfat_cluster_abs_offset(partition_offset, &new_boot, cluster_number)?;
+        let byte_offset = affected_start - cluster_index as u64 * cluster_size;
+        read_device_bytes(device, cluster_offset + byte_offset, 1)?[0]
+    } else {
+        0
+    };
+
+    let mut session = WriteSession::begin(device, Some(journal_path.to_path_buf()))?;
+
+    if new_fat_length > old_fat_length {
+        if old_boot.number_of_fats != 1 {
+            return Err(Error::Unsupported(
+                "extender la FAT exFAT requiere una única FAT".into(),
+            ));
+        }
+        let fat_ext_start =
+            partition_offset + (old_boot.fat_offset as u64 + old_fat_length as u64) * bps;
+        let fat_ext_len = (new_fat_length as u64 - old_fat_length as u64) * bps;
+        journal_zero_range(&mut session, fat_ext_start, fat_ext_len)?;
+    }
+
+    let mut last_chain_cluster = *chain.last().unwrap();
+    let mut fat_links: Vec<(u32, u32)> = Vec::new();
+    if let Some(first_extra) = first_extra_cluster {
+        for index in 0..extra_clusters {
+            let next_cluster = first_extra + index as u32;
+            fat_links.push((last_chain_cluster, next_cluster));
+            last_chain_cluster = next_cluster;
+            chain.push(next_cluster);
+        }
+        fat_links.push((last_chain_cluster, 0xFFFF_FFFF));
+    }
+    let fat_start = partition_offset + old_boot.fat_offset as u64 * bps;
+    for (cluster, value) in fat_links {
+        let offset = fat_start + cluster as u64 * 4;
+        patch_journal_bytes(&mut session, offset, 4, |buffer| {
+            buffer.copy_from_slice(&value.to_le_bytes());
+            Ok(())
+        })?;
+    }
+
+    let ext_bits =
+        first_extra_cluster.map(|first_extra| (first_extra as u64 - 2, new_cluster_count as u64));
+    for (index, &cluster) in chain.iter().enumerate() {
+        let global_start = index as u64 * cluster_size;
+        let global_end = global_start + cluster_size;
+        let range_start = affected_start.max(global_start);
+        let range_end = new_bitmap_bytes.min(global_end);
+        if range_start >= range_end {
+            continue;
+        }
+        let cluster_offset = exfat_cluster_abs_offset(partition_offset, &new_boot, cluster)?;
+        let mut bytes = vec![0u8; (range_end - range_start) as usize];
+        if old_bit_mod != 0 && range_start == affected_start {
+            bytes[0] = old_first_byte & ((1u8 << old_bit_mod) - 1);
+        }
+        if let Some((ext_start, ext_end)) = ext_bits {
+            let byte_bit_start = range_start * 8;
+            let byte_bit_end = range_end * 8;
+            let lo = ext_start.max(byte_bit_start);
+            let hi = ext_end.min(byte_bit_end);
+            for bit in lo..hi {
+                let byte_index = (bit / 8 - range_start) as usize;
+                bytes[byte_index] |= 1u8 << (bit % 8);
+            }
+        }
+        let write_offset = cluster_offset + (range_start - global_start);
+        journal_write_bytes(&mut session, write_offset, &bytes)?;
+    }
+
+    if bitmap.data_length != new_bitmap_bytes {
+        patch_journal_bytes(&mut session, bitmap.entry_offset + 24, 8, |buffer| {
+            buffer.copy_from_slice(&new_bitmap_bytes.to_le_bytes());
+            Ok(())
+        })?;
+    }
+
+    patch_journal_bytes(&mut session, partition_offset, region_len, |region| {
+        let bps_usize = bps as usize;
+        let (primary_region, backup_region) = region.split_at_mut(12 * bps_usize);
+        fs::exfat::verify_boot_region_checksum(primary_region, bps_usize)?;
+        fs::exfat::verify_boot_region_checksum(backup_region, bps_usize)?;
+        let primary = fs::exfat::parse_boot_sector(&primary_region[..512])?;
+        let backup = fs::exfat::parse_boot_sector(&backup_region[..512]).map_err(|err| {
+            Error::Operation(format!(
+                "sector de arranque de respaldo exFAT inválido: {err}"
+            ))
+        })?;
+        if !fs::exfat::same_volume(&primary, &backup) {
+            return Err(Error::Operation(
+                "el sector de arranque de respaldo exFAT no coincide con el primario".into(),
+            ));
+        }
+        if primary.volume_length != old_boot.volume_length
+            || primary.fat_length != old_boot.fat_length
+            || primary.cluster_heap_offset != old_boot.cluster_heap_offset
+            || primary.cluster_count != old_boot.cluster_count
+            || primary.fat_offset != old_boot.fat_offset
+            || primary.volume_serial != old_boot.volume_serial
+        {
+            return Err(Error::Operation(
+                "el volumen exFAT cambió mientras se preparaba la operación".into(),
+            ));
+        }
+        for sector in [&mut primary_region[..512], &mut backup_region[..512]] {
+            fs::exfat::set_volume_length(sector, new_total_sectors)?;
+            fs::exfat::set_fat_length(sector, new_fat_length)?;
+            fs::exfat::set_cluster_heap_offset(sector, new_heap_offset)?;
+            fs::exfat::set_cluster_count(sector, new_cluster_count)?;
+        }
+        fs::exfat::write_boot_region_checksum(primary_region, bps_usize)?;
+        fs::exfat::write_boot_region_checksum(backup_region, bps_usize)?;
+        Ok(())
+    })?;
+    session.commit()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_exfat_volume(
+    device: &mut dyn BlockDevice,
+    journal_path: &std::path::Path,
+    partition_offset_bytes: u64,
+    boot_sector: &[u8],
+    boot: &fs::exfat::ExfatBootSector,
+    geometry: &ExfatGrowGeometry,
+) -> Result<()> {
+    if boot_sector.len() < 512 {
+        return Err(Error::InvalidTable("exFAT boot sector is too small".into()));
+    }
+    let mut old_boot_sector = [0u8; 512];
+    old_boot_sector.copy_from_slice(&boot_sector[..512]);
+    if geometry.new_heap_offset != boot.cluster_heap_offset {
+        let bps = boot.bytes_per_sector() as u64;
+        let dss = device.sector_size() as u64;
+        let old_data_offset = partition_offset_bytes
+            .checked_add(
+                (boot.cluster_heap_offset as u64)
+                    .checked_mul(bps)
+                    .ok_or_else(|| Error::Operation("offset del heap exFAT desbordado".into()))?,
+            )
+            .ok_or_else(|| Error::Operation("offset del heap exFAT desbordado".into()))?;
+        let new_data_offset = partition_offset_bytes
+            .checked_add(
+                (geometry.new_heap_offset as u64)
+                    .checked_mul(bps)
+                    .ok_or_else(|| Error::Operation("offset del heap exFAT desbordado".into()))?,
+            )
+            .ok_or_else(|| Error::Operation("offset del heap exFAT desbordado".into()))?;
+        let copy_bytes = (boot.cluster_count as u64)
+            .checked_mul(boot.sectors_per_cluster() as u64)
+            .and_then(|sectors| sectors.checked_mul(bps))
+            .ok_or_else(|| Error::Operation("tamaño del heap exFAT desbordado".into()))?;
+        let (plan_path, chunk_path) = crate::grow_plan::plan_paths(journal_path);
+        let _ = std::fs::remove_file(&chunk_path);
+        let chunk_size = ((4 * 1024 * 1024) / dss).max(1) * dss;
+        let mut plan = crate::grow_plan::GrowPlan::new_exfat(
+            partition_offset_bytes,
+            old_data_offset,
+            new_data_offset,
+            copy_bytes,
+            chunk_size,
+            boot.fat_length,
+            geometry.new_fat_length,
+            geometry.new_heap_offset,
+            geometry.new_total_sectors,
+            old_boot_sector,
+        )?;
+        plan.save_atomic(&plan_path)?;
+        crate::grow_plan::run_shift_copy(device, &mut plan, &plan_path, &chunk_path)?;
+        write_exfat_grow_metadata(
+            device,
+            journal_path,
+            partition_offset_bytes,
+            &plan.old_boot_sector,
+            geometry.new_fat_length,
+            geometry.new_heap_offset,
+            geometry.new_total_sectors,
+        )?;
+        crate::grow_plan::remove_plan_files(journal_path);
+    } else {
+        write_exfat_grow_metadata(
+            device,
+            journal_path,
+            partition_offset_bytes,
+            &old_boot_sector,
+            geometry.new_fat_length,
+            geometry.new_heap_offset,
+            geometry.new_total_sectors,
+        )?;
+    }
+    Ok(())
+}
+
+fn recover_exfat_grow_plan_impl(
+    device: &mut dyn BlockDevice,
+    journal_path: &std::path::Path,
+    plan: &mut crate::grow_plan::GrowPlan,
+    plan_path: &std::path::Path,
+    chunk_path: &std::path::Path,
+) -> Result<()> {
+    let old_boot = fs::exfat::parse_boot_sector(&plan.old_boot_sector)?;
+    let current_sector = read_device_bytes(device, plan.partition_offset, 512)?;
+    let current = fs::exfat::parse_boot_sector(&current_sector)?;
+    let mut target_boot = old_boot.clone();
+    target_boot.fat_length = plan.new_fat_size;
+    target_boot.cluster_heap_offset = plan.new_heap_offset;
+    target_boot.volume_length = plan.new_total_sectors;
+    let new_cluster_count = target_boot
+        .cluster_count_for_volume_length(plan.new_total_sectors)
+        .ok_or_else(|| Error::Operation("tamaño de volumen exFAT inválido".into()))?;
+    target_boot.cluster_count = new_cluster_count;
+    if current.volume_length == target_boot.volume_length
+        && current.fat_length == target_boot.fat_length
+        && current.cluster_heap_offset == target_boot.cluster_heap_offset
+        && current.cluster_count == target_boot.cluster_count
+    {
+        return Ok(());
+    }
+    if current.volume_length != old_boot.volume_length
+        || current.fat_length != old_boot.fat_length
+        || current.cluster_heap_offset != old_boot.cluster_heap_offset
+        || current.cluster_count != old_boot.cluster_count
+        || current.fat_offset != old_boot.fat_offset
+        || current.volume_serial != old_boot.volume_serial
+    {
+        return Err(Error::InvalidTable(
+            "el sector de arranque exFAT no coincide con el plan de crecimiento pendiente".into(),
+        ));
+    }
+    crate::grow_plan::run_shift_copy(device, plan, plan_path, chunk_path)?;
+    write_exfat_grow_metadata(
+        device,
+        journal_path,
+        plan.partition_offset,
+        &plan.old_boot_sector,
+        plan.new_fat_size,
+        plan.new_heap_offset,
+        plan.new_total_sectors,
+    )?;
+    Ok(())
+}
+
 fn grow_exfat_partition(
     disk_index: u32,
     partition_number: u32,
     partition_offset_bytes: u64,
     old_size_bytes: u64,
     new_size_bytes: u64,
+    boot_sector: &[u8],
     boot: &fs::exfat::ExfatBootSector,
 ) -> Result<()> {
     let bps = boot.bytes_per_sector() as u64;
@@ -1800,34 +2414,45 @@ fn grow_exfat_partition(
             "el tamaño nuevo debe ser mayor que el volumen actual".into(),
         ));
     }
-    let new_cluster_count = boot
-        .cluster_count_for_volume_length(new_total_sectors)
-        .ok_or_else(|| Error::Operation("tamaño de volumen exFAT inválido".into()))?;
-    if new_cluster_count < boot.cluster_count {
-        return Err(Error::Operation(
-            "el tamaño nuevo reduciría la cantidad de clusters".into(),
-        ));
-    }
-    let fat_capacity_entries = boot.fat_length as u64 * bps / 4;
-    if new_cluster_count as u64 + 2 > fat_capacity_entries {
-        return Err(Error::Unsupported(format!(
-            "la FAT exFAT existente no tiene capacidad para {} clusters (capacidad {}); ampliar más allá de ese límite requiere extender la FAT y no está soportado",
-            new_cluster_count,
-            fat_capacity_entries.saturating_sub(2)
-        )));
-    }
+    let geometry = solve_exfat_grow_geometry(boot, new_total_sectors)?;
+    let new_cluster_count = geometry.new_cluster_count;
+    let cluster_size = boot.cluster_size_bytes();
     let new_bitmap_bytes = (new_cluster_count as u64).div_ceil(8);
 
-    let bitmap = {
+    let (bitmap, extra_bitmap_clusters) = {
         let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
         let bitmap = find_exfat_primary_bitmap(&mut reader, partition_offset_bytes, boot)?;
-        let capacity_bytes =
-            exfat_bitmap_capacity_bytes(&mut reader, partition_offset_bytes, boot, &bitmap)?;
-        if new_bitmap_bytes > capacity_bytes {
-            return Err(Error::Unsupported(
-                "la allocation bitmap existente no tiene espacio para más clusters; ampliar más allá de ese límite requiere extender la allocation bitmap y no está soportado"
+        let chain_len = exfat_bitmap_chain_length(
+            &mut reader,
+            partition_offset_bytes,
+            boot,
+            bitmap.first_cluster,
+        )? as u64;
+        let existing_capacity = chain_len.checked_mul(cluster_size).ok_or_else(|| {
+            Error::Operation("tamaño de la allocation bitmap exFAT desbordado".into())
+        })?;
+        if bitmap.data_length > existing_capacity {
+            return Err(Error::InvalidTable(
+                "el tamaño de la allocation bitmap exFAT no coincide con su cadena de clusters"
                     .into(),
             ));
+        }
+        let required_bitmap_bytes = new_bitmap_bytes.max(bitmap.data_length);
+        let needed_clusters = required_bitmap_bytes.div_ceil(cluster_size);
+        let extra = needed_clusters.saturating_sub(chain_len);
+        if extra > 0 {
+            if boot.number_of_fats != 1 {
+                return Err(Error::Unsupported(
+                    "extender la allocation bitmap exFAT requiere una única FAT".into(),
+                ));
+            }
+            let added_clusters = new_cluster_count as u64 - boot.cluster_count as u64;
+            if extra > added_clusters {
+                return Err(Error::Operation(
+                    "el crecimiento es demasiado pequeño para extender la allocation bitmap exFAT"
+                        .into(),
+                ));
+            }
         }
         if new_cluster_count > boot.cluster_count {
             check_exfat_fat_clusters_free(
@@ -1838,8 +2463,25 @@ fn grow_exfat_partition(
                 new_cluster_count + 1,
             )?;
         }
-        bitmap
+        (bitmap, extra)
     };
+
+    let fat_extends = geometry.new_fat_length > boot.fat_length
+        || geometry.new_heap_offset != boot.cluster_heap_offset;
+    let needs_extension = fat_extends || extra_bitmap_clusters > 0;
+    if needs_extension {
+        if boot.number_of_fats != 1 {
+            return Err(Error::Unsupported(
+                "extender la FAT o la allocation bitmap exFAT requiere una única FAT".into(),
+            ));
+        }
+        if fat_extends && new_cluster_count <= boot.cluster_count {
+            return Err(Error::Operation(
+                "el crecimiento es demasiado pequeño para extender la FAT exFAT y conservar los clusters actuales"
+                    .into(),
+            ));
+        }
+    }
 
     let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes)
         .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
@@ -1854,6 +2496,18 @@ fn grow_exfat_partition(
         let mut device = PhysicalDiskDevice::open(disk_index)?;
         let journal_path = default_journal_path(disk_index);
         recover_journal(&mut device, &journal_path)?;
+        recover_move_plan(&mut device, &journal_path)?;
+        recover_grow_plan(&mut device, &journal_path)?;
+        if needs_extension {
+            return extend_exfat_volume(
+                &mut device,
+                &journal_path,
+                partition_offset_bytes,
+                boot_sector,
+                boot,
+                &geometry,
+            );
+        }
         let mut originals: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
 
@@ -1935,6 +2589,13 @@ fn grow_exfat_partition(
     })();
 
     if let Err(err) = metadata_result {
+        let journal_path = default_journal_path(disk_index);
+        let (plan_path, _) = crate::grow_plan::plan_paths(&journal_path);
+        if plan_path.exists() {
+            return Err(Error::Operation(format!(
+                "{err}; quedó un plan de crecimiento pendiente que se reanudará en la próxima recuperación del disco"
+            )));
+        }
         let rollback = grow_partition_live(
             disk_index,
             partition_number,
@@ -1969,7 +2630,8 @@ pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
             let mut device = PhysicalDiskDevice::open(disk_index)?;
             let records = recover_journal(&mut device, &path)?;
             let moved = recover_move_plan(&mut device, &path)?;
-            Ok(records + usize::from(moved))
+            let grew = recover_grow_plan(&mut device, &path)?;
+            Ok(records + usize::from(moved) + usize::from(grew))
         })();
         match outcome {
             Ok(restored_records) => results.push(JournalRecovery {
@@ -1991,15 +2653,17 @@ pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
 pub fn recover_disk_journal(disk_index: u32) -> Result<usize> {
     let path = default_journal_path(disk_index);
     let (move_path, _) = crate::move_plan::move_paths(&path);
-    if !path.exists() && !move_path.exists() {
+    let (grow_path, _) = crate::grow_plan::plan_paths(&path);
+    if !path.exists() && !move_path.exists() && !grow_path.exists() {
         return Ok(0);
     }
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     let restored = recover_journal(&mut device, &path)?;
     let moved = recover_move_plan(&mut device, &path)?;
+    let grew = recover_grow_plan(&mut device, &path)?;
     device.release_volume_locks();
     let _ = device.update_properties();
-    Ok(restored + usize::from(moved))
+    Ok(restored + usize::from(moved) + usize::from(grew))
 }
 /// Edits partition metadata (GPT name/type/attributes or MBR type/active flag)
 /// on a physical disk.
@@ -2074,20 +2738,12 @@ pub fn format_partition_filesystem_with_options(
         }
     }
 
-    match crate::fs::format::format_volume(
-        &volume.path,
-        fs_name,
-        label,
-        quick,
-        0,
-        force_dismount,
-    ) {
+    match crate::fs::format::format_volume(&volume.path, fs_name, label, quick, 0, force_dismount) {
         Ok(()) => Ok(closed_apps),
         Err(err) => {
             let mut message = err.to_string();
             if message.contains("bloquear")
-                && let Ok(holders) =
-                    crate::fs::handles::list_volume_handle_holders(&volume.path)
+                && let Ok(holders) = crate::fs::handles::list_volume_handle_holders(&volume.path)
                 && !holders.is_empty()
             {
                 message.push_str(&format!(
@@ -2098,7 +2754,8 @@ pub fn format_partition_filesystem_with_options(
             Err(Error::Operation(message))
         }
     }
-}fn find_volume_for_partition(disk_index: u32, partition_number: u32) -> Result<VolumeInfo> {
+}
+fn find_volume_for_partition(disk_index: u32, partition_number: u32) -> Result<VolumeInfo> {
     let partition_offset = {
         let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
         let sector_size = reader.sector_size();
@@ -2107,9 +2764,7 @@ pub fn format_partition_filesystem_with_options(
             .partitions(sector_size)
             .into_iter()
             .find(|partition| partition.number == partition_number)
-            .ok_or_else(|| {
-                Error::Operation(format!("la partición {partition_number} no existe"))
-            })?
+            .ok_or_else(|| Error::Operation(format!("la partición {partition_number} no existe")))?
             .offset_bytes
     };
     for attempt in 0..10 {
@@ -2150,4 +2805,438 @@ pub fn set_partition_drive_letter(
     let _ = recover_disk_journal(disk_index)?;
     let volume = find_volume_for_partition(disk_index, partition_number)?;
     crate::fs::volume::set_drive_letter(&volume.path, letter)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::block::ImageDevice;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+
+    fn temp_path(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join("partwin-service-tests");
+        std::fs::create_dir_all(&dir).unwrap();
+        dir.join(format!(
+            "{name}-{}-{}.tmp",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    fn synthetic_exfat_boot(
+        volume_length: u64,
+        fat_length: u32,
+        heap_offset: u32,
+        cluster_count: u32,
+    ) -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        sector[3..11].copy_from_slice(b"EXFAT   ");
+        sector[0x48..0x50].copy_from_slice(&volume_length.to_le_bytes());
+        sector[0x50..0x54].copy_from_slice(&24u32.to_le_bytes());
+        sector[0x54..0x58].copy_from_slice(&fat_length.to_le_bytes());
+        sector[0x58..0x5C].copy_from_slice(&heap_offset.to_le_bytes());
+        sector[0x5C..0x60].copy_from_slice(&cluster_count.to_le_bytes());
+        sector[0x60..0x64].copy_from_slice(&2u32.to_le_bytes());
+        sector[0x64..0x68].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        sector[0x6C] = 9;
+        sector[0x6D] = 0;
+        sector[0x6E] = 1;
+        sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sector
+    }
+
+    fn synthetic_exfat_region(boot: &[u8; 512]) -> Vec<u8> {
+        let mut region = vec![0u8; 12 * 512];
+        region[..512].copy_from_slice(boot);
+        fs::exfat::write_boot_region_checksum(&mut region, 512).unwrap();
+        region
+    }
+
+    fn exfat_pattern(cluster: u32, index: usize) -> u8 {
+        ((cluster as usize * 31 + index * 17 + 7) % 251) as u8
+    }
+
+    struct ExfatFixture {
+        image_path: std::path::PathBuf,
+        journal_path: std::path::PathBuf,
+        old_boot_bytes: [u8; 512],
+        geometry: ExfatGrowGeometry,
+        data: Vec<u8>,
+        old_clusters: u32,
+        old_fat_length: u32,
+        old_heap_offset: u32,
+    }
+
+    fn create_exfat_fixture(name: &str) -> (ImageDevice, ExfatFixture) {
+        let bps = 512u64;
+        let old_clusters = 4100u32;
+        let old_fat_length = 33u32;
+        let fat_offset = 24u64;
+        let old_heap_offset = 57u32;
+        let old_volume_length = old_heap_offset as u64 + old_clusters as u64;
+        let old_boot_bytes = synthetic_exfat_boot(
+            old_volume_length,
+            old_fat_length,
+            old_heap_offset,
+            old_clusters,
+        );
+        let old_boot = fs::exfat::parse_boot_sector(&old_boot_bytes).unwrap();
+        let geometry = solve_exfat_grow_geometry(&old_boot, 8389).unwrap();
+        let image_path = temp_path(&format!("{name}.img"));
+        let journal_path = temp_path(&format!("{name}.journal"));
+        let mut device = ImageDevice::create(&image_path, 8 * 1024 * 1024, 512).unwrap();
+
+        let region = synthetic_exfat_region(&old_boot_bytes);
+        device.write_at(0, &region).unwrap();
+        device.write_at(12 * bps, &region).unwrap();
+        let mut fat = vec![0u8; old_fat_length as usize * bps as usize];
+        fat[0..4].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
+        fat[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        for (cluster, value) in [(2u32, 0xFFFF_FFFFu32), (3, 4), (4, 0xFFFF_FFFF)] {
+            let offset = cluster as usize * 4;
+            fat[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        device.write_at(fat_offset * bps, &fat).unwrap();
+
+        let heap_offset = old_heap_offset as u64 * bps;
+        let mut root = vec![0u8; bps as usize];
+        root[0] = 0x81;
+        root[20..24].copy_from_slice(&3u32.to_le_bytes());
+        root[24..32].copy_from_slice(&513u64.to_le_bytes());
+        device.write_at(heap_offset, &root).unwrap();
+        let mut bitmap_first = vec![0u8; bps as usize];
+        bitmap_first[0] = 0x07;
+        device.write_at(heap_offset + bps, &bitmap_first).unwrap();
+        device
+            .write_at(heap_offset + 2 * bps, &vec![0u8; bps as usize])
+            .unwrap();
+        let mut data = vec![0u8; (old_clusters as usize - 3) * bps as usize];
+        for (cluster_index, cluster) in (5u32..=old_clusters + 1).enumerate() {
+            for index in 0..bps as usize {
+                data[cluster_index * bps as usize + index] = exfat_pattern(cluster, index);
+            }
+        }
+        device.write_at(heap_offset + 3 * bps, &data).unwrap();
+        (
+            device,
+            ExfatFixture {
+                image_path,
+                journal_path,
+                old_boot_bytes,
+                geometry,
+                data,
+                old_clusters,
+                old_fat_length,
+                old_heap_offset,
+            },
+        )
+    }
+
+    #[test]
+    fn recovers_exfat_grow_plan_after_partial_copy() {
+        let (mut device, fixture) = create_exfat_fixture("exfat-recover");
+        let bps = 512u64;
+        let chunk_size = 512 * 512u64;
+        let mut plan = crate::grow_plan::GrowPlan::new_exfat(
+            0,
+            fixture.old_heap_offset as u64 * bps,
+            fixture.geometry.new_heap_offset as u64 * bps,
+            fixture.old_clusters as u64 * bps,
+            chunk_size,
+            fixture.old_fat_length,
+            fixture.geometry.new_fat_length,
+            fixture.geometry.new_heap_offset,
+            fixture.geometry.new_total_sectors,
+            fixture.old_boot_bytes,
+        )
+        .unwrap();
+        let (plan_path, _) = crate::grow_plan::plan_paths(&fixture.journal_path);
+        let copied_chunks = 4u64;
+        for index in 0..copied_chunks {
+            let end = plan.copy_bytes - index * plan.chunk_size;
+            let start = end.saturating_sub(plan.chunk_size);
+            let len = end - start;
+            let mut buffer = vec![0u8; len as usize];
+            device
+                .read_at(plan.old_data_offset + start, &mut buffer)
+                .unwrap();
+            device
+                .write_at(plan.new_data_offset + start, &buffer)
+                .unwrap();
+        }
+        plan.next_chunk = copied_chunks;
+        plan.save_atomic(&plan_path).unwrap();
+        drop(device);
+
+        let mut device = ImageDevice::open(&fixture.image_path, 512).unwrap();
+        assert!(recover_grow_plan(&mut device, &fixture.journal_path).unwrap());
+        assert!(!plan_path.exists());
+        assert!(!fixture.journal_path.exists());
+
+        let mut boot_bytes = vec![0u8; 512];
+        device.read_at(0, &mut boot_bytes).unwrap();
+        let boot = fs::exfat::parse_boot_sector(&boot_bytes).unwrap();
+        assert_eq!(boot.volume_length, fixture.geometry.new_total_sectors);
+        assert_eq!(boot.fat_length, fixture.geometry.new_fat_length);
+        assert_eq!(boot.cluster_heap_offset, fixture.geometry.new_heap_offset);
+        assert_eq!(boot.cluster_count, fixture.geometry.new_cluster_count);
+
+        let new_heap = fixture.geometry.new_heap_offset as u64 * bps;
+        let mut root = vec![0u8; bps as usize];
+        device.read_at(new_heap, &mut root).unwrap();
+        assert_eq!(u64::from_le_bytes(root[24..32].try_into().unwrap()), 1038);
+        let mut bitmap_extra = vec![0u8; bps as usize];
+        device
+            .read_at(new_heap + (8300 - 2) * bps, &mut bitmap_extra)
+            .unwrap();
+        assert_eq!(bitmap_extra[13], 0x04);
+        let mut new_data = vec![0u8; fixture.data.len()];
+        device.read_at(new_heap + 3 * bps, &mut new_data).unwrap();
+        assert_eq!(new_data, fixture.data);
+
+        drop(device);
+        let _ = std::fs::remove_file(&fixture.journal_path);
+        let _ = std::fs::remove_file(&fixture.image_path);
+    }
+
+    #[test]
+    fn exfat_grow_extends_fat_and_bitmap_and_shifts_heap() {
+        let image_path = temp_path("exfat-grow.img");
+        let journal_path = temp_path("exfat-grow.journal");
+        let image_size = 8 * 1024 * 1024u64;
+        let bps = 512u64;
+        let old_clusters = 4100u32;
+        let old_fat_length = 33u32;
+        let fat_offset = 24u64;
+        let old_heap_offset = 57u32;
+        let old_volume_length = old_heap_offset as u64 + old_clusters as u64;
+        let old_boot_bytes = synthetic_exfat_boot(
+            old_volume_length,
+            old_fat_length,
+            old_heap_offset,
+            old_clusters,
+        );
+        let old_boot = fs::exfat::parse_boot_sector(&old_boot_bytes).unwrap();
+        let mut device = ImageDevice::create(&image_path, image_size, 512).unwrap();
+
+        let region = synthetic_exfat_region(&old_boot_bytes);
+        device.write_at(0, &region).unwrap();
+        device.write_at(12 * bps, &region).unwrap();
+
+        let mut fat = vec![0u8; old_fat_length as usize * bps as usize];
+        fat[0..4].copy_from_slice(&0xFFFF_FFF8u32.to_le_bytes());
+        fat[4..8].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        for (cluster, value) in [(2u32, 0xFFFF_FFFFu32), (3, 4), (4, 0xFFFF_FFFF)] {
+            let offset = cluster as usize * 4;
+            fat[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+        }
+        device.write_at(fat_offset * bps, &fat).unwrap();
+
+        let heap_offset = old_heap_offset as u64 * bps;
+        let mut root = vec![0u8; bps as usize];
+        root[0] = 0x81;
+        root[20..24].copy_from_slice(&3u32.to_le_bytes());
+        root[24..32].copy_from_slice(&513u64.to_le_bytes());
+        device.write_at(heap_offset, &root).unwrap();
+
+        let mut bitmap_first = vec![0u8; bps as usize];
+        bitmap_first[0] = 0x07;
+        device.write_at(heap_offset + bps, &bitmap_first).unwrap();
+        device
+            .write_at(heap_offset + 2 * bps, &vec![0u8; bps as usize])
+            .unwrap();
+
+        let mut data = vec![0u8; (old_clusters as usize - 3) * bps as usize];
+        for (cluster_index, cluster) in (5u32..=old_clusters + 1).enumerate() {
+            for index in 0..bps as usize {
+                data[cluster_index * bps as usize + index] = exfat_pattern(cluster, index);
+            }
+        }
+        device.write_at(heap_offset + 3 * bps, &data).unwrap();
+
+        let new_total_sectors = 8389u64;
+        let geometry = solve_exfat_grow_geometry(&old_boot, new_total_sectors).unwrap();
+        assert_eq!(geometry.new_cluster_count, 8299);
+        assert_eq!(geometry.new_fat_length, 66);
+        assert_eq!(geometry.new_heap_offset, 90);
+
+        extend_exfat_volume(
+            &mut device,
+            &journal_path,
+            0,
+            &old_boot_bytes,
+            &old_boot,
+            &geometry,
+        )
+        .unwrap();
+        let (plan_path, _) = crate::grow_plan::plan_paths(&journal_path);
+        assert!(!plan_path.exists());
+        assert!(!journal_path.exists());
+
+        let mut new_region = vec![0u8; 24 * 512];
+        device.read_at(0, &mut new_region).unwrap();
+        let bps_usize = 512;
+        let (primary_region, backup_region) = new_region.split_at(12 * bps_usize);
+        fs::exfat::verify_boot_region_checksum(primary_region, bps_usize).unwrap();
+        fs::exfat::verify_boot_region_checksum(backup_region, bps_usize).unwrap();
+        let primary = fs::exfat::parse_boot_sector(primary_region).unwrap();
+        let backup = fs::exfat::parse_boot_sector(backup_region).unwrap();
+        assert!(fs::exfat::same_volume(&primary, &backup));
+        assert_eq!(primary.volume_length, new_total_sectors);
+        assert_eq!(primary.fat_length, geometry.new_fat_length);
+        assert_eq!(primary.cluster_heap_offset, geometry.new_heap_offset);
+        assert_eq!(primary.cluster_count, geometry.new_cluster_count);
+        assert_eq!(backup.volume_length, new_total_sectors);
+
+        let new_heap = geometry.new_heap_offset as u64 * bps;
+        let mut new_root = vec![0u8; bps as usize];
+        device.read_at(new_heap, &mut new_root).unwrap();
+        assert_eq!(new_root[0], 0x81);
+        assert_eq!(u32::from_le_bytes(new_root[20..24].try_into().unwrap()), 3);
+        assert_eq!(
+            u64::from_le_bytes(new_root[24..32].try_into().unwrap()),
+            1038
+        );
+
+        let mut bitmap_cluster3 = vec![0u8; bps as usize];
+        device
+            .read_at(new_heap + bps, &mut bitmap_cluster3)
+            .unwrap();
+        assert_eq!(bitmap_cluster3[0], 0x07);
+        assert!(bitmap_cluster3[1..].iter().all(|&byte| byte == 0));
+
+        let mut bitmap_cluster4 = vec![0u8; bps as usize];
+        device
+            .read_at(new_heap + 2 * bps, &mut bitmap_cluster4)
+            .unwrap();
+        assert!(bitmap_cluster4.iter().all(|&byte| byte == 0));
+
+        let mut bitmap_extra = vec![0u8; bps as usize];
+        device
+            .read_at(new_heap + (8300 - 2) * bps, &mut bitmap_extra)
+            .unwrap();
+        assert_eq!(bitmap_extra[13], 0x04);
+        assert!(bitmap_extra[..13].iter().all(|&byte| byte == 0));
+        assert!(bitmap_extra[14..].iter().all(|&byte| byte == 0));
+
+        let mut new_fat = vec![0u8; geometry.new_fat_length as usize * bps as usize];
+        device.read_at(fat_offset * bps, &mut new_fat).unwrap();
+        let fat_value = |cluster: u32| -> u32 {
+            let offset = cluster as usize * 4;
+            u32::from_le_bytes(new_fat[offset..offset + 4].try_into().unwrap())
+        };
+        assert_eq!(fat_value(2), 0xFFFF_FFFF);
+        assert_eq!(fat_value(3), 4);
+        assert_eq!(fat_value(4), 8300);
+        assert_eq!(fat_value(8300), 0xFFFF_FFFF);
+        assert_eq!(fat_value(8301), 0);
+
+        let mut new_data = vec![0u8; data.len()];
+        device.read_at(new_heap + 3 * bps, &mut new_data).unwrap();
+        assert_eq!(new_data, data);
+
+        drop(device);
+        let _ = std::fs::remove_file(&journal_path);
+        let _ = std::fs::remove_file(&image_path);
+    }
+
+    fn synthetic_fat16_boot(total_sectors: u16, fat_size: u16) -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+        sector[3..11].copy_from_slice(b"MSDOS5.0");
+        sector[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        sector[0x0D] = 1;
+        sector[0x0E..0x10].copy_from_slice(&1u16.to_le_bytes());
+        sector[0x10] = 2;
+        sector[0x11..0x13].copy_from_slice(&512u16.to_le_bytes());
+        sector[0x13..0x15].copy_from_slice(&total_sectors.to_le_bytes());
+        sector[0x15] = 0xF8;
+        sector[0x16..0x18].copy_from_slice(&fat_size.to_le_bytes());
+        sector[0x27..0x2B].copy_from_slice(&0x89AB_CDEFu32.to_le_bytes());
+        sector[0x36..0x3E].copy_from_slice(b"FAT16   ");
+        sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sector
+    }
+
+    #[test]
+    fn fat16_grow_shifts_root_directory_and_extends_both_fats() {
+        let image_path = temp_path("fat16-grow.img");
+        let journal_path = temp_path("fat16-grow.journal");
+        let image_size = 8 * 1024 * 1024u64;
+        let bps = 512u64;
+        let old_fat_size = 16u64;
+        let new_fat_size = 24u64;
+        let old_cluster_count = 4085u32;
+        let new_cluster_count = 6000u32;
+        let root_dir_sectors = 32u64;
+        let new_total_sectors = 6081u64;
+        let boot_bytes = synthetic_fat16_boot(4150, old_fat_size as u16);
+        let boot = fs::fat::parse_boot_sector(&boot_bytes).unwrap();
+        assert_eq!(boot.cluster_count(), Some(old_cluster_count));
+        assert_eq!(boot.fat_type, fs::fat::FatType::Fat16);
+
+        let mut device = ImageDevice::create(&image_path, image_size, 512).unwrap();
+        device.write_at(0, &boot_bytes).unwrap();
+        let fat_bytes = old_fat_size as usize * bps as usize;
+        let fat_pattern: Vec<u8> = (0..fat_bytes)
+            .map(|index| ((index * 7 + 3) % 251) as u8)
+            .collect();
+        device.write_at(bps, &fat_pattern).unwrap();
+        device
+            .write_at((1 + old_fat_size) * bps, &vec![0u8; fat_bytes])
+            .unwrap();
+        let old_region_start = 1 + 2 * old_fat_size;
+        let copy_sectors = root_dir_sectors + old_cluster_count as u64;
+        let region: Vec<u8> = (0..copy_sectors as usize * bps as usize)
+            .map(|index| ((index * 13 + 5) % 253) as u8)
+            .collect();
+        device.write_at(old_region_start * bps, &region).unwrap();
+
+        extend_fat_tables_and_shift_data(
+            &mut device,
+            &journal_path,
+            0,
+            &boot_bytes,
+            &boot,
+            old_cluster_count,
+            old_fat_size,
+            new_fat_size,
+            new_total_sectors,
+            new_cluster_count - old_cluster_count,
+        )
+        .unwrap();
+        let (plan_path, _) = crate::grow_plan::plan_paths(&journal_path);
+        assert!(!plan_path.exists());
+        assert!(!journal_path.exists());
+
+        let mut new_boot_bytes = vec![0u8; 512];
+        device.read_at(0, &mut new_boot_bytes).unwrap();
+        let new_boot = fs::fat::parse_boot_sector(&new_boot_bytes).unwrap();
+        assert_eq!(new_boot.total_sectors(), new_total_sectors);
+        assert_eq!(new_boot.fat_size_sectors(), new_fat_size as u32);
+        assert_eq!(new_boot.cluster_count(), Some(new_cluster_count));
+
+        let mut new_fat1 = vec![0u8; new_fat_size as usize * bps as usize];
+        device.read_at(bps, &mut new_fat1).unwrap();
+        assert_eq!(&new_fat1[..fat_bytes], &fat_pattern[..]);
+        assert!(new_fat1[fat_bytes..].iter().all(|&byte| byte == 0));
+        let new_fat2_offset = (1 + new_fat_size) * bps;
+        let mut new_fat2 = vec![0u8; new_fat_size as usize * bps as usize];
+        device.read_at(new_fat2_offset, &mut new_fat2).unwrap();
+        assert_eq!(new_fat2, new_fat1);
+
+        let new_region_start = 1 + 2 * new_fat_size;
+        let mut new_region = vec![0u8; region.len()];
+        device
+            .read_at(new_region_start * bps, &mut new_region)
+            .unwrap();
+        assert_eq!(new_region, region);
+
+        drop(device);
+        let _ = std::fs::remove_file(&journal_path);
+        let _ = std::fs::remove_file(&image_path);
+    }
 }
