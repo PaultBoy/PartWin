@@ -363,10 +363,20 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
 
     let mut paths: BTreeSet<String> = BTreeSet::new();
     let started = std::time::Instant::now();
-    let deadline = started + std::time::Duration::from_secs(5);
+    let deadline = started + std::time::Duration::from_secs(3);
     let mut workers_done = 0usize;
+    let mut last_worker_grace: Option<std::time::Instant> = None;
     while workers_done < worker_count {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        let mut remaining = deadline.saturating_duration_since(now);
+        // All candidates have been fetched once all but one worker finished;
+        // a single worker blocked on an unrelated handle must not delay the
+        // scan for the full timeout.
+        if workers_done + 1 >= worker_count {
+            let grace_end = *last_worker_grace.get_or_insert(now)
+                + std::time::Duration::from_millis(500);
+            remaining = remaining.min(grace_end.saturating_duration_since(now));
+        }
         if remaining.is_zero() {
             debug_log("enumerate_open_files: worker deadline exceeded");
             break;

@@ -30,6 +30,7 @@ struct CallbackState {
     success: bool,
     error: Option<String>,
     last_packet: u32,
+    lock_failure: bool,
 }
 
 static STATE: Mutex<CallbackState> = Mutex::new(CallbackState {
@@ -37,6 +38,7 @@ static STATE: Mutex<CallbackState> = Mutex::new(CallbackState {
     success: false,
     error: None,
     last_packet: 0,
+    lock_failure: false,
 });
 
 unsafe extern "system" fn format_callback(
@@ -59,7 +61,10 @@ unsafe extern "system" fn format_callback(
             5 => state.error = Some("medio incompatible".into()),
             6 => state.error = Some("acceso denegado".into()),
             7 => state.error = Some("medio protegido contra escritura".into()),
-            8 => state.error = Some("no se pudo bloquear el volumen".into()),
+            8 => {
+                state.error = Some("no se pudo bloquear el volumen".into());
+                state.lock_failure = true;
+            }
             9 => state.error = Some("no se puede hacer formateo rápido".into()),
             10 => state.error = Some("error de E/S".into()),
             12 => state.error = Some("etiqueta inválida".into()),
@@ -104,7 +109,11 @@ pub fn format_volume(
     let mut last_error: Option<String> = None;
     let mut force_attempted = false;
     let mut force_error: Option<String> = None;
-    for attempt in 0..8 {
+    // Transient holders (indexers, antivirus filters, mount settle) can keep a
+    // volume locked for a few seconds after the obvious applications close, so
+    // retry lock failures with backoff instead of failing on the first try.
+    const MAX_ATTEMPTS: u32 = 24;
+    for attempt in 0..MAX_ATTEMPTS {
         {
             let mut state = STATE
                 .lock()
@@ -141,10 +150,10 @@ pub fn format_volume(
             .error
             .clone()
             .unwrap_or_else(|| "error desconocido de FormatEx".into());
-        let lock_failure = state.last_packet == 8;
+        let lock_failure = state.lock_failure;
         drop(state);
         last_error = Some(message);
-        if lock_failure && attempt < 7 {
+        if lock_failure && attempt + 1 < MAX_ATTEMPTS {
             if force_dismount && !force_attempted {
                 force_attempted = true;
                 if let Err(err) = force_dismount_volume(volume_path) {
@@ -153,10 +162,10 @@ pub fn format_volume(
                 std::thread::sleep(std::time::Duration::from_millis(300));
                 continue;
             }
-            if attempt == 2 {
+            if attempt % 4 == 1 {
                 let _ = try_dismount_volume(volume_path);
             }
-            std::thread::sleep(std::time::Duration::from_millis(400));
+            std::thread::sleep(std::time::Duration::from_millis(500));
             continue;
         }
         break;
