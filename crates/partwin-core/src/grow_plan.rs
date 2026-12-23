@@ -333,7 +333,11 @@ fn store_staged_chunk(path: &Path, chunk_index: u64, payload: &[u8]) -> Result<(
     write_file_atomic(path, &bytes)
 }
 
-fn read_device_range(device: &mut dyn BlockDevice, offset: u64, len: usize) -> Result<Vec<u8>> {
+pub(crate) fn read_device_range(
+    device: &mut dyn BlockDevice,
+    offset: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
     let dss = device.sector_size() as u64;
     if offset.is_multiple_of(dss) && len.is_multiple_of(dss as usize) {
         let mut data = vec![0u8; len];
@@ -348,7 +352,11 @@ fn read_device_range(device: &mut dyn BlockDevice, offset: u64, len: usize) -> R
     Ok(buffer[within..within + len].to_vec())
 }
 
-fn write_device_range(device: &mut dyn BlockDevice, offset: u64, data: &[u8]) -> Result<()> {
+pub(crate) fn write_device_range(
+    device: &mut dyn BlockDevice,
+    offset: u64,
+    data: &[u8],
+) -> Result<()> {
     let dss = device.sector_size() as u64;
     if offset.is_multiple_of(dss) && data.len().is_multiple_of(dss as usize) {
         device.write_at(offset, data)?;

@@ -444,6 +444,16 @@ pub fn update_fsinfo_after_grow(sector: &mut [u8], added_clusters: u32) -> Resul
     Ok(())
 }
 
+/// Sets the exact free cluster count in a FAT32 FSInfo sector. Used after a
+/// relocation/shrink where the previous hint may be stale.
+pub fn set_fsinfo_free_count(sector: &mut [u8], free_count: u32) -> Result<()> {
+    if parse_fsinfo(sector).is_none() {
+        return Err(Error::InvalidTable("invalid FAT32 FSInfo sector".into()));
+    }
+    sector[488..492].copy_from_slice(&free_count.to_le_bytes());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

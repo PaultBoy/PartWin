@@ -17,6 +17,7 @@ fn open_writable(disk_index: u32) -> Result<(PhysicalDiskDevice, std::path::Path
     recover_journal(&mut device, &journal_path)?;
     recover_move_plan(&mut device, &journal_path)?;
     recover_grow_plan(&mut device, &journal_path)?;
+    fs::fat_relocate::recover_fat_relocation_plan(&mut device, &journal_path)?;
     Ok((device, journal_path))
 }
 
@@ -603,7 +604,7 @@ fn resize_fat_partition(
     new_size_bytes: u64,
     boot_sector: &[u8],
 ) -> Result<()> {
-    let boot = fs::fat::parse_boot_sector(boot_sector)?;
+    let mut boot = fs::fat::parse_boot_sector(boot_sector)?;
     if new_size_bytes == old_size_bytes {
         return Ok(());
     }
@@ -654,20 +655,41 @@ fn resize_fat_partition(
         )));
     }
     let removed_clusters = old_cluster_count - new_cluster_count;
-    if removed_clusters > 0 {
-        let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
-        check_fat_clusters_free(
-            &mut reader,
-            partition_offset_bytes,
-            &boot,
-            new_cluster_count + 2,
-            old_cluster_count + 1,
-        )?;
-    }
 
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     let journal_path = default_journal_path(disk_index);
     recover_journal(&mut device, &journal_path)?;
+    let mut relocated = false;
+    if removed_clusters > 0
+        && let Some(plan) = fs::fat_relocate::plan_shrink_relocation(
+            &mut device,
+            partition_offset_bytes,
+            new_cluster_count,
+        )?
+    {
+        let plan_path = fs::fat_relocate::plan_path(&journal_path);
+        fs::fat_relocate::save_relocation_plan(&plan_path, &plan)?;
+        if let Err(err) = fs::fat_relocate::execute_relocation(&mut device, &journal_path, &plan) {
+            if plan_path.exists() {
+                return Err(Error::Operation(format!(
+                    "{err}; quedó un plan de reubicación FAT pendiente que se reanudará en la próxima recuperación del disco"
+                )));
+            }
+            return Err(err);
+        }
+        let refreshed = read_device_bytes(&mut device, partition_offset_bytes, 512)?;
+        boot = fs::fat::parse_boot_sector(&refreshed)?;
+        relocated = true;
+    }
+    let fsinfo_free_count = if relocated && boot.fat_type == fs::fat::FatType::Fat32 {
+        Some(fs::fat_relocate::count_free_clusters(
+            &mut device,
+            partition_offset_bytes,
+            new_cluster_count,
+        )?)
+    } else {
+        None
+    };
 
     let mut originals: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -718,11 +740,15 @@ fn resize_fat_partition(
                     if fs::fat::parse_fsinfo(sector).is_none() {
                         return Err(Error::InvalidTable("sector FSInfo FAT32 inválido".into()));
                     }
-                    fs::fat::update_fsinfo_after_shrink(
-                        sector,
-                        removed_clusters,
-                        new_cluster_count + 1,
-                    )
+                    if let Some(free_count) = fsinfo_free_count {
+                        fs::fat::set_fsinfo_free_count(sector, free_count)
+                    } else {
+                        fs::fat::update_fsinfo_after_shrink(
+                            sector,
+                            removed_clusters,
+                            new_cluster_count + 1,
+                        )
+                    }
                 },
                 &mut originals,
                 &mut patches,
@@ -741,11 +767,15 @@ fn resize_fat_partition(
                     512,
                     |sector| {
                         if fs::fat::parse_fsinfo(sector).is_some() {
-                            fs::fat::update_fsinfo_after_shrink(
-                                sector,
-                                removed_clusters,
-                                new_cluster_count + 1,
-                            )?;
+                            if let Some(free_count) = fsinfo_free_count {
+                                fs::fat::set_fsinfo_free_count(sector, free_count)?;
+                            } else {
+                                fs::fat::update_fsinfo_after_shrink(
+                                    sector,
+                                    removed_clusters,
+                                    new_cluster_count + 1,
+                                )?;
+                            }
                         }
                         Ok(())
                     },
@@ -2631,7 +2661,8 @@ pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
             let records = recover_journal(&mut device, &path)?;
             let moved = recover_move_plan(&mut device, &path)?;
             let grew = recover_grow_plan(&mut device, &path)?;
-            Ok(records + usize::from(moved) + usize::from(grew))
+            let relocated = fs::fat_relocate::recover_fat_relocation_plan(&mut device, &path)?;
+            Ok(records + usize::from(moved) + usize::from(grew) + usize::from(relocated))
         })();
         match outcome {
             Ok(restored_records) => results.push(JournalRecovery {
@@ -2654,16 +2685,19 @@ pub fn recover_disk_journal(disk_index: u32) -> Result<usize> {
     let path = default_journal_path(disk_index);
     let (move_path, _) = crate::move_plan::move_paths(&path);
     let (grow_path, _) = crate::grow_plan::plan_paths(&path);
-    if !path.exists() && !move_path.exists() && !grow_path.exists() {
+    let relocation_path = fs::fat_relocate::plan_path(&path);
+    if !path.exists() && !move_path.exists() && !grow_path.exists() && !relocation_path.exists()
+    {
         return Ok(0);
     }
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     let restored = recover_journal(&mut device, &path)?;
     let moved = recover_move_plan(&mut device, &path)?;
     let grew = recover_grow_plan(&mut device, &path)?;
+    let relocated = fs::fat_relocate::recover_fat_relocation_plan(&mut device, &path)?;
     device.release_volume_locks();
     let _ = device.update_properties();
-    Ok(restored + usize::from(moved) + usize::from(grew))
+    Ok(restored + usize::from(moved) + usize::from(grew) + usize::from(relocated))
 }
 /// Edits partition metadata (GPT name/type/attributes or MBR type/active flag)
 /// on a physical disk.
