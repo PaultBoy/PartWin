@@ -17,7 +17,7 @@ foreach ($root in $adkRoots) {
     $candidate = Join-Path $root "copype.cmd"
     if (Test-Path $candidate) {
         $copype = $candidate
-        $makeMedia = Join-Path (Split-Path $root -Parent) "makewinpemedia.cmd"
+        $makeMedia = Join-Path $root "MakeWinPEMedia.cmd"
         break
     }
 }
@@ -27,52 +27,100 @@ if (-not $copype) {
 if (-not (Test-Path $AgentPath)) {
     throw "No se encontró partwin-agent.exe en $AgentPath. Compilalo con: cargo build --release -p partwin-agent"
 }
+$agentText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($AgentPath))
+if ($agentText -match 'vcruntime140\.dll|api-ms-win-crt-') {
+    throw "partwin-agent.exe depende de la CRT dinámica, que WinPE no incluye. Recompilalo con: cargo build --release -p partwin-agent (usa .cargo/config.toml con crt-static)."
+}
+
+$adkBase = Split-Path $root -Parent
+$env:WinPERoot = $root
+$env:OSCDImgRoot = Join-Path $adkBase "Deployment Tools\amd64\Oscdimg"
+$env:DISMRoot = Join-Path $adkBase "Deployment Tools\amd64\Dism"
+if ($env:PATH -notlike "*$($env:OSCDImgRoot)*") {
+    $env:PATH = "$($env:OSCDImgRoot);$env:PATH"
+}
 
 $mediaDir = Join-Path $WorkDir "media"
 if (Test-Path $WorkDir) {
     Remove-Item $WorkDir -Recurse -Force
 }
-New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
 
 Write-Host "Copiando archivos base de WinPE..."
-& $copype amd64 $mediaDir
+& $copype amd64 $WorkDir
 if ($LASTEXITCODE -ne 0) {
     throw "copype falló con código $LASTEXITCODE"
 }
 
-$system32 = Join-Path $mediaDir "Windows\System32"
-Copy-Item $AgentPath (Join-Path $system32 "partwin-agent.exe") -Force
-Copy-Item $AgentPath (Join-Path $mediaDir "partwin-agent.exe") -Force
+$mountDir = Join-Path $WorkDir "mount"
+New-Item -ItemType Directory -Force -Path $mountDir | Out-Null
+$bootWim = Join-Path $mediaDir "sources\boot.wim"
+$dism = Join-Path $env:DISMRoot "dism.exe"
+Write-Host "Montando boot.wim..."
+& $dism "/Mount-Image" "/ImageFile:$bootWim" "/Index:1" "/MountDir:$mountDir"
+if ($LASTEXITCODE -ne 0) {
+    throw "DISM no pudo montar boot.wim (código $LASTEXITCODE)"
+}
+try {
+    $system32 = Join-Path $mountDir "Windows\System32"
+    Copy-Item $AgentPath (Join-Path $system32 "partwin-agent.exe") -Force
+    Copy-Item $AgentPath (Join-Path $mountDir "partwin-agent.exe") -Force
 
-$startnet = @"
+    $startnet = @"
 @echo off
 wpeinit
 set QUEUE=
+set QDIR=
+set TRIES=0
+:retry
+set /a TRIES+=1
 for %%d in (C D E F G H I J K L M N O P Q R S T U V W Y Z) do (
   if exist "%%d:\ProgramData\PartWin\offline\queue.json" (
     set QUEUE=%%d:\ProgramData\PartWin\offline\queue.json
+    set QDIR=%%d:\ProgramData\PartWin\offline
     goto found
   )
 )
+if %TRIES% GEQ 30 goto notfound
+echo rescan > X:\partwin-wait.txt
+diskpart /s X:\partwin-wait.txt >nul 2>&1
+goto retry
+:notfound
+echo No se encontró ProgramData\PartWin\offline\queue.json en ninguna unidad.
+echo Ejecutá partwin offline add-... desde Windows antes de arrancar WinPE.
+goto done
 :found
-if "%QUEUE%"=="" (
-  echo No se encontró ProgramData\PartWin\offline\queue.json en ninguna unidad.
-  echo Ejecutá partwin offline add-... desde Windows antes de arrancar WinPE.
-) else (
-  echo Ejecutando cola offline: %QUEUE%
-  partwin-agent.exe --queue "%QUEUE%" --log "%%~dpQUEUEagent.log"
-  echo Código de salida del agente: %ERRORLEVEL%
-)
+echo Ejecutando cola offline: %QUEUE%
+"%SystemRoot%\System32\partwin-agent.exe" --queue "%QUEUE%" --log "%QDIR%\agent.log" > "%QDIR%\agent-console.log" 2>&1
+echo Código de salida del agente: %ERRORLEVEL%
+:done
 "@
-Set-Content (Join-Path $system32 "startnet.cmd") -Value $startnet -Encoding ASCII
-
-if ($ShutdownCommand) {
-    Add-Content (Join-Path $system32 "startnet.cmd") -Value $ShutdownCommand -Encoding ASCII
+    Set-Content (Join-Path $system32 "startnet.cmd") -Value $startnet -Encoding ASCII
+    if ($ShutdownCommand) {
+        Add-Content (Join-Path $system32 "startnet.cmd") -Value $ShutdownCommand -Encoding ASCII
+    }
+} catch {
+    & $dism "/Unmount-Image" "/MountDir:$mountDir" "/Discard" | Out-Null
+    throw
 }
+Write-Host "Desmontando boot.wim..."
+& $dism "/Unmount-Image" "/MountDir:$mountDir" "/Commit"
+if ($LASTEXITCODE -ne 0) {
+    throw "DISM no pudo desmontar boot.wim (código $LASTEXITCODE)"
+}
+Copy-Item $AgentPath (Join-Path $mediaDir "partwin-agent.exe") -Force
 
 Write-Host "Generando imagen ISO en $IsoPath..."
-& $makeMedia /ISO $mediaDir $IsoPath
-if ($LASTEXITCODE -ne 0) {
-    throw "MakeWinPEMedia falló con código $LASTEXITCODE"
+# oscdimg escribe el progreso por stderr; con ErrorActionPreference=Stop
+# PowerShell lo trata como error terminal aunque la creación continúe.
+$previousErrorAction = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+try {
+    & $makeMedia /ISO /f $WorkDir $IsoPath
+    $mediaExit = $LASTEXITCODE
+} finally {
+    $ErrorActionPreference = $previousErrorAction
+}
+if ($mediaExit -ne 0) {
+    throw "MakeWinPEMedia falló con código $mediaExit"
 }
 Write-Host "Listo: $IsoPath"

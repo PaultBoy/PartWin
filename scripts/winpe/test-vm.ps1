@@ -5,7 +5,8 @@ param(
     [string]$VmName = "PartWinP6Test",
     [int]$MemoryMB = 1024,
     [int]$TimeoutMinutes = 15,
-    [switch]$BuildIso
+    [switch]$BuildIso,
+    [switch]$KeepArtifacts
 )
 
 $ErrorActionPreference = "Stop"
@@ -123,12 +124,11 @@ try {
     $queueDisk = $null
     $targetDisk = $null
 
-    $vm = New-VM -Name $VmName -MemoryStartupBytes ($MemoryMB * 1MB) -Generation 2
+    # Generation 1 (BIOS) boots the WinPE ISO reliably without UEFI secure boot.
+    $vm = New-VM -Name $VmName -MemoryStartupBytes ($MemoryMB * 1MB) -Generation 1
     Add-VMHardDiskDrive -VMName $VmName -Path $targetVhd
     Add-VMHardDiskDrive -VMName $VmName -Path $queueVhd
     Add-VMDvdDrive -VMName $VmName -Path $IsoPath
-    Set-VMFirmware -VMName $VmName -EnableSecureBoot Off
-    Set-VMFirmware -VMName $VmName -FirstBootDevice (Get-VMDvdDrive -VMName $VmName)
     Start-VM -Name $VmName
 
     $deadline = (Get-Date).AddMinutes($TimeoutMinutes)
@@ -140,20 +140,47 @@ try {
     if ((Get-VM -Name $VmName).State -ne "Off") {
         throw "La VM no se apagó en $TimeoutMinutes minutos; revisar la consola de WinPE."
     }
-
-    # Inspect the queue disk after WinPE finishes.
-    $queueDisk = Attach-Vhd $queueVhd
-    $queueVolume = $null
-    for ($i = 0; $i -lt 30 -and -not $queueVolume; $i++) {
-        $queueVolume = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -eq "WPEQ" } | Select-Object -First 1
-        if (-not $queueVolume) { Start-Sleep -Milliseconds 400 }
+    # Remove the VM before reading the VHDs: while the VM still exists in
+    # Hyper-V, the host can see stale cached metadata for its VHDs.
+    Remove-VM -Name $VmName -Force
+    $vm = $null
+    Start-Sleep -Milliseconds 500
+    $states = $null
+    $lastDescription = "sin lectura"
+    for ($attempt = 1; $attempt -le 30; $attempt++) {
+        $queueDisk = Attach-Vhd $queueVhd
+        $queueVolume = $null
+        for ($i = 0; $i -lt 30 -and -not $queueVolume; $i++) {
+            $queueVolume = [System.IO.DriveInfo]::GetDrives() | Where-Object { $_.IsReady -and $_.VolumeLabel -eq "WPEQ" } | Select-Object -First 1
+            if (-not $queueVolume) { Start-Sleep -Milliseconds 400 }
+        }
+        if ($queueVolume) {
+            $offlineDir = Join-Path $queueVolume.Name "ProgramData\PartWin\offline"
+            $resultQueue = Join-Path $offlineDir "queue.json"
+            $agentLogPath = Join-Path $offlineDir "agent.log"
+            if (Test-Path $resultQueue) {
+                $queueJson = (& $ToolPath offline --queue $resultQueue list --json 2>$null | Out-String) | ConvertFrom-Json
+                $states = ($queueJson.operations | ForEach-Object { $_.state }) -join ","
+                $lastDescription = "intento $attempt, estados=$states"
+            }
+            if ($states -eq "done") {
+                Write-Host "Cola completada en el intento $attempt"
+                Get-ChildItem $offlineDir -ErrorAction SilentlyContinue | ForEach-Object {
+                    Write-Host "Archivo en cola: $($_.Name) ($($_.Length) bytes)"
+                }
+                if (Test-Path $agentLogPath) {
+                    Write-Host "--- agent.log ---"
+                    Get-Content $agentLogPath -Raw -ErrorAction SilentlyContinue | Write-Host
+                    Write-Host "--- fin agent.log ---"
+                }
+                break
+            }
+        }
+        if ($queueDisk) { Detach-Vhd $queueVhd; $queueDisk = $null }
+        Start-Sleep -Seconds 2
     }
-    if (-not $queueVolume) { throw "No se encontró el volumen de cola WPEQ" }
-    $resultQueue = Join-Path $queueVolume.Name "ProgramData\PartWin\offline\queue.json"
-    $queueJson = (& $ToolPath offline --queue $resultQueue list --json 2>$null | Out-String) | ConvertFrom-Json
-    $states = ($queueJson.operations | ForEach-Object { $_.state }) -join ","
     Write-Host "Estados de la cola tras WinPE: $states"
-    if ($states -ne "done") { throw "Operaciones offline incompletas: $states" }
+    if ($states -ne "done") { throw "Operaciones offline incompletas: $states ($lastDescription)" }
     Detach-Vhd $queueVhd
     $queueDisk = $null
 
@@ -181,5 +208,9 @@ try {
     } catch {}
     if ($queueDisk) { Detach-Vhd $queueVhd }
     if ($targetDisk) { Detach-Vhd $targetVhd }
-    Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    if ($KeepArtifacts) {
+        Write-Host "Artefactos conservados en $WorkDir"
+    } else {
+        Remove-Item $WorkDir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }

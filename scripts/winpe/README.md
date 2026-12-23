@@ -5,7 +5,7 @@ Guía para ejecutar `partwin-agent` desde Windows PE y aplicar operaciones encol
 ## Requisitos
 
 - Windows ADK + complemento **Windows PE** para la versión de Windows (incluye `copype.cmd` y `MakeWinPEMedia.cmd`).
-- `cargo build --release -p partwin-agent`.
+- `cargo build --release -p partwin-agent`. El repositorio configura CRT estática para `x86_64-pc-windows-msvc` en `.cargo/config.toml`, de modo que `partwin-agent.exe` no requiere `vcruntime140.dll` ni las API sets UCRT (ausentes en WinPE). `build-winpe.ps1` rechaza un agente con CRT dinámica. Restart Manager (`rstrtmgr.dll`, también ausente en WinPE) se carga dinámicamente solo si se usa `--close-handles`.
 
 ## Construir la imagen WinPE
 
@@ -18,14 +18,14 @@ El script:
 
 1. Copia los archivos base de WinPE (`copype amd64`).
 2. Copia `partwin-agent.exe` a `Windows\System32` y a la raíz del medio.
-3. Genera `startnet.cmd`: ejecuta `wpeinit`, busca `ProgramData\PartWin\offline\queue.json` en las unidades disponibles, ejecuta el agente con log en `ProgramData\PartWin\offline\agent.log` y reinicia/shutdown según `-ShutdownCommand` (por defecto `wpeutil reboot`).
+3. Genera `startnet.cmd`: ejecuta `wpeinit`, busca `ProgramData\PartWin\offline\queue.json` en las unidades disponibles (con reintentos y `diskpart rescan` mientras WinPE termina de montar los volúmenes), ejecuta el agente con log en `ProgramData\PartWin\offline\agent.log` y salida de consola en `agent-console.log`, y reinicia/shutdown según `-ShutdownCommand` (por defecto `wpeutil reboot`).
 4. Genera la ISO `partwin-winpe.iso` (configurable con `-IsoPath`).
 
 Para crear un USB arrancable se puede usar `MakeWinPEMedia /UFD <media> <letra>` con la carpeta `%TEMP%\PartWinWinPE\media` generada por el script.
 
 ### Prueba automatizada en Hyper-V
 
-`scripts/winpe/test-vm.ps1` prepara un VHD objetivo y un VHD de cola FAT32, encola un formateo offline, arranca una VM Hyper-V Gen2 desde la ISO WinPE, espera a que `partwin-agent` termine y apague la VM, y verifica que la cola quede en `done` y la partición objetivo formateada como NTFS. Requiere consola elevada, Hyper-V y Windows ADK (`-BuildIso` para construir la ISO con `wpeutil shutdown`). En entornos sin Hyper-V/ADK falla con un mensaje explícito.
+`scripts/winpe/test-vm.ps1` prepara un VHD objetivo y un VHD de cola FAT32, encola un formateo offline, arranca una VM Hyper-V Gen1 (BIOS) desde la ISO WinPE, espera a que `partwin-agent` termine y apague la VM, y verifica que la cola quede en `done` y la partición objetivo formateada como NTFS. Requiere consola elevada, Hyper-V y Windows ADK (`-BuildIso` para construir la ISO con `wpeutil shutdown`). En entornos sin Hyper-V/ADK falla con un mensaje explícito. Validado de punta a punta con Windows ADK + WinPE add-on y Hyper-V: `Cola completada`, `Volumen objetivo: NTFS etiqueta=WPE`, `RESULT=OK`. `-KeepArtifacts` conserva los VHDs para depuración.
 
 ## Programar operaciones desde Windows
 
@@ -78,5 +78,6 @@ partwin bitlocker lock --volume D: --force-dismount --yes
 ## Limitaciones actuales de esta entrega
 
 - La ISO/USB WinPE requiere el ADK instalado en la máquina que la construye; no se incluye una imagen WinPE precompilada en el repositorio.
-- La verificación de arranque real en VM y la ejecución del agente en un WinPE real quedan como paso de laboratorio (requiere ADK y Hyper-V/QEMU).
-- El backup/clonado en caliente con VSS cubre particiones/volúmenes; el disco completo del sistema se opera offline desde WinPE.
+- `test-vm.ps1` usa una VM Gen1 (BIOS) porque el arranque UEFI Gen2 de la ISO WinPE no fue confiable en el entorno de prueba; el agente en sí es independiente del firmware.
+- La prueba automatizada cubre la ejecución real del agente en WinPE y el formateo offline de un VHD; no arranca Windows desde un disco clonado/reparado ni programa automáticamente la entrada de arranque al WinPE.
+- El backup/clonado en caliente con VSS cubre particiones/volúmenes; para consistencia estricta del disco completo se recomienda el agente offline en WinPE (los snapshots VSS por volumen no son atómicos entre sí).

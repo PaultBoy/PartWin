@@ -1,0 +1,4 @@
+[target.x86_64-pc-windows-msvc]
+# Link the C runtime statically so partwin-agent.exe runs inside WinPE,
+# which does not ship vcruntime140.dll or the UCRT API sets.
+rustflags = ["-C", "target-feature=+crt-static"]

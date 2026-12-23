@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap};
+use std::sync::OnceLock;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -7,16 +8,16 @@ use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, DUPLICATE_SAME_ACCESS, ERROR_MORE_DATA, ERROR_SUCCESS, GENERIC_READ, HANDLE,
-    INVALID_HANDLE_VALUE,
+    HMODULE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_READ,
     FILE_SHARE_WRITE, FILE_TYPE_DISK, GetFileInformationByHandle, GetFileType,
     GetFinalPathNameByHandleW, GetVolumeInformationW, OPEN_EXISTING, VOLUME_NAME_DOS,
 };
+use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
 use windows_sys::Win32::System::RestartManager::{
-    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmEndSession, RmForceShutdown, RmGetList,
-    RmRegisterResources, RmShutdown, RmStartSession,
+    CCH_RM_SESSION_KEY, RM_PROCESS_INFO, RmForceShutdown,
 };
 use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcess, PROCESS_DUP_HANDLE};
@@ -403,12 +404,81 @@ fn enumerate_open_files_on_volume(volume_path: &str) -> Result<Vec<String>> {
     ));
     Ok(paths.into_iter().collect())
 }
+type RmStartSessionFn =
+    unsafe extern "system" fn(*mut u32, u32, *mut u16) -> u32;
+type RmRegisterResourcesFn = unsafe extern "system" fn(
+    u32,
+    u32,
+    *const *const u16,
+    u32,
+    *const c_void,
+    u32,
+    *const *const u16,
+) -> u32;
+type RmGetListFn = unsafe extern "system" fn(
+    u32,
+    *mut u32,
+    *mut u32,
+    *mut RM_PROCESS_INFO,
+    *mut u32,
+) -> u32;
+type RmShutdownFn = unsafe extern "system" fn(
+    u32,
+    u32,
+    Option<unsafe extern "system" fn(u32)>,
+) -> u32;
+type RmEndSessionFn = unsafe extern "system" fn(u32) -> u32;
+
+/// Restart Manager is loaded dynamically so the agent binary does not
+/// statically import rstrtmgr.dll, which is absent from WinPE.
+struct RestartManagerApi {
+    start_session: RmStartSessionFn,
+    register_resources: RmRegisterResourcesFn,
+    get_list: RmGetListFn,
+    shutdown: RmShutdownFn,
+    end_session: RmEndSessionFn,
+}
+
+unsafe fn load_proc<T: Copy>(module: HMODULE, name: &[u8]) -> Option<T> {
+    let address = unsafe { GetProcAddress(module, name.as_ptr()) }?;
+    Some(unsafe { std::mem::transmute_copy::<
+        unsafe extern "system" fn() -> isize,
+        T,
+    >(&address) })
+}
+
+fn restart_manager_api() -> Result<&'static RestartManagerApi> {
+    static API: OnceLock<std::result::Result<RestartManagerApi, String>> = OnceLock::new();
+    API.get_or_init(|| unsafe {
+        let wide = to_wide("rstrtmgr.dll");
+        let module = LoadLibraryW(wide.as_ptr());
+        if module.is_null() {
+            return Err(
+                "Restart Manager no está disponible (no se pudo cargar rstrtmgr.dll)".into(),
+            );
+        }
+        let missing = || "Restart Manager no expone las funciones esperadas".to_string();
+        Ok(RestartManagerApi {
+            start_session: load_proc(module, b"RmStartSession\0").ok_or_else(missing)?,
+            register_resources: load_proc(module, b"RmRegisterResources\0")
+                .ok_or_else(missing)?,
+            get_list: load_proc(module, b"RmGetList\0").ok_or_else(missing)?,
+            shutdown: load_proc(module, b"RmShutdown\0").ok_or_else(missing)?,
+            end_session: load_proc(module, b"RmEndSession\0").ok_or_else(missing)?,
+        })
+    })
+    .as_ref()
+    .map_err(|err| Error::Operation(err.clone()))
+}
+
 struct RmSession(u32);
 
 impl Drop for RmSession {
     fn drop(&mut self) {
-        unsafe {
-            RmEndSession(self.0);
+        if let Ok(api) = restart_manager_api() {
+            unsafe {
+                (api.end_session)(self.0);
+            }
         }
     }
 }
@@ -421,9 +491,10 @@ fn start_session_with_resources(volume_path: &str) -> Result<RmSession> {
         ));
     }
 
+    let api = restart_manager_api()?;
     let mut session = 0u32;
     let mut key = [0u16; CCH_RM_SESSION_KEY as usize + 1];
-    let status = unsafe { RmStartSession(&mut session, 0, key.as_mut_ptr()) };
+    let status = unsafe { (api.start_session)(&mut session, 0, key.as_mut_ptr()) };
     if status != ERROR_SUCCESS {
         return Err(Error::Operation(format!(
             "no se pudo iniciar una sesión de Restart Manager (código {status})"
@@ -434,7 +505,7 @@ fn start_session_with_resources(volume_path: &str) -> Result<RmSession> {
     let wide_resources: Vec<Vec<u16>> = resources.iter().map(|res| to_wide(res)).collect();
     let pointers: Vec<*const u16> = wide_resources.iter().map(|res| res.as_ptr()).collect();
     let status = unsafe {
-        RmRegisterResources(
+        (api.register_resources)(
             session.0,
             pointers.len() as u32,
             pointers.as_ptr(),
@@ -453,11 +524,12 @@ fn start_session_with_resources(volume_path: &str) -> Result<RmSession> {
 }
 
 fn query_holders(session: &RmSession) -> Result<Vec<RM_PROCESS_INFO>> {
+    let api = restart_manager_api()?;
     let mut needed = 0u32;
     let mut count = 0u32;
     let mut reasons = 0u32;
     let status = unsafe {
-        RmGetList(
+        (api.get_list)(
             session.0,
             &mut needed,
             &mut count,
@@ -477,7 +549,7 @@ fn query_holders(session: &RmSession) -> Result<Vec<RM_PROCESS_INFO>> {
     count = needed;
     let mut reasons = 0u32;
     let status = unsafe {
-        RmGetList(
+        (api.get_list)(
             session.0,
             &mut needed,
             &mut count,
@@ -519,6 +591,7 @@ pub fn list_volume_handle_holders(volume_path: &str) -> Result<Vec<String>> {
 /// back to a forced shutdown if needed.
 pub fn close_volume_handle_holders(volume_path: &str) -> Result<Vec<String>> {
     debug_log("close_volume_handle_holders: start");
+    let api = restart_manager_api()?;
     let session = start_session_with_resources(volume_path)?;
     debug_log("close_volume_handle_holders: session started");
     let holders = query_holders(&session)?;
@@ -531,7 +604,7 @@ pub fn close_volume_handle_holders(volume_path: &str) -> Result<Vec<String>> {
     // Explicit opt-in: force shutdown avoids waiting indefinitely on
     // applications that do not process graceful close requests.
     debug_log("close_volume_handle_holders: calling RmShutdown");
-    let status = unsafe { RmShutdown(session.0, RmForceShutdown as u32, None) };
+    let status = unsafe { (api.shutdown)(session.0, RmForceShutdown as u32, None) };
     debug_log(&format!("close_volume_handle_holders: RmShutdown status={status}"));
     if status != ERROR_SUCCESS {
         return Err(Error::Operation(format!(
