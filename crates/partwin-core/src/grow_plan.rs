@@ -53,6 +53,7 @@ pub struct GrowPlan {
     pub new_heap_offset: u32,
     pub new_total_sectors: u64,
     pub added_clusters: u32,
+    pub copy_from_end: bool,
     pub old_boot_sector: [u8; 512],
 }
 
@@ -70,12 +71,13 @@ impl GrowPlan {
         new_heap_offset: u32,
         new_total_sectors: u64,
         added_clusters: u32,
+        copy_from_end: bool,
         old_boot_sector: [u8; 512],
     ) -> Result<Self> {
         if chunk_size == 0 || copy_bytes == 0 {
             return Err(Error::Operation("plan de crecimiento inválido".into()));
         }
-        if new_fat_size < old_fat_size {
+        if kind != PlanKind::FatConvert && new_fat_size < old_fat_size {
             return Err(Error::Operation(
                 "plan de crecimiento con FAT más pequeña que la actual".into(),
             ));
@@ -95,6 +97,7 @@ impl GrowPlan {
             new_heap_offset,
             new_total_sectors,
             added_clusters,
+            copy_from_end,
             old_boot_sector,
         })
     }
@@ -124,6 +127,7 @@ impl GrowPlan {
             0,
             new_total_sectors,
             added_clusters,
+            true,
             old_boot_sector,
         )
     }
@@ -140,6 +144,7 @@ impl GrowPlan {
         new_root_cluster: u32,
         new_total_sectors: u64,
         target_type_code: u32,
+        copy_from_end: bool,
         old_boot_sector: [u8; 512],
     ) -> Result<Self> {
         Self::build(
@@ -154,6 +159,7 @@ impl GrowPlan {
             new_root_cluster,
             new_total_sectors,
             target_type_code,
+            copy_from_end,
             old_boot_sector,
         )
     }
@@ -183,12 +189,13 @@ impl GrowPlan {
             new_heap_offset,
             new_total_sectors,
             0,
+            true,
             old_boot_sector,
         )
     }
 
     fn encode(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(608);
+        let mut bytes = Vec::with_capacity(609);
         bytes.extend_from_slice(PLAN_MAGIC);
         bytes.extend_from_slice(&self.kind.encode().to_le_bytes());
         bytes.extend_from_slice(&self.partition_offset.to_le_bytes());
@@ -203,6 +210,7 @@ impl GrowPlan {
         bytes.extend_from_slice(&self.new_heap_offset.to_le_bytes());
         bytes.extend_from_slice(&self.new_total_sectors.to_le_bytes());
         bytes.extend_from_slice(&self.added_clusters.to_le_bytes());
+        bytes.push(u8::from(self.copy_from_end));
         bytes.extend_from_slice(&self.old_boot_sector);
         let crc = crc32(&bytes);
         bytes.extend_from_slice(&crc.to_le_bytes());
@@ -210,7 +218,7 @@ impl GrowPlan {
     }
 
     fn decode(bytes: &[u8]) -> Result<Self> {
-        if bytes.len() != 608 || &bytes[..8] != PLAN_MAGIC {
+        if bytes.len() != 609 || &bytes[..8] != PLAN_MAGIC {
             return Err(Error::Operation(
                 "plan de crecimiento inválido o truncado".into(),
             ));
@@ -245,12 +253,14 @@ impl GrowPlan {
         let new_heap_offset = read_u32(&mut offset);
         let new_total_sectors = read_u64(&mut offset);
         let added_clusters = read_u32(&mut offset);
+        let copy_from_end = bytes[offset] != 0;
+        offset += 1;
         let mut old_boot_sector = [0u8; 512];
         old_boot_sector.copy_from_slice(&bytes[offset..offset + 512]);
         if chunk_size == 0
             || next_chunk > total_chunks
             || total_chunks != copy_bytes.div_ceil(chunk_size)
-            || new_fat_size < old_fat_size
+            || (kind != PlanKind::FatConvert && new_fat_size < old_fat_size)
         {
             return Err(Error::Operation("plan de crecimiento inconsistente".into()));
         }
@@ -268,6 +278,7 @@ impl GrowPlan {
             new_heap_offset,
             new_total_sectors,
             added_clusters,
+            copy_from_end,
             old_boot_sector,
         })
     }
@@ -282,10 +293,16 @@ impl GrowPlan {
         Self::decode(&bytes)
     }
 
-    fn chunk_range(&self, index: u64) -> (u64, u64) {
-        let end = self.copy_bytes - index * self.chunk_size;
-        let start = end.saturating_sub(self.chunk_size);
-        (start, end - start)
+    pub(crate) fn chunk_range(&self, index: u64) -> (u64, u64) {
+        if self.copy_from_end {
+            let end = self.copy_bytes - index * self.chunk_size;
+            let start = end.saturating_sub(self.chunk_size);
+            (start, end - start)
+        } else {
+            let start = (index * self.chunk_size).min(self.copy_bytes);
+            let end = (start + self.chunk_size).min(self.copy_bytes);
+            (start, end - start)
+        }
     }
 }
 
@@ -525,6 +542,31 @@ mod tests {
         let _ = std::fs::remove_file(&image_path);
         let _ = std::fs::remove_file(&plan_path);
         let _ = std::fs::remove_file(&chunk_path);
+    }
+
+    #[test]
+    fn forward_copy_direction_encodes_and_orders_chunks_from_start() {
+        let plan = GrowPlan::new_fat_convert(
+            0,
+            1_000,
+            500,
+            300,
+            100,
+            10,
+            8,
+            0,
+            1_000,
+            2,
+            false,
+            [0x11; 512],
+        )
+        .unwrap();
+        let decoded = GrowPlan::decode(&plan.encode()).unwrap();
+        assert_eq!(decoded.kind, PlanKind::FatConvert);
+        assert!(!decoded.copy_from_end);
+        assert_eq!(decoded.chunk_range(0), (0, 100));
+        assert_eq!(decoded.chunk_range(1), (100, 100));
+        assert_eq!(decoded.chunk_range(2), (200, 100));
     }
 
     #[test]
