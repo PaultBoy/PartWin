@@ -63,6 +63,66 @@ enum Command {
     Offline(OfflineArgs),
     /// Repara el BCD/arranque de un disco con bcdboot sobre su partición ESP/activa
     RepairBoot(RepairBootArgs),
+    /// Consulta y gestiona BitLocker (estado, suspender, reanudar, desbloquear, bloquear)
+    #[command(name = "bitlocker")]
+    BitLocker(BitLockerArgs),
+}
+
+#[derive(Args)]
+struct BitLockerArgs {
+    /// Ruta de la cola offline asociada al estado de suspensión de BitLocker
+    #[arg(long, global = true, value_name = "PATH")]
+    queue: Option<PathBuf>,
+    #[command(subcommand)]
+    command: BitLockerCommand,
+}
+
+#[derive(Subcommand)]
+enum BitLockerCommand {
+    /// Muestra el estado de BitLocker de un volumen
+    Status {
+        /// Letra de unidad (por ejemplo C:)
+        #[arg(long)]
+        volume: String,
+        /// Salida JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Suspende la protección de BitLocker del volumen del sistema antes de operar offline
+    Suspend {
+        #[arg(long)]
+        volume: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Reactiva la protección de BitLocker
+    Resume {
+        #[arg(long)]
+        volume: String,
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Desbloquea un volumen BitLocker con la contraseña numérica de recuperación
+    Unlock {
+        #[arg(long)]
+        volume: String,
+        /// Contraseña numérica de recuperación
+        #[arg(long)]
+        recovery_password: Option<String>,
+        /// Lee la contraseña de recuperación desde stdin (evita verla en la línea de comandos)
+        #[arg(long)]
+        recovery_password_stdin: bool,
+    },
+    /// Bloquea un volumen BitLocker
+    Lock {
+        #[arg(long)]
+        volume: String,
+        /// Fuerza el desmontaje si el volumen está en uso
+        #[arg(long)]
+        force_dismount: bool,
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[derive(Args)]
@@ -733,7 +793,118 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Restore(args) => restore_command(args),
         Command::Offline(args) => offline_command(args),
         Command::RepairBoot(args) => repair_boot_command(args),
+        Command::BitLocker(args) => bitlocker_command(args),
     }
+}
+
+fn bitlocker_command(args: BitLockerArgs) -> Result<(), String> {
+    let queue_path = args
+        .queue
+        .clone()
+        .unwrap_or_else(default_offline_queue_path);
+    match args.command {
+        BitLockerCommand::Status { volume, json } => {
+            let status = partwin_core::bitlocker::query_volume(&volume)
+                .map_err(|err| err.to_string())?;
+            if json {
+                let value = serde_json::json!({
+                    "volume": status.volume,
+                    "supported": status.supported,
+                    "exists": status.exists,
+                    "volumeStatus": status.volume_status.label(),
+                    "protection": status.is_protected(),
+                    "locked": status.is_locked(),
+                    "encryptionPercentage": status.encryption_percentage,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&value).map_err(|err| err.to_string())?
+                );
+            } else if !status.supported {
+                println!(
+                    "BitLocker no está disponible en este entorno (cmdlets de PowerShell ausentes)."
+                );
+            } else if !status.exists {
+                println!("El volumen {} no tiene BitLocker asociado.", status.volume);
+            } else {
+                let lock_text = match status.lock {
+                    partwin_core::BitLockerLock::Locked => "bloqueado",
+                    partwin_core::BitLockerLock::Unlocked => "desbloqueado",
+                    partwin_core::BitLockerLock::Unknown => "desconocido",
+                };
+                println!(
+                    "Volumen {}: estado {}, protección {}, {} ({}% cifrado).",
+                    status.volume,
+                    status.volume_status.label(),
+                    if status.is_protected() { "activada" } else { "desactivada" },
+                    lock_text,
+                    status
+                        .encryption_percentage
+                        .map(|value| format!("{value:.0}"))
+                        .unwrap_or_else(|| "?".into())
+                );
+            }
+        }
+        BitLockerCommand::Suspend { volume, yes } => {
+            require_yes(yes, "suspender la protección de BitLocker")?;
+            let changed = partwin_core::bitlocker::suspend_protection(&volume)
+                .map_err(|err| err.to_string())?;
+            if changed {
+                offline::record_suspended_bitlocker_volume(&queue_path, &volume)
+                    .map_err(|err| err.to_string())?;
+                println!(
+                    "Protección BitLocker suspendida en {volume}; se reactivará al finalizar la cola offline o con 'partwin bitlocker resume --volume {volume}'."
+                );
+            } else {
+                println!("La protección BitLocker de {volume} no estaba activa o el volumen no está cifrado; sin cambios.");
+            }
+        }
+        BitLockerCommand::Resume { volume, yes } => {
+            require_yes(yes, "reactivar la protección de BitLocker")?;
+            let changed = partwin_core::bitlocker::resume_protection(&volume)
+                .map_err(|err| err.to_string())?;
+            let _ = offline::remove_suspended_bitlocker_volume(&queue_path, &volume);
+            println!(
+                "Protección BitLocker de {volume} {}.",
+                if changed { "reactivada" } else { "ya estaba activa o el volumen no está cifrado" }
+            );
+        }
+        BitLockerCommand::Unlock {
+            volume,
+            recovery_password,
+            recovery_password_stdin,
+        } => {
+            if recovery_password.is_some() && recovery_password_stdin {
+                return Err("Usá solo uno de --recovery-password o --recovery-password-stdin.".into());
+            }
+            let mut secret = if recovery_password_stdin {
+                let mut line = String::new();
+                std::io::stdin()
+                    .read_line(&mut line)
+                    .map_err(|err| format!("no se pudo leer la contraseña por stdin: {err}"))?;
+                line
+            } else {
+                recovery_password.ok_or_else(|| {
+                    "Indicá --recovery-password o --recovery-password-stdin.".to_string()
+                })?
+            };
+            let result = partwin_core::bitlocker::unlock_volume(&volume, &secret);
+            secret.clear();
+            result.map_err(|err| err.to_string())?;
+            println!("Volumen BitLocker {volume} desbloqueado.");
+        }
+        BitLockerCommand::Lock {
+            volume,
+            force_dismount,
+            yes,
+        } => {
+            require_yes(yes, "bloquear un volumen BitLocker")?;
+            partwin_core::bitlocker::lock_volume(&volume, force_dismount)
+                .map_err(|err| err.to_string())?;
+            println!("Volumen BitLocker {volume} bloqueado.");
+        }
+    }
+    Ok(())
 }
 
 fn repair_boot_command(args: RepairBootArgs) -> Result<(), String> {

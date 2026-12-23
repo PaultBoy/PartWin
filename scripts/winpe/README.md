@@ -23,6 +23,10 @@ El script:
 
 Para crear un USB arrancable se puede usar `MakeWinPEMedia /UFD <media> <letra>` con la carpeta `%TEMP%\PartWinWinPE\media` generada por el script.
 
+### Prueba automatizada en Hyper-V
+
+`scripts/winpe/test-vm.ps1` prepara un VHD objetivo y un VHD de cola FAT32, encola un formateo offline, arranca una VM Hyper-V Gen2 desde la ISO WinPE, espera a que `partwin-agent` termine y apague la VM, y verifica que la cola quede en `done` y la partición objetivo formateada como NTFS. Requiere consola elevada, Hyper-V y Windows ADK (`-BuildIso` para construir la ISO con `wpeutil shutdown`). En entornos sin Hyper-V/ADK falla con un mensaje explícito.
+
 ## Programar operaciones desde Windows
 
 En Windows (como administrador, para poder escribir en `C:\ProgramData` y identificar discos físicos):
@@ -48,8 +52,31 @@ La cola se guarda en `%ProgramData%\PartWin\offline\queue.json`. Cada operación
 3. El agente reinicia al terminar (configurable al construir la ISO).
 4. De vuelta en Windows, revisar `partwin offline list` para ver el resultado de cada operación.
 
+## BitLocker antes de reiniciar a WinPE
+
+Si el disco del sistema está cifrado con BitLocker, la protección del volumen del sistema debe suspenderse antes de reiniciar para que WinPE pueda operar sobre él:
+
+```powershell
+partwin bitlocker status --volume C:
+partwin bitlocker suspend --volume C: --yes
+```
+
+`suspend` registra el volumen en `ProgramData\PartWin\offline\bitlocker-suspended.json` junto a la cola. Al terminar la cola, `partwin-agent` intenta reactivar la protección con `manage-bde -protectors -enable` y borra el registro si lo logra; si el entorno WinPE no tiene `manage-bde` o falla, deja el aviso en el log y el registro para reintentar manualmente desde Windows:
+
+```powershell
+partwin bitlocker resume --volume C: --yes
+```
+
+Para un volumen bloqueado, se puede desbloquear en WinPE con la contraseña numérica de recuperación (sin guardarla en la cola ni en logs):
+
+```powershell
+partwin bitlocker unlock --volume D: --recovery-password-stdin
+# o con --recovery-password <clave>
+partwin bitlocker lock --volume D: --force-dismount --yes
+```
+
 ## Limitaciones actuales de esta entrega
 
 - La ISO/USB WinPE requiere el ADK instalado en la máquina que la construye; no se incluye una imagen WinPE precompilada en el repositorio.
-- BitLocker: los volúmenes cifrados deben estar desbloqueados o con protector suspendido antes de operar offline; el manejo automático de BitLocker queda como fase posterior.
-- La reparación de BCD usa `bcdboot`/`bcdedit` del entorno WinPE o de Windows; la verificación de arranque real en VM queda documentada como paso de laboratorio.
+- La verificación de arranque real en VM y la ejecución del agente en un WinPE real quedan como paso de laboratorio (requiere ADK y Hyper-V/QEMU).
+- El backup/clonado en caliente con VSS cubre particiones/volúmenes; el disco completo del sistema se opera offline desde WinPE.

@@ -739,6 +739,81 @@ pub fn default_offline_queue_path() -> PathBuf {
 
 /// Locates a queue for the offline agent: explicit environment variable,
 /// ProgramData, or any drive letter containing the default queue path.
+/// Path of the state file listing BitLocker volumes suspended by PartWin that
+/// the agent should re-protect after finishing the offline queue.
+pub fn bitlocker_state_path(queue_path: &Path) -> PathBuf {
+    queue_path.with_file_name("bitlocker-suspended.json")
+}
+
+pub fn list_suspended_bitlocker_volumes(queue_path: &Path) -> Result<Vec<String>> {
+    let path = bitlocker_state_path(queue_path);
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    serde_json::from_slice(bytes)
+        .map_err(|err| Error::Operation(format!("estado de BitLocker inválido: {err}")))
+}
+
+fn save_suspended_bitlocker_volumes(queue_path: &Path, volumes: &[String]) -> Result<()> {
+    let path = bitlocker_state_path(queue_path);
+    if volumes.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(volumes)
+        .map_err(|err| Error::Operation(format!("no se pudo serializar el estado de BitLocker: {err}")))?;
+    crate::clone::write_file_atomic(&path, &bytes)
+}
+
+pub fn record_suspended_bitlocker_volume(queue_path: &Path, volume: &str) -> Result<()> {
+    let mut volumes = list_suspended_bitlocker_volumes(queue_path)?;
+    if !volumes.iter().any(|existing| existing.eq_ignore_ascii_case(volume)) {
+        volumes.push(volume.to_string());
+        save_suspended_bitlocker_volumes(queue_path, &volumes)?;
+    }
+    Ok(())
+}
+
+pub fn remove_suspended_bitlocker_volume(queue_path: &Path, volume: &str) -> Result<()> {
+    let mut volumes = list_suspended_bitlocker_volumes(queue_path)?;
+    volumes.retain(|existing| !existing.eq_ignore_ascii_case(volume));
+    save_suspended_bitlocker_volumes(queue_path, &volumes)
+}
+
+fn resume_suspended_bitlocker(options: &OfflineRunOptions, log: &mut dyn FnMut(&str)) {
+    let volumes = match list_suspended_bitlocker_volumes(&options.queue_path) {
+        Ok(volumes) => volumes,
+        Err(err) => {
+            log(&format!("Aviso: no se pudo leer el estado de BitLocker: {err}"));
+            return;
+        }
+    };
+    if volumes.is_empty() {
+        return;
+    }
+    let mut remaining = Vec::new();
+    for volume in volumes {
+        match crate::bitlocker::resume_protection(&volume) {
+            Ok(changed) => {
+                log(&format!(
+                    "BitLocker: protección {} en {volume}",
+                    if changed { "reactivada" } else { "ya activa" }
+                ));
+            }
+            Err(err) => {
+                log(&format!(
+                    "Aviso: no se pudo reactivar BitLocker en {volume}: {err}; reintentá con 'partwin bitlocker resume --volume {volume}'"
+                ));
+                remaining.push(volume);
+            }
+        }
+    }
+    let _ = save_suspended_bitlocker_volumes(&options.queue_path, &remaining);
+}
+
 pub fn find_agent_queue_path() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PARTWIN_OFFLINE_QUEUE") {
         return Some(PathBuf::from(path));
@@ -901,6 +976,7 @@ pub fn run_offline_queue(
             }
         }
     }
+    resume_suspended_bitlocker(options, log);
     report.pending = queue.pending_count();
     Ok(report)
 }

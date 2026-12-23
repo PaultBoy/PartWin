@@ -1,5 +1,6 @@
 pub mod backup;
 pub mod bcd;
+pub mod bitlocker;
 pub mod block;
 pub mod clone;
 pub mod disk;
@@ -23,6 +24,10 @@ pub use backup::{
     restore_backup_between_locations,
 };
 pub use bcd::{BcdRepairReport, detect_boot_target, repair_boot_on_disk};
+pub use bitlocker::{
+    BitLockerLock, BitLockerProtection, BitLockerVolume, BitLockerVolumeStatus, lock_volume,
+    query_volume, resume_protection, suspend_protection, unlock_volume,
+};
 pub use block::{BlockDevice, ImageDevice};
 pub use clone::{
     CloneDiskPreview, CloneDiskReport, CloneLocation, ClonePartitionReport, ClonePartitionTarget,
