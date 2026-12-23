@@ -16,6 +16,9 @@ fn open_writable(disk_index: u32) -> Result<(PhysicalDiskDevice, std::path::Path
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     recover_journal(&mut device, &journal_path)?;
     recover_move_plan(&mut device, &journal_path)?;
+    crate::clone::recover_clone_plan(&mut device, &journal_path)?;
+    crate::clone::recover_disk_clone_plan(&mut device, &journal_path)?;
+    crate::backup::recover_restore_plan(&mut device, &journal_path)?;
     recover_grow_plan(&mut device, &journal_path)?;
     fs::fat_relocate::recover_fat_relocation_plan(&mut device, &journal_path)?;
     Ok((device, journal_path))

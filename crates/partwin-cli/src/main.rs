@@ -48,6 +48,105 @@ enum Command {
     Convert(ConvertArgs),
     /// Cambia la etiqueta de volumen de una partición montada
     Label(LabelArgs),
+    /// Clona una partición a una partición nueva o existente de otro disco o imagen
+    Clone(CloneArgs),
+    /// Clona un disco completo (tabla y particiones) a otro disco o imagen
+    CloneDisk(CloneDiskArgs),
+    /// Crea un backup de un disco completo o de una partición en un archivo .pwb
+    Backup(BackupArgs),
+    /// Restaura un backup .pwb sobre un disco/imagen o una partición existente
+    Restore(RestoreArgs),
+}
+
+#[derive(Args)]
+struct BackupArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Número de partición a respaldar (si se omite, respalda el disco completo)
+    #[arg(long)]
+    partition: Option<u32>,
+    /// Archivo de backup de salida
+    #[arg(long, value_name = "PATH")]
+    file: PathBuf,
+    /// Comprime los chunks con deflate
+    #[arg(long)]
+    compress: bool,
+    /// Sobrescribe el archivo de backup si ya existe
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin escribir el archivo
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct RestoreArgs {
+    /// Archivo de backup a restaurar
+    #[arg(long, value_name = "PATH")]
+    file: PathBuf,
+    /// Disco físico destino
+    #[arg(long, value_name = "N")]
+    to_disk: Option<u32>,
+    /// Imagen destino
+    #[arg(long, value_name = "PATH")]
+    to_image: Option<PathBuf>,
+    /// Partición destino existente (requerida para backups de partición)
+    #[arg(long)]
+    partition: Option<u32>,
+    /// Confirma la operación destructiva
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar los dispositivos
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct CloneDiskArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Disco físico destino
+    #[arg(long, value_name = "N")]
+    to_disk: Option<u32>,
+    /// Imagen destino
+    #[arg(long, value_name = "PATH")]
+    to_image: Option<PathBuf>,
+    /// Conservar firmas/GUIDs del origen (para arranque con BCD existente)
+    #[arg(long)]
+    preserve_ids: bool,
+    /// Confirma la operación destructiva
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar los dispositivos
+    #[arg(long)]
+    dry_run: bool,
+}
+
+#[derive(Args)]
+struct CloneArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Número de partición origen
+    #[arg(long)]
+    partition: u32,
+    /// Disco físico destino
+    #[arg(long, value_name = "N")]
+    to_disk: Option<u32>,
+    /// Imagen destino
+    #[arg(long, value_name = "PATH")]
+    to_image: Option<PathBuf>,
+    /// Número de partición destino existente a sobrescribir (si se omite, crea una partición nueva)
+    #[arg(long)]
+    dest_partition: Option<u32>,
+    /// Nombre de la nueva partición (solo GPT)
+    #[arg(long)]
+    name: Option<String>,
+    /// Confirma la operación destructiva
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar los dispositivos
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -348,7 +447,305 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Letter(args) => letter_command(args),
         Command::Convert(args) => convert_command(args),
         Command::Label(args) => label_command(args),
+        Command::Clone(args) => clone_command(args),
+        Command::CloneDisk(args) => clone_disk_command(args),
+        Command::Backup(args) => backup_command(args),
+        Command::Restore(args) => restore_command(args),
     }
+}
+
+fn resolve_clone_location(target: &Target) -> partwin_core::CloneLocation {
+    match target {
+        Target::Disk(index) => partwin_core::CloneLocation::Physical(*index),
+        Target::Image(path) => partwin_core::CloneLocation::Image(path.clone()),
+    }
+}
+
+fn resolve_destination(
+    to_disk: &Option<u32>,
+    to_image: &Option<PathBuf>,
+) -> Result<Target, String> {
+    match (to_disk, to_image) {
+        (Some(index), None) => Ok(Target::Disk(*index)),
+        (None, Some(path)) => Ok(Target::Image(path.clone())),
+        _ => Err("Indicá exactamente uno de --to-disk N o --to-image PATH.".into()),
+    }
+}
+
+fn backup_command(args: BackupArgs) -> Result<(), String> {
+    let source_target = args.device.resolve()?;
+    let source_location = resolve_clone_location(&source_target);
+    if args.dry_run {
+        let disk = inspect_target(&source_target)?;
+        match args.partition {
+            Some(number) => {
+                let partition = find_partition(&disk, number)?;
+                println!(
+                    "[dry-run] Se crearía un backup de la partición {} ({}) en {} ({}); no se modificó nada.",
+                    number,
+                    format_size(partition.size_bytes),
+                    args.file.display(),
+                    if args.compress {
+                        "comprimido"
+                    } else {
+                        "sin compresión"
+                    }
+                );
+            }
+            None => println!(
+                "[dry-run] Se crearía un backup del disco completo {} ({}) en {} ({}); no se modificó nada.",
+                disk.path,
+                format_size(disk.size_bytes),
+                args.file.display(),
+                if args.compress {
+                    "comprimido"
+                } else {
+                    "sin compresión"
+                }
+            ),
+        }
+        return Ok(());
+    }
+    if args.file.exists() && !args.yes {
+        return Err(format!(
+            "el archivo de backup {} ya existe; volvé a ejecutar con --yes para sobrescribirlo.",
+            args.file.display()
+        ));
+    }
+    let mut progress = |_done: u64, _total: u64| {};
+    let report = partwin_core::backup_between_locations(
+        &source_location,
+        args.partition,
+        &args.file,
+        args.compress,
+        &mut progress,
+        &|| false,
+    )
+    .map_err(describe_error)?;
+    println!(
+        "Backup de {} creado en {}: {} de datos, archivo {}, SHA-256 {}.",
+        report.info.kind.label(),
+        args.file.display(),
+        format_size(report.info.payload_bytes),
+        format_size(report.archive_bytes),
+        report.info.sha256
+    );
+    Ok(())
+}
+
+fn restore_command(args: RestoreArgs) -> Result<(), String> {
+    let dest_target = resolve_destination(&args.to_disk, &args.to_image)?;
+    let dest_location = resolve_clone_location(&dest_target);
+    let info = partwin_core::inspect_backup(&args.file).map_err(|err| err.to_string())?;
+    if args.dry_run {
+        let disk = inspect_target(&dest_target)?;
+        if disk.sector_size != info.sector_size {
+            return Err(format!(
+                "el tamaño de sector del destino ({}) no coincide con el backup ({})",
+                disk.sector_size, info.sector_size
+            ));
+        }
+        if disk.size_bytes < info.payload_bytes {
+            return Err(format!(
+                "el destino ({}) es más chico que el contenido del backup ({})",
+                format_size(disk.size_bytes),
+                format_size(info.payload_bytes)
+            ));
+        }
+        match info.kind {
+            partwin_core::BackupKind::Disk => {
+                if args.partition.is_some() {
+                    return Err(
+                        "un backup de disco completo no acepta --partition.".into(),
+                    );
+                }
+                println!(
+                    "[dry-run] Se restauraría el backup del disco ({} datos, SHA-256 {}) sobre {} ({}); no se realizaron cambios.",
+                    format_size(info.payload_bytes),
+                    info.sha256,
+                    disk.path,
+                    format_size(disk.size_bytes)
+                );
+            }
+            partwin_core::BackupKind::Partition => {
+                let number = args.partition.ok_or_else(|| {
+                    "restaurar un backup de partición requiere indicar --partition N (partición destino existente)."
+                        .to_string()
+                })?;
+                let partition = find_partition(&disk, number)?;
+                if partition.size_bytes < info.payload_bytes {
+                    return Err(format!(
+                        "la partición destino {} ({}) es más chica que el backup ({})",
+                        number,
+                        format_size(partition.size_bytes),
+                        format_size(info.payload_bytes)
+                    ));
+                }
+                println!(
+                    "[dry-run] Se restauraría el backup de la partición ({} datos, SHA-256 {}) sobre la partición {} ({}) de {}; no se realizaron cambios.",
+                    format_size(info.payload_bytes),
+                    info.sha256,
+                    number,
+                    format_size(partition.size_bytes),
+                    disk.path
+                );
+            }
+        }
+        return Ok(());
+    }
+    require_yes(args.yes, "restaurar un backup")?;
+    let mut progress = |_done: u64, _total: u64| {};
+    let report = partwin_core::restore_backup_between_locations(
+        &args.file,
+        &dest_location,
+        args.partition,
+        &mut progress,
+        &|| false,
+    )
+    .map_err(describe_error)?;
+    match report.kind {
+        partwin_core::BackupKind::Disk => println!(
+            "Backup de disco restaurado en {}: {} escritos, SHA-256 {}.",
+            dest_target_name(&dest_target),
+            format_size(report.bytes_written),
+            report.sha256
+        ),
+        partwin_core::BackupKind::Partition => println!(
+            "Backup de partición restaurado en la partición {} de {} (offset {}): {} escritos, SHA-256 {}.",
+            report.dest_partition,
+            dest_target_name(&dest_target),
+            format_size(report.dest_offset_bytes),
+            format_size(report.bytes_written),
+            report.sha256
+        ),
+    }
+    Ok(())
+}
+
+fn dest_target_name(target: &Target) -> String {
+    match target {
+        Target::Disk(index) => format!("el disco {index}"),
+        Target::Image(path) => path.display().to_string(),
+    }
+}
+
+fn clone_disk_command(args: CloneDiskArgs) -> Result<(), String> {
+    let source_target = args.device.resolve()?;
+    let dest_target = match (&args.to_disk, &args.to_image) {
+        (Some(index), None) => Target::Disk(*index),
+        (None, Some(path)) => Target::Image(path.clone()),
+        _ => return Err("Indicá exactamente uno de --to-disk N o --to-image PATH.".into()),
+    };
+    let source_location = match &source_target {
+        Target::Disk(index) => partwin_core::CloneLocation::Physical(*index),
+        Target::Image(path) => partwin_core::CloneLocation::Image(path.clone()),
+    };
+    let dest_location = match &dest_target {
+        Target::Disk(index) => partwin_core::CloneLocation::Physical(*index),
+        Target::Image(path) => partwin_core::CloneLocation::Image(path.clone()),
+    };
+    let new_ids = !args.preserve_ids;
+    if args.dry_run {
+        let preview = partwin_core::preview_clone_disk(&source_location, &dest_location, new_ids)
+            .map_err(|err| err.to_string())?;
+        println!(
+            "[dry-run] Se clonarían {} particiones ({} de datos) desde un disco de {} a un destino de {} con {}; no se realizaron cambios.",
+            preview.partitions,
+            format_size(preview.bytes_copied),
+            format_size(preview.source_size_bytes),
+            format_size(preview.dest_size_bytes),
+            if preview.new_ids {
+                "identificadores nuevos"
+            } else {
+                "identificadores preservados"
+            }
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "clonar un disco completo")?;
+    let mut progress = |_done: u64, _total: u64| {};
+    let report = partwin_core::clone_disk_between_locations(
+        &source_location,
+        &dest_location,
+        new_ids,
+        &mut progress,
+        &|| false,
+    )
+    .map_err(|err| err.to_string())?;
+    println!(
+        "Disco clonado: {} particiones, {} copiados, SHA-256 {}.",
+        report.partitions_copied,
+        format_size(report.bytes_copied),
+        report.sha256
+    );
+    Ok(())
+}
+
+fn clone_command(args: CloneArgs) -> Result<(), String> {
+    let source_target = args.device.resolve()?;
+    let dest_target = match (&args.to_disk, &args.to_image) {
+        (Some(index), None) => Target::Disk(*index),
+        (None, Some(path)) => Target::Image(path.clone()),
+        _ => return Err("Indicá exactamente uno de --to-disk N o --to-image PATH.".into()),
+    };
+    let source_location = match &source_target {
+        Target::Disk(index) => partwin_core::CloneLocation::Physical(*index),
+        Target::Image(path) => partwin_core::CloneLocation::Image(path.clone()),
+    };
+    let dest_location = match &dest_target {
+        Target::Disk(index) => partwin_core::CloneLocation::Physical(*index),
+        Target::Image(path) => partwin_core::CloneLocation::Image(path.clone()),
+    };
+    let clone_target = match args.dest_partition {
+        Some(partition_number) => partwin_core::ClonePartitionTarget::Existing { partition_number },
+        None => partwin_core::ClonePartitionTarget::New {
+            name: args.name.clone(),
+        },
+    };
+    if args.dry_run {
+        let preview = partwin_core::preview_clone_partition(
+            &source_location,
+            args.partition,
+            &dest_location,
+            &clone_target,
+        )
+        .map_err(|err| err.to_string())?;
+        let action = if preview.new_partition {
+            format!("se crearía la partición {}", preview.dest_partition)
+        } else {
+            format!("se sobrescribiría la partición {}", preview.dest_partition)
+        };
+        println!(
+            "[dry-run] Se clonaría la partición {} ({} en offset {}) a la partición destino {} ({} en offset {}): {}; no se realizaron cambios.",
+            preview.source_partition,
+            format_size(preview.source_size_bytes),
+            format_size(preview.source_offset_bytes),
+            preview.dest_partition,
+            format_size(preview.dest_size_bytes),
+            format_size(preview.dest_offset_bytes),
+            action
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "clonar una partición")?;
+    let mut progress = |_done: u64, _total: u64| {};
+    let report = partwin_core::clone_partition_between_locations(
+        &source_location,
+        args.partition,
+        &dest_location,
+        clone_target,
+        &mut progress,
+        &|| false,
+    )
+    .map_err(|err| err.to_string())?;
+    println!(
+        "Partición {} clonada en la partición {} ({} copiados, SHA-256 {}).",
+        report.source_partition,
+        report.dest_partition,
+        format_size(report.bytes_copied),
+        report.sha256
+    );
+    Ok(())
 }
 
 fn list_command(args: ListArgs) -> Result<(), String> {
@@ -357,6 +754,12 @@ fn list_command(args: ListArgs) -> Result<(), String> {
         let journal_path = image_journal_path(&path);
         recover_journal(&mut device, &journal_path).map_err(|err| err.to_string())?;
         recover_move_plan(&mut device, &journal_path).map_err(|err| err.to_string())?;
+        partwin_core::recover_clone_plan(&mut device, &journal_path)
+            .map_err(|err| err.to_string())?;
+        partwin_core::recover_disk_clone_plan(&mut device, &journal_path)
+            .map_err(|err| err.to_string())?;
+        partwin_core::recover_restore_plan(&mut device, &journal_path)
+            .map_err(|err| err.to_string())?;
         let sector_size = device.sector_size();
         let table = TableModel::read_from(&mut device).map_err(|err| err.to_string())?;
         let info = DiskInfo {
@@ -436,6 +839,11 @@ fn format_image(
 ) -> Result<(), String> {
     recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
     recover_move_plan(device, &journal_path).map_err(|err| err.to_string())?;
+    partwin_core::recover_clone_plan(device, &journal_path).map_err(|err| err.to_string())?;
+    partwin_core::recover_disk_clone_plan(device, &journal_path)
+        .map_err(|err| err.to_string())?;
+    partwin_core::recover_restore_plan(device, &journal_path)
+        .map_err(|err| err.to_string())?;
     let sector_size = device.sector_size();
     let size_bytes = device.size_bytes();
     if size_bytes == 0 || !size_bytes.is_multiple_of(sector_size as u64) {
@@ -607,6 +1015,11 @@ fn resize_image_partition(
 ) -> Result<(), String> {
     recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
     recover_move_plan(device, &journal_path).map_err(|err| err.to_string())?;
+    partwin_core::recover_clone_plan(device, &journal_path).map_err(|err| err.to_string())?;
+    partwin_core::recover_disk_clone_plan(device, &journal_path)
+        .map_err(|err| err.to_string())?;
+    partwin_core::recover_restore_plan(device, &journal_path)
+        .map_err(|err| err.to_string())?;
     let sector_size = device.sector_size();
     let table = TableModel::read_from(device).map_err(|err| err.to_string())?;
     let partition = table
@@ -683,6 +1096,11 @@ fn run_engine_op<T>(
 ) -> Result<T, String> {
     recover_journal(device, &journal_path).map_err(|err| err.to_string())?;
     recover_move_plan(device, &journal_path).map_err(|err| err.to_string())?;
+    partwin_core::recover_clone_plan(device, &journal_path).map_err(|err| err.to_string())?;
+    partwin_core::recover_disk_clone_plan(device, &journal_path)
+        .map_err(|err| err.to_string())?;
+    partwin_core::recover_restore_plan(device, &journal_path)
+        .map_err(|err| err.to_string())?;
     let mut engine =
         DiskEngine::open(device, Some(journal_path)).map_err(|err| err.to_string())?;
     let value = operation(&mut engine).map_err(|err| err.to_string())?;

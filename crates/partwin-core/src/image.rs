@@ -25,6 +25,9 @@ fn open_and_recover(path: &Path) -> Result<(ImageDevice, PathBuf)> {
     let journal = journal_path(path);
     recover_journal(&mut device, &journal)?;
     recover_move_plan(&mut device, &journal)?;
+    crate::clone::recover_clone_plan(&mut device, &journal)?;
+    crate::clone::recover_disk_clone_plan(&mut device, &journal)?;
+    crate::backup::recover_restore_plan(&mut device, &journal)?;
     Ok((device, journal))
 }
 

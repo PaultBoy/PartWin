@@ -1,4 +1,6 @@
+pub mod backup;
 pub mod block;
+pub mod clone;
 pub mod disk;
 pub mod engine;
 pub mod error;
@@ -12,9 +14,21 @@ pub mod physical;
 pub mod plan;
 pub mod service;
 
+pub use backup::{
+    BackupInfo, BackupKind, BackupReport, RestoreReport, backup_between_locations,
+    inspect_backup, recover_restore_plan, restore_backup_between_locations,
+};
 pub use block::{BlockDevice, ImageDevice};
+pub use clone::{
+    CloneDiskPreview, CloneDiskReport, CloneLocation, ClonePartitionReport, ClonePartitionTarget,
+    ClonePreview, clone_disk_between_locations, clone_partition_between_locations,
+    preview_clone_disk, preview_clone_partition, recover_clone_plan, recover_disk_clone_plan,
+};
 pub use disk::{DiskInfo, enumerate_disks};
-pub use engine::{CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, recover_move_plan};
+pub use engine::{
+    CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, PlannedPartitionPlacement,
+    recover_move_plan,
+};
 pub use error::{Error, Result};
 pub use fs::FilesystemKind;
 pub use journal::{

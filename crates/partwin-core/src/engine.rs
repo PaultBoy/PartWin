@@ -63,6 +63,21 @@ impl CreatePartitionOptions {
     }
 }
 
+/// Placement computed for a new partition before its table entry is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PlannedPartitionPlacement {
+    /// Slot index in the table (GPT entry index or MBR primary slot).
+    pub slot: usize,
+    /// True for an MBR logical partition inside the extended container.
+    pub logical: bool,
+    pub first_lba: u64,
+    pub last_lba: u64,
+    /// 1-based partition number that the new partition will receive.
+    pub number: u32,
+    /// Absolute LBA of the EBR sector for logical partitions; 0 otherwise.
+    pub ebr_lba: u64,
+}
+
 /// Metadata-only changes to an existing partition entry.
 #[derive(Debug, Clone, Default)]
 pub struct PartitionMetadataUpdate {
@@ -133,6 +148,35 @@ impl<'a> DiskEngine<'a> {
         })
     }
 
+    /// Opens an engine that will replace the whole partition table, tolerating
+    /// a destination without a valid existing table (for example a blank disk
+    /// receiving a clone or a disk backup).
+    pub(crate) fn open_for_table_replace(
+        device: &'a mut dyn BlockDevice,
+        journal_path: Option<PathBuf>,
+    ) -> Result<Self> {
+        let sector_size = device.sector_size();
+        let size_bytes = device.size_bytes();
+        if size_bytes == 0 || !size_bytes.is_multiple_of(sector_size as u64) {
+            return Err(Error::Operation(
+                "device size must be a positive multiple of its sector size".into(),
+            ));
+        }
+        let table = TableModel::read_from(device)
+            .unwrap_or_else(|_| TableModel::Mbr(Box::new(MbrModel::format())));
+        let total_sectors = size_bytes / sector_size as u64;
+        let journal_for_move = journal_path.clone();
+        let session = WriteSession::begin(device, journal_path)?;
+        Ok(Self {
+            session,
+            sector_size,
+            total_sectors,
+            journal_path: journal_for_move,
+            move_plan_journal: None,
+            table,
+        })
+    }
+
     pub fn sector_size(&self) -> u32 {
         self.sector_size
     }
@@ -187,169 +231,62 @@ impl<'a> DiskEngine<'a> {
         })
     }
 
+    /// Computes the placement a new partition would get without writing the table.
+    pub fn plan_new_partition(&self, options: &CreatePartitionOptions) -> Result<PlannedPartitionPlacement> {
+        plan_partition_placement(&self.table, self.total_sectors, self.sector_size, options)
+    }
+
     /// Creates a partition in the first fitting free region.
     ///
     /// Returns the 1-based partition number (table slot).
     pub fn create_partition(&mut self, options: &CreatePartitionOptions) -> Result<u32> {
-        let ss = self.sector_size as u64;
-        if options.size_bytes == 0 || !options.size_bytes.is_multiple_of(ss) {
-            return Err(Error::Operation(
-                "partition size must be a positive multiple of the sector size".into(),
-            ));
-        }
-        if options.alignment_bytes < ss || !options.alignment_bytes.is_multiple_of(ss) {
-            return Err(Error::Operation(
-                "alignment must be a multiple of the sector size".into(),
-            ));
-        }
-
-        let lbas = options.size_bytes / ss;
-        let align_lbas = options.alignment_bytes / ss;
-
-        let number = match &mut self.table {
+        let placement = self.plan_new_partition(options)?;
+        let lbas = placement.last_lba - placement.first_lba + 1;
+        match &mut self.table {
             TableModel::Gpt(model) => {
-                if options.logical {
-                    return Err(Error::Operation(
-                        "las particiones lógicas solo son válidas en tablas MBR".into(),
-                    ));
-                }
-                let first_usable = model.header.first_usable_lba;
-                let last_usable = model.header.last_usable_lba;
-                let occupied = gpt_occupied(model, None);
-                let start = find_first_fit(&occupied, first_usable, last_usable, lbas, align_lbas)
-                    .ok_or_else(|| {
-                        Error::Operation(
-                            "not enough contiguous free space for the requested partition".into(),
-                        )
-                    })?;
-                let end = start
-                    .checked_add(lbas - 1)
-                    .ok_or_else(|| Error::Operation("partition LBA range overflow".into()))?;
-                let slot = model
-                    .entries
-                    .iter()
-                    .position(Option::is_none)
-                    .ok_or_else(|| {
-                        Error::Operation("no free GPT partition entry (all slots are used)".into())
-                    })?;
-
-                model.entries[slot] = Some(GptEntry {
+                model.entries[placement.slot] = Some(GptEntry {
                     type_guid: options
                         .gpt_type_guid
                         .unwrap_or_else(table::default_gpt_type),
                     unique_guid: table::new_guid(),
-                    first_lba: start,
-                    last_lba: end,
+                    first_lba: placement.first_lba,
+                    last_lba: placement.last_lba,
                     attributes: 0,
                     name: options.name.clone().unwrap_or_default(),
                 });
-
-                (slot + 1) as u32
             }
             TableModel::Mbr(model) => {
                 let mbr_type = options.mbr_type.unwrap_or(DEFAULT_MBR_TYPE);
-                if mbr_type == 0 || mbr_type == 0xEE {
-                    return Err(Error::Operation(format!(
-                        "tipo de partición MBR no válido: 0x{mbr_type:02X}"
-                    )));
-                }
-                if lbas > u32::MAX as u64 {
-                    return Err(Error::Operation(
-                        "partition is too large for an MBR partition table".into(),
-                    ));
-                }
-
-                if options.logical {
-                    if mbr::is_extended_type(mbr_type) {
-                        return Err(Error::Operation(
-                            "una partición lógica no puede ser de tipo extendido".into(),
-                        ));
-                    }
-                    let ext_slot = model.extended_slot.ok_or_else(|| {
-                        Error::Operation(
-                            "no hay una partición extendida; creá primero una partición extendida (por ejemplo tipo 0x0F)"
-                                .into(),
-                        )
-                    })?;
-                    let ext = model.raw.entries[ext_slot].ok_or_else(|| {
-                        Error::Operation("la partición extendida no existe en el MBR".into())
-                    })?;
-                    let ext_start = ext.start_lba as u64;
-                    let ext_end = ext_start + ext.sector_count as u64;
-                    let (ebr_lba, start) =
-                        find_logical_fit(&model.logicals, ext_start, ext_end, lbas, align_lbas)
-                            .ok_or_else(|| {
-                                Error::Operation(
-                                    "no hay espacio libre suficiente dentro de la partición extendida"
-                                        .into(),
-                                )
-                            })?;
-                    let relative_start = u32::try_from(start - ebr_lba).map_err(|_| {
-                        Error::Operation(
-                            "desplazamiento relativo de la partición lógica fuera de rango".into(),
-                        )
-                    })?;
-                    let entry = MbrEntry::new_lba(mbr_type, relative_start, lbas as u32);
-                    model.logicals.push(MbrLogicalPartition { ebr_lba, entry });
-                    let index = model.logicals.len() as u32 - 1;
-                    5 + index
-                } else {
-                    let range_start = align_lbas.max(1);
-                    let range_end = self
-                        .total_sectors
-                        .saturating_sub(1)
-                        .min(u32::MAX as u64);
-                    let occupied = mbr_occupied(model, None);
-                    let start =
-                        find_first_fit(&occupied, range_start, range_end, lbas, align_lbas)
-                            .ok_or_else(|| {
-                                Error::Operation(
-                                    "not enough contiguous free space for the requested partition"
-                                        .into(),
-                                )
-                            })?;
-                    let slot = model
-                        .raw
-                        .entries
-                        .iter()
-                        .position(Option::is_none)
+                if placement.logical {
+                    let relative_start = placement
+                        .first_lba
+                        .checked_sub(placement.ebr_lba)
+                        .and_then(|value| u32::try_from(value).ok())
                         .ok_or_else(|| {
                             Error::Operation(
-                                "no free primary partition slot in the MBR (4 slots available)"
+                                "desplazamiento relativo de la partición lógica fuera de rango"
                                     .into(),
                             )
                         })?;
-
-                    if mbr::is_extended_type(mbr_type)
-                        && (model.extended_slot.is_some()
-                            || model
-                                .raw
-                                .entries
-                                .iter()
-                                .flatten()
-                                .any(|entry| mbr::is_extended_type(entry.partition_type)))
-                    {
-                        return Err(Error::Operation(
-                            "ya existe una partición extendida en el disco".into(),
-                        ));
-                    }
-
-                    model.raw.entries[slot] = Some(MbrEntry::new_lba(
+                    let entry = MbrEntry::new_lba(mbr_type, relative_start, lbas as u32);
+                    model.logicals.push(MbrLogicalPartition {
+                        ebr_lba: placement.ebr_lba,
+                        entry,
+                    });
+                } else {
+                    model.raw.entries[placement.slot] = Some(MbrEntry::new_lba(
                         mbr_type,
-                        start as u32,
+                        placement.first_lba as u32,
                         lbas as u32,
                     ));
                     if mbr::is_extended_type(mbr_type) {
-                        model.extended_slot = Some(slot);
+                        model.extended_slot = Some(placement.slot);
                     }
-
-                    (slot + 1) as u32
                 }
             }
-        };
-
+        }
         self.flush_table()?;
-        Ok(number)
+        Ok(placement.number)
     }
 
     /// Deletes a partition entry without touching the data it contained.
@@ -1042,10 +979,36 @@ impl<'a> DiskEngine<'a> {
         }
     }
 
-    fn flush_table(&mut self) -> Result<()> {
+    pub(crate) fn flush_table(&mut self) -> Result<()> {
         self.table.validate(self.total_sectors, self.sector_size)?;
         self.table
             .write(&mut self.session, self.total_sectors, self.sector_size)
+    }
+
+    /// Updates filesystem boot sectors at `offset_bytes` after the partition
+    /// content was copied or moved there. Must be committed through the engine.
+    pub(crate) fn patch_boot_sectors(&mut self, offset_bytes: u64, size_bytes: u64) -> Result<()> {
+        patch_moved_filesystem_boot_sectors(
+            &mut self.session,
+            self.sector_size,
+            offset_bytes,
+            size_bytes,
+            offset_bytes / self.sector_size as u64,
+        )
+    }
+
+    /// Replaces the complete partition table, journaled through the engine.
+    pub(crate) fn replace_partition_table(&mut self, table: TableModel) -> Result<()> {
+        let was_gpt = matches!(self.table, TableModel::Gpt(_));
+        self.table = table;
+        self.flush_table()?;
+        if was_gpt && matches!(self.table, TableModel::Mbr(_)) {
+            // Invalidate a stale primary GPT header so the result is
+            // unambiguously an MBR disk.
+            let zeros = vec![0u8; self.sector_size as usize];
+            self.session.write_at(self.sector_size as u64, &zeros)?;
+        }
+        Ok(())
     }
 
     /// Flushes the device and removes the journal, making the changes permanent.
@@ -1101,6 +1064,161 @@ fn clear_gpt_metadata(
         .ok_or_else(|| Error::InvalidTable("GPT backup header offset overflow".into()))?;
     session.write_at(backup_header_offset, &zero_sector)?;
     Ok(())
+}
+
+/// Computes the placement for a new partition following the same rules used by
+/// [`DiskEngine::create_partition`].
+pub fn plan_partition_placement(
+    table: &TableModel,
+    total_sectors: u64,
+    sector_size: u32,
+    options: &CreatePartitionOptions,
+) -> Result<PlannedPartitionPlacement> {
+    let ss = sector_size as u64;
+    if options.size_bytes == 0 || !options.size_bytes.is_multiple_of(ss) {
+        return Err(Error::Operation(
+            "partition size must be a positive multiple of the sector size".into(),
+        ));
+    }
+    if options.alignment_bytes < ss || !options.alignment_bytes.is_multiple_of(ss) {
+        return Err(Error::Operation(
+            "alignment must be a multiple of the sector size".into(),
+        ));
+    }
+    let lbas = options.size_bytes / ss;
+    let align_lbas = options.alignment_bytes / ss;
+
+    match table {
+        TableModel::Gpt(model) => {
+            if options.logical {
+                return Err(Error::Operation(
+                    "las particiones lógicas solo son válidas en tablas MBR".into(),
+                ));
+            }
+            let first_usable = model.header.first_usable_lba;
+            let last_usable = model.header.last_usable_lba;
+            let occupied = gpt_occupied(model, None);
+            let start = find_first_fit(&occupied, first_usable, last_usable, lbas, align_lbas)
+                .ok_or_else(|| {
+                    Error::Operation(
+                        "not enough contiguous free space for the requested partition".into(),
+                    )
+                })?;
+            let end = start
+                .checked_add(lbas - 1)
+                .ok_or_else(|| Error::Operation("partition LBA range overflow".into()))?;
+            let slot = model
+                .entries
+                .iter()
+                .position(Option::is_none)
+                .ok_or_else(|| {
+                    Error::Operation("no free GPT partition entry (all slots are used)".into())
+                })?;
+            Ok(PlannedPartitionPlacement {
+                slot,
+                logical: false,
+                first_lba: start,
+                last_lba: end,
+                number: (slot + 1) as u32,
+                ebr_lba: 0,
+            })
+        }
+        TableModel::Mbr(model) => {
+            let mbr_type = options.mbr_type.unwrap_or(DEFAULT_MBR_TYPE);
+            if mbr_type == 0 || mbr_type == 0xEE {
+                return Err(Error::Operation(format!(
+                    "tipo de partición MBR no válido: 0x{mbr_type:02X}"
+                )));
+            }
+            if lbas > u32::MAX as u64 {
+                return Err(Error::Operation(
+                    "partition is too large for an MBR partition table".into(),
+                ));
+            }
+
+            if options.logical {
+                if mbr::is_extended_type(mbr_type) {
+                    return Err(Error::Operation(
+                        "una partición lógica no puede ser de tipo extendido".into(),
+                    ));
+                }
+                let ext_slot = model.extended_slot.ok_or_else(|| {
+                    Error::Operation(
+                        "no hay una partición extendida; creá primero una partición extendida (por ejemplo tipo 0x0F)"
+                            .into(),
+                    )
+                })?;
+                let ext = model.raw.entries[ext_slot].ok_or_else(|| {
+                    Error::Operation("la partición extendida no existe en el MBR".into())
+                })?;
+                let ext_start = ext.start_lba as u64;
+                let ext_end = ext_start + ext.sector_count as u64;
+                let (ebr_lba, start) =
+                    find_logical_fit(&model.logicals, ext_start, ext_end, lbas, align_lbas)
+                        .ok_or_else(|| {
+                            Error::Operation(
+                                "no hay espacio libre suficiente dentro de la partición extendida"
+                                    .into(),
+                            )
+                        })?;
+                let end = start
+                    .checked_add(lbas - 1)
+                    .ok_or_else(|| Error::Operation("partition LBA range overflow".into()))?;
+                Ok(PlannedPartitionPlacement {
+                    slot: model.logicals.len(),
+                    logical: true,
+                    first_lba: start,
+                    last_lba: end,
+                    number: 5 + model.logicals.len() as u32,
+                    ebr_lba,
+                })
+            } else {
+                let range_start = align_lbas.max(1);
+                let range_end = total_sectors.saturating_sub(1).min(u32::MAX as u64);
+                let occupied = mbr_occupied(model, None);
+                let start = find_first_fit(&occupied, range_start, range_end, lbas, align_lbas)
+                    .ok_or_else(|| {
+                        Error::Operation(
+                            "not enough contiguous free space for the requested partition".into(),
+                        )
+                    })?;
+                let end = start
+                    .checked_add(lbas - 1)
+                    .ok_or_else(|| Error::Operation("partition LBA range overflow".into()))?;
+                let slot = model
+                    .raw
+                    .entries
+                    .iter()
+                    .position(Option::is_none)
+                    .ok_or_else(|| {
+                        Error::Operation(
+                            "no free primary partition slot in the MBR (4 slots available)".into(),
+                        )
+                    })?;
+                if mbr::is_extended_type(mbr_type)
+                    && (model.extended_slot.is_some()
+                        || model
+                            .raw
+                            .entries
+                            .iter()
+                            .flatten()
+                            .any(|entry| mbr::is_extended_type(entry.partition_type)))
+                {
+                    return Err(Error::Operation(
+                        "ya existe una partición extendida en el disco".into(),
+                    ));
+                }
+                Ok(PlannedPartitionPlacement {
+                    slot,
+                    logical: false,
+                    first_lba: start,
+                    last_lba: end,
+                    number: (slot + 1) as u32,
+                    ebr_lba: 0,
+                })
+            }
+        }
+    }
 }
 
 fn align_up(value: u64, alignment: u64) -> Option<u64> {
@@ -1260,7 +1378,7 @@ fn mbr_occupied(model: &MbrModel, exclude: Option<usize>) -> Vec<(u64, u64)> {
 ///
 /// All copies are validated before the partition table is switched to the new
 /// location.
-fn patch_moved_filesystem_boot_sectors(
+pub(crate) fn patch_moved_filesystem_boot_sectors(
     session: &mut WriteSession<'_>,
     device_sector_size: u32,
     new_offset_bytes: u64,
