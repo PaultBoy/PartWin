@@ -13,6 +13,7 @@ pub mod move_plan;
 pub mod offline;
 pub mod partition;
 pub mod physical;
+pub mod vss;
 pub mod plan;
 pub mod service;
 
@@ -41,3 +42,4 @@ pub use journal::{
 };
 pub use partition::{GptTable, MbrTable, PartitionInfo, PartitionTable};
 pub use physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
+pub use vss::{HybridPartitionDevice, VssPartitionDevice, VssSnapshot};

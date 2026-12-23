@@ -404,17 +404,19 @@ fn partition_backup_metadata(
     }
 }
 
-fn source_payload_geometry(
-    source: &mut dyn BlockDevice,
-    partition: Option<u32>,
-) -> Result<(
+type BackupGeometry = (
     BackupKind,
     u64,
     u64,
     u32,
     u32,
     Option<PartitionBackupMetadata>,
-)> {
+);
+
+fn source_payload_geometry(
+    source: &mut dyn BlockDevice,
+    partition: Option<u32>,
+) -> Result<BackupGeometry> {
     let sector_size = source.sector_size();
     match partition {
         Some(number) => {
@@ -475,6 +477,18 @@ fn temp_file_path(path: &Path) -> PathBuf {
 /// The archive is written to a temporary file, verified with per-chunk CRC32
 /// and a full-payload SHA-256 trailer, synced and then atomically renamed to
 /// `backup_path`.
+fn open_vss_backup_source(
+    disk_index: u32,
+    partition_number: u32,
+) -> Result<(Box<dyn BlockDevice>, BackupGeometry)> {
+    let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+    let geometry = source_payload_geometry(&mut reader, Some(partition_number))?;
+    drop(reader);
+    let (_, source_offset, payload_bytes, _, _, _) = &geometry;
+    let device = crate::vss::VssPartitionDevice::open(disk_index, *source_offset, *payload_bytes)?;
+    Ok((Box::new(device), geometry))
+}
+
 pub fn backup_between_locations(
     source_location: &CloneLocation,
     partition: Option<u32>,
@@ -483,9 +497,31 @@ pub fn backup_between_locations(
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<BackupReport> {
-    let mut source = crate::clone::open_source_location_with_mode(source_location, true, None)?;
+    let (mut source, geometry) =
+        match crate::clone::open_source_location_with_mode(source_location, true, None) {
+            Ok(mut source) => {
+                let geometry = source_payload_geometry(&mut *source, partition)?;
+                (source, geometry)
+            }
+            Err(primary) => {
+                if let (CloneLocation::Physical(disk_index), Some(partition_number)) =
+                    (source_location, partition)
+                {
+                    match open_vss_backup_source(*disk_index, partition_number) {
+                        Ok(result) => result,
+                        Err(vss_err) => {
+                            return Err(Error::Operation(format!(
+                                "{primary}; además falló el snapshot VSS: {vss_err}"
+                            )));
+                        }
+                    }
+                } else {
+                    return Err(primary);
+                }
+            }
+        };
     let (kind, source_offset, payload_bytes, sector_size, source_partition, partition_meta) =
-        source_payload_geometry(&mut *source, partition)?;
+        geometry;
     let chunk_size = ((CHUNK_BYTES / sector_size as u64).max(1)) * sector_size as u64;
     let chunk_count = payload_bytes.div_ceil(chunk_size);
     let header = BackupHeader {
@@ -1745,6 +1781,49 @@ mod tests {
         let _ = std::fs::remove_file(image_journal_path(&source_path));
         let _ = std::fs::remove_file(image_journal_path(&dest_path));
         let _ = std::fs::remove_file(image_journal_path(&too_small_path));
+    }
+
+    #[test]
+    #[ignore = "requiere administrador y crea una instantánea VSS temporal del volumen C:"]
+    fn vss_backup_source_reads_live_system_partition() {
+        let mut found = None;
+        for disk in 0..16u32 {
+            let Ok(volumes) = crate::physical::volumes_on_disk(disk) else {
+                continue;
+            };
+            for volume in volumes {
+                if crate::fs::volume::current_drive_letter(&volume.path)
+                    .ok()
+                    .flatten()
+                    == Some('C')
+                {
+                    found = Some((disk, volume.starting_offset as u64));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (disk_index, offset) = found.expect("no se encontró el volumen C:");
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index).unwrap();
+        let sector_size = reader.sector_size();
+        let table = TableModel::read_from(&mut reader).unwrap();
+        let partition = table
+            .partitions(sector_size)
+            .into_iter()
+            .find(|partition| partition.offset_bytes == offset)
+            .expect("no se encontró la partición de C:");
+        drop(reader);
+        let (mut source, geometry) = open_vss_backup_source(disk_index, partition.number).unwrap();
+        let (kind, source_offset, payload_bytes, _, _, _) = geometry;
+        assert_eq!(kind, BackupKind::Partition);
+        assert_eq!(source_offset, offset);
+        assert!(payload_bytes > 0);
+        let mut boot = vec![0u8; 512];
+        source.read_at(source_offset, &mut boot).unwrap();
+        assert_eq!(&boot[3..7], b"NTFS");
+        assert_eq!(&boot[510..512], &[0x55, 0xAA]);
     }
 
     #[test]

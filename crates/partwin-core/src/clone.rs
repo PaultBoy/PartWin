@@ -757,6 +757,66 @@ pub(crate) fn open_source_location_with_mode(
     }
 }
 
+fn open_partition_source_for_clone(
+    source_location: &CloneLocation,
+    source_partition: u32,
+    unlocked_disk: Option<u32>,
+) -> Result<Box<dyn BlockDevice>> {
+    match open_source_location_with_mode(source_location, true, unlocked_disk) {
+        Ok(device) => Ok(device),
+        Err(primary) => {
+            if unlocked_disk.is_some() {
+                return Err(primary);
+            }
+            if let CloneLocation::Physical(disk_index) = source_location {
+                let mut reader = PhysicalDiskDevice::open_read_only(*disk_index)?;
+                let sector_size = reader.sector_size();
+                let table = TableModel::read_from(&mut reader)?;
+                let descriptor =
+                    source_partition_descriptor(&table, source_partition, sector_size)?;
+                drop(reader);
+                match crate::vss::VssPartitionDevice::open(
+                    *disk_index,
+                    descriptor.offset_bytes,
+                    descriptor.size_bytes,
+                ) {
+                    Ok(device) => Ok(Box::new(device)),
+                    Err(vss_err) => Err(Error::Operation(format!(
+                        "{primary}; además falló el snapshot VSS: {vss_err}"
+                    ))),
+                }
+            } else {
+                Err(primary)
+            }
+        }
+    }
+}
+
+fn open_recovery_source(
+    source_location: &CloneLocation,
+    dest_disk: Option<u32>,
+    source_offset: u64,
+    total_bytes: u64,
+) -> Result<Box<dyn BlockDevice>> {
+    match open_source_location_with_mode(source_location, true, dest_disk) {
+        Ok(device) => Ok(device),
+        Err(primary) => {
+            if let CloneLocation::Physical(disk_index) = source_location
+                && dest_disk != Some(*disk_index)
+            {
+                match crate::vss::VssPartitionDevice::open(*disk_index, source_offset, total_bytes) {
+                    Ok(device) => Ok(Box::new(device)),
+                    Err(vss_err) => Err(Error::Operation(format!(
+                        "{primary}; además falló el snapshot VSS: {vss_err}"
+                    ))),
+                }
+            } else {
+                Err(primary)
+            }
+        }
+    }
+}
+
 fn run_copy_plan(
     source: &mut dyn BlockDevice,
     dest: &mut dyn BlockDevice,
@@ -1069,7 +1129,8 @@ pub fn clone_partition_between_locations(
             recover_journal(&mut dest, &journal)?;
             recover_move_plan(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
-            let mut source = open_source_location_with_mode(source_location, true, None)?;
+            let mut source =
+                open_partition_source_for_clone(source_location, source_partition_number, None)?;
             clone_partition_on_devices(
                 &mut *source,
                 source_partition_number,
@@ -1090,9 +1151,9 @@ pub fn clone_partition_between_locations(
             recover_clone_plan_for_disk(&mut dest, &journal, *disk_index)?;
             let unlocked_disk =
                 locations_equal(source_location, dest_location).then_some(*disk_index);
-            let mut source = open_source_location_with_mode(
+            let mut source = open_partition_source_for_clone(
                 source_location,
-                true,
+                source_partition_number,
                 unlocked_disk,
             )?;
             let report = clone_partition_on_devices(
@@ -1170,7 +1231,12 @@ fn recover_clone_plan_internal(
     }
     let mut plan = CopyPlan::load(&plan_path)?;
     let context = decode_context(&plan.context)?;
-    let mut source = open_source_location_with_mode(&context.source, true, dest_disk)?;
+    let mut source = open_recovery_source(
+        &context.source,
+        dest_disk,
+        plan.source_offset,
+        plan.total_bytes,
+    )?;
     let mut noop = |_done: u64, _total: u64| {};
     let cancel = || false;
     let completed = run_copy_plan(
@@ -2631,6 +2697,50 @@ mod tests {
         let _ = std::fs::remove_file(image_journal_path(&source_path));
         let _ = std::fs::remove_file(&source_path);
         let _ = std::fs::remove_file(&dest_path);
+    }
+
+    #[test]
+    #[ignore = "requiere administrador y crea una instantánea VSS temporal del volumen C:"]
+    fn vss_clone_source_reads_live_system_partition() {
+        let mut found = None;
+        for disk in 0..16u32 {
+            let Ok(volumes) = crate::physical::volumes_on_disk(disk) else {
+                continue;
+            };
+            for volume in volumes {
+                if crate::fs::volume::current_drive_letter(&volume.path)
+                    .ok()
+                    .flatten()
+                    == Some('C')
+                {
+                    found = Some((disk, volume.starting_offset as u64));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (disk_index, offset) = found.expect("no se encontró el volumen C:");
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index).unwrap();
+        let sector_size = reader.sector_size();
+        let table = TableModel::read_from(&mut reader).unwrap();
+        let partition = table
+            .partitions(sector_size)
+            .into_iter()
+            .find(|partition| partition.offset_bytes == offset)
+            .expect("no se encontró la partición de C:");
+        drop(reader);
+        let mut source = open_partition_source_for_clone(
+            &CloneLocation::Physical(disk_index),
+            partition.number,
+            None,
+        )
+        .unwrap();
+        let mut boot = vec![0u8; 512];
+        source.read_at(offset, &mut boot).unwrap();
+        assert_eq!(&boot[3..7], b"NTFS");
+        assert_eq!(&boot[510..512], &[0x55, 0xAA]);
     }
 
     #[test]
