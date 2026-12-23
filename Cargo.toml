@@ -3,9 +3,10 @@ resolver = "3"
 members = [
     "crates/partwin-core",
     "crates/partwin-cli",
+    "crates/partwin-agent",
     "apps/desktop/src-tauri",
 ]
-default-members = ["crates/partwin-core", "crates/partwin-cli"]
+default-members = ["crates/partwin-core", "crates/partwin-cli", "crates/partwin-agent"]
 
 [workspace.package]
 version = "0.1.0"

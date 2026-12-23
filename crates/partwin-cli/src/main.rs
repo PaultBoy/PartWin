@@ -4,6 +4,9 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use partwin_core::fs::{self, FilesystemKind};
+use partwin_core::offline::{
+    self, OfflineOperation, OfflineQueue, default_offline_queue_path,
+};
 use partwin_core::partition::convert;
 use partwin_core::partition::gpt;
 use partwin_core::partition::table::TableModel;
@@ -56,6 +59,239 @@ enum Command {
     Backup(BackupArgs),
     /// Restaura un backup .pwb sobre un disco/imagen o una partición existente
     Restore(RestoreArgs),
+    /// Gestiona la cola de operaciones offline para ejecutar desde WinPE (partwin-agent)
+    Offline(OfflineArgs),
+}
+
+#[derive(Args)]
+struct OfflineArgs {
+    /// Ruta del archivo de cola offline (por defecto ProgramData\PartWin\offline\queue.json)
+    #[arg(long, global = true, value_name = "PATH")]
+    queue: Option<PathBuf>,
+    /// Muestra la operación sin modificar la cola
+    #[arg(long, global = true)]
+    dry_run: bool,
+    #[command(subcommand)]
+    command: OfflineCommand,
+}
+
+#[derive(Subcommand)]
+enum OfflineCommand {
+    /// Encola un formateo de partición
+    AddFormat(OfflineFormatArgs),
+    /// Encola un redimensionado de partición
+    AddResize(OfflineResizeArgs),
+    /// Encola un movimiento de partición
+    AddMove(OfflineMoveArgs),
+    /// Encola una edición de metadatos de partición
+    AddEdit(OfflineEditArgs),
+    /// Encola un cambio de etiqueta de volumen
+    AddLabel(OfflineLabelArgs),
+    /// Encola un cambio de letra de unidad
+    AddLetter(OfflineLetterArgs),
+    /// Encola una conversión MBR/GPT
+    AddConvert(OfflineConvertArgs),
+    /// Encola una creación de partición
+    AddCreate(OfflineCreateArgs),
+    /// Encola una eliminación de partición
+    AddDelete(OfflineDeleteArgs),
+    /// Encola un clonado de partición
+    AddClone(OfflineCloneArgs),
+    /// Encola un clonado de disco completo
+    AddCloneDisk(OfflineCloneDiskArgs),
+    /// Encola un backup de disco o partición
+    AddBackup(OfflineBackupArgs),
+    /// Encola un restore de backup
+    AddRestore(OfflineRestoreArgs),
+    /// Lista las operaciones de la cola
+    List {
+        /// Salida JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Quita una operación de la cola
+    Remove {
+        /// Id de la operación
+        #[arg(long)]
+        id: u64,
+    },
+    /// Vuelve a poner como pendientes operaciones fallidas o interrumpidas
+    Reset {
+        /// Id de la operación (si se omite, todas las fallidas/en ejecución)
+        #[arg(long)]
+        id: Option<u64>,
+    },
+    /// Vacía la cola
+    Clear,
+}
+
+#[derive(Args)]
+struct OfflineFormatArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+    #[arg(long, value_parser = ["ntfs", "fat32", "exfat"])]
+    fs: String,
+    #[arg(long, default_value = "")]
+    label: String,
+    /// Formateo completo (por defecto rápido)
+    #[arg(long)]
+    full: bool,
+    #[arg(long)]
+    force_dismount: bool,
+    #[arg(long)]
+    close_handles: bool,
+}
+
+#[derive(Args)]
+struct OfflineResizeArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+    #[arg(long)]
+    size: String,
+    #[arg(long)]
+    table_only: bool,
+}
+
+#[derive(Args)]
+struct OfflineMoveArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+    #[arg(long, allow_hyphen_values = true)]
+    delta: String,
+}
+
+#[derive(Args)]
+struct OfflineEditArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long)]
+    gpt_type: Option<String>,
+    #[arg(long)]
+    attributes: Option<String>,
+    #[arg(long)]
+    mbr_type: Option<String>,
+    #[arg(long)]
+    active: bool,
+    #[arg(long)]
+    inactive: bool,
+    #[arg(long)]
+    hide: bool,
+    #[arg(long)]
+    show: bool,
+}
+
+#[derive(Args)]
+struct OfflineLabelArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+    #[arg(long, default_value = "")]
+    label: String,
+}
+
+#[derive(Args)]
+struct OfflineLetterArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+    #[arg(long, allow_hyphen_values = true)]
+    drive: Option<String>,
+    #[arg(long)]
+    remove: bool,
+}
+
+#[derive(Args)]
+struct OfflineConvertArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long, value_parser = ["gpt", "mbr"])]
+    scheme: String,
+}
+
+#[derive(Args)]
+struct OfflineCreateArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    size: String,
+    #[arg(long)]
+    name: Option<String>,
+    #[arg(long, default_value = "1M")]
+    align: String,
+    #[arg(long)]
+    gpt_type: Option<String>,
+    #[arg(long)]
+    mbr_type: Option<String>,
+    #[arg(long)]
+    logical: bool,
+}
+
+#[derive(Args)]
+struct OfflineDeleteArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+}
+
+#[derive(Args)]
+struct OfflineCloneArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: u32,
+    #[arg(long)]
+    to_disk: u32,
+    #[arg(long)]
+    dest_partition: Option<u32>,
+    #[arg(long)]
+    name: Option<String>,
+}
+
+#[derive(Args)]
+struct OfflineCloneDiskArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    to_disk: u32,
+    #[arg(long)]
+    preserve_ids: bool,
+    #[arg(long)]
+    force_new_ids: bool,
+}
+
+#[derive(Args)]
+struct OfflineBackupArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: Option<u32>,
+    #[arg(long, value_name = "PATH")]
+    file: PathBuf,
+    #[arg(long)]
+    compress: bool,
+}
+
+#[derive(Args)]
+struct OfflineRestoreArgs {
+    #[arg(long, value_name = "PATH")]
+    file: PathBuf,
+    #[arg(long)]
+    to_disk: u32,
+    #[arg(long)]
+    partition: Option<u32>,
 }
 
 #[derive(Args)]
@@ -454,7 +690,258 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::CloneDisk(args) => clone_disk_command(args),
         Command::Backup(args) => backup_command(args),
         Command::Restore(args) => restore_command(args),
+        Command::Offline(args) => offline_command(args),
     }
+}
+
+fn offline_command(args: OfflineArgs) -> Result<(), String> {
+    let queue_path = args
+        .queue
+        .clone()
+        .unwrap_or_else(default_offline_queue_path);
+    let mut queue = OfflineQueue::load(&queue_path).map_err(|err| err.to_string())?;
+    let mut enqueue = |operation: OfflineOperation| -> Result<(), String> {
+        let label = operation.label();
+        if args.dry_run {
+            println!("[dry-run] Se encolaría: {label}");
+            return Ok(());
+        }
+        let id = queue.enqueue(operation);
+        queue
+            .save_atomic(&queue_path)
+            .map_err(|err| err.to_string())?;
+        println!(
+            "Operación offline #{id} encolada en {}: {label}",
+            queue_path.display()
+        );
+        Ok(())
+    };
+    match args.command {
+        OfflineCommand::AddFormat(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::FormatPartition {
+                disk,
+                partition: a.partition,
+                filesystem: a.fs,
+                label: a.label,
+                quick: !a.full,
+                force_dismount: a.force_dismount,
+                close_handles: a.close_handles,
+            })?;
+        }
+        OfflineCommand::AddResize(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::ResizePartition {
+                disk,
+                partition: a.partition,
+                new_size_bytes: parse_size(&a.size)?,
+                table_only: a.table_only,
+            })?;
+        }
+        OfflineCommand::AddMove(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::MovePartition {
+                disk,
+                partition: a.partition,
+                delta_bytes: parse_signed_size(&a.delta)?,
+            })?;
+        }
+        OfflineCommand::AddEdit(a) => {
+            if a.active && a.inactive {
+                return Err("No se pueden usar --active e --inactive a la vez.".into());
+            }
+            if a.hide && a.show {
+                return Err("No se pueden usar --hide y --show a la vez.".into());
+            }
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            let gpt_type_guid = match &a.gpt_type {
+                Some(text) => Some(
+                    gpt::parse_guid(text)
+                        .ok_or_else(|| format!("GUID de tipo GPT inválido: '{text}'"))?,
+                ),
+                None => None,
+            };
+            let attributes = match &a.attributes {
+                Some(text) => Some(parse_u64_hex(text)?),
+                None => None,
+            };
+            let mbr_type = match &a.mbr_type {
+                Some(text) => Some(parse_mbr_type(text)?),
+                None => None,
+            };
+            let active = if a.active {
+                Some(true)
+            } else if a.inactive {
+                Some(false)
+            } else {
+                None
+            };
+            let hidden = if a.hide {
+                Some(true)
+            } else if a.show {
+                Some(false)
+            } else {
+                None
+            };
+            enqueue(OfflineOperation::EditPartition {
+                disk,
+                partition: a.partition,
+                update: PartitionMetadataUpdate {
+                    name: a.name,
+                    gpt_type_guid,
+                    attributes,
+                    mbr_type,
+                    active,
+                    hidden,
+                },
+            })?;
+        }
+        OfflineCommand::AddLabel(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::SetLabel {
+                disk,
+                partition: a.partition,
+                label: a.label,
+            })?;
+        }
+        OfflineCommand::AddLetter(a) => {
+            if a.remove && a.drive.is_some() {
+                return Err("No se pueden usar --drive y --remove a la vez.".into());
+            }
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            let letter = if a.remove { None } else { a.drive };
+            enqueue(OfflineOperation::SetLetter {
+                disk,
+                partition: a.partition,
+                letter,
+            })?;
+        }
+        OfflineCommand::AddConvert(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::ConvertScheme {
+                disk,
+                scheme: a.scheme,
+            })?;
+        }
+        OfflineCommand::AddCreate(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            let mut options = CreatePartitionOptions::new(parse_size(&a.size)?);
+            options.name = a.name;
+            options.alignment_bytes = parse_size(&a.align)?;
+            options.gpt_type_guid = match &a.gpt_type {
+                Some(text) => Some(
+                    gpt::parse_guid(text)
+                        .ok_or_else(|| format!("GUID de tipo GPT inválido: '{text}'"))?,
+                ),
+                None => None,
+            };
+            options.mbr_type = match &a.mbr_type {
+                Some(text) => Some(parse_mbr_type(text)?),
+                None => None,
+            };
+            options.logical = a.logical;
+            enqueue(OfflineOperation::CreatePartition { disk, options })?;
+        }
+        OfflineCommand::AddDelete(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::DeletePartition {
+                disk,
+                partition: a.partition,
+            })?;
+        }
+        OfflineCommand::AddClone(a) => {
+            let source_disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            let dest_disk = offline::capture_disk_ref(a.to_disk).map_err(describe_error)?;
+            if a.disk == a.to_disk && a.dest_partition == Some(a.partition) {
+                return Err("La partición destino es la misma que la partición origen.".into());
+            }
+            enqueue(OfflineOperation::ClonePartition {
+                source_disk,
+                source_partition: a.partition,
+                dest_disk,
+                dest_partition: a.dest_partition,
+                name: a.name,
+            })?;
+        }
+        OfflineCommand::AddCloneDisk(a) => {
+            let source_disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            let dest_disk = offline::capture_disk_ref(a.to_disk).map_err(describe_error)?;
+            if a.disk == a.to_disk {
+                return Err("El disco origen y el destino son el mismo dispositivo.".into());
+            }
+            enqueue(OfflineOperation::CloneDisk {
+                source_disk,
+                dest_disk,
+                new_ids: !a.preserve_ids,
+                force_new_ids: a.force_new_ids,
+            })?;
+        }
+        OfflineCommand::AddBackup(a) => {
+            let source_disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::Backup {
+                source_disk,
+                partition: a.partition,
+                file: a.file.to_string_lossy().into_owned(),
+                compress: a.compress,
+            })?;
+        }
+        OfflineCommand::AddRestore(a) => {
+            let dest_disk = offline::capture_disk_ref(a.to_disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::Restore {
+                file: a.file.to_string_lossy().into_owned(),
+                dest_disk,
+                dest_partition: a.partition,
+            })?;
+        }
+        OfflineCommand::List { json } => {
+            if json {
+                let text = serde_json::to_string_pretty(&queue)
+                    .map_err(|err| format!("no se pudo serializar la cola: {err}"))?;
+                println!("{text}");
+            } else {
+                println!("Cola offline: {}", queue_path.display());
+                if queue.operations.is_empty() {
+                    println!("  (vacía)");
+                }
+                for entry in &queue.operations {
+                    let detail = entry
+                        .error
+                        .as_deref()
+                        .or(entry.result.as_deref())
+                        .unwrap_or("");
+                    println!(
+                        "  #{} [{}] {} {}",
+                        entry.id,
+                        entry.state.label(),
+                        entry.operation.label(),
+                        detail
+                    );
+                }
+            }
+        }
+        OfflineCommand::Remove { id } => {
+            queue.remove(id).map_err(|err| err.to_string())?;
+            queue
+                .save_atomic(&queue_path)
+                .map_err(|err| err.to_string())?;
+            println!("Operación offline #{id} quitada de la cola.");
+        }
+        OfflineCommand::Reset { id } => {
+            let count = queue.reset(id).map_err(|err| err.to_string())?;
+            queue
+                .save_atomic(&queue_path)
+                .map_err(|err| err.to_string())?;
+            println!("{count} operaciones offline rearmadas como pendientes.");
+        }
+        OfflineCommand::Clear => {
+            let count = queue.clear();
+            queue
+                .save_atomic(&queue_path)
+                .map_err(|err| err.to_string())?;
+            println!("{count} operaciones quitadas de la cola offline.");
+        }
+    }
+    Ok(())
 }
 
 fn resolve_clone_location(target: &Target) -> partwin_core::CloneLocation {

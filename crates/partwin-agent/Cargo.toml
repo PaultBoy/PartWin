@@ -1,0 +1,14 @@
+[package]
+name = "partwin-agent"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+partwin-core = { path = "../partwin-core" }
+serde_json.workspace = true
+
+[[bin]]
+name = "partwin-agent"
+path = "src/main.rs"

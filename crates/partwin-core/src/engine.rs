@@ -1,5 +1,7 @@
 use std::path::{Path, PathBuf};
 
+use serde::{Deserialize, Serialize};
+
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
 use crate::fs;
@@ -14,7 +16,7 @@ use crate::partition::table::{
 };
 
 /// Parameters for creating a new partition.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CreatePartitionOptions {
     pub size_bytes: u64,
     pub name: Option<String>,
@@ -79,7 +81,7 @@ pub struct PlannedPartitionPlacement {
 }
 
 /// Metadata-only changes to an existing partition entry.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PartitionMetadataUpdate {
     /// GPT partition name (empty clears it). Not valid for MBR.
     pub name: Option<String>,

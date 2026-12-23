@@ -2097,6 +2097,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "partwin-agent"
+version = "0.1.0"
+dependencies = [
+ "partwin-core",
+ "serde_json",
+]
+
+[[package]]
 name = "partwin-cli"
 version = "0.1.0"
 dependencies = [
@@ -2111,6 +2119,8 @@ version = "0.1.0"
 dependencies = [
  "crc32fast",
  "flate2",
+ "serde",
+ "serde_json",
  "sha2",
  "uuid",
  "windows-sys 0.101.0",

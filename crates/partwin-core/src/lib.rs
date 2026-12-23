@@ -9,6 +9,7 @@ pub mod grow_plan;
 pub mod image;
 pub mod journal;
 pub mod move_plan;
+pub mod offline;
 pub mod partition;
 pub mod physical;
 pub mod plan;
