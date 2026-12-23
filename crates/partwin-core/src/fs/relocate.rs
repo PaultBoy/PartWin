@@ -4,18 +4,24 @@ use std::mem::size_of;
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_MORE_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, ERROR_MORE_DATA, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, LUID,
+};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, LookupPrivilegeValueW, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY, LUID_AND_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FindClose, FindFirstFileW, FindNextFileW, OPEN_EXISTING,
-    WIN32_FIND_DATAW,
+    CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FindClose,
+    FindFirstFileW, FindNextFileW, GetFileAttributesW, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING,
+    SetFileAttributesW, WIN32_FIND_DATAW,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
     FSCTL_GET_RETRIEVAL_POINTERS, FSCTL_GET_VOLUME_BITMAP, FSCTL_MOVE_FILE, MOVE_FILE_DATA,
     STARTING_LCN_INPUT_BUFFER, STARTING_VCN_INPUT_BUFFER,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
 use crate::error::{Error, Result};
 use crate::physical::to_wide;
@@ -70,6 +76,62 @@ impl VolumeBitmap {
         }
         count
     }
+
+    fn free_below(&self, limit: u64) -> u64 {
+        let end = limit
+            .min(self.start_lcn.saturating_add(self.bit_count))
+            .saturating_sub(self.start_lcn);
+        let full_bytes = (end / 8) as usize;
+        let mut allocated = 0u64;
+        for byte in self.bits.iter().take(full_bytes) {
+            allocated += byte.count_ones() as u64;
+        }
+        let remainder = (end % 8) as u32;
+        if remainder > 0
+            && let Some(byte) = self.bits.get(full_bytes)
+        {
+            allocated += (byte & ((1u8 << remainder) - 1)).count_ones() as u64;
+        }
+        end - allocated
+    }
+}
+
+fn enable_privilege(name: &str) -> bool {
+    let wide = to_wide(name);
+    let mut luid = LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    unsafe {
+        if LookupPrivilegeValueW(null(), wide.as_ptr(), &mut luid) == 0 {
+            return false;
+        }
+        let mut token = null_mut();
+        if OpenProcessToken(
+            GetCurrentProcess(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            &mut token,
+        ) == 0
+        {
+            return false;
+        }
+        let state = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        let ok = AdjustTokenPrivileges(token, 0, &state, 0, null_mut(), null_mut());
+        let last = io::Error::last_os_error();
+        CloseHandle(token);
+        ok != 0 && last.raw_os_error() == Some(0)
+    }
+}
+
+fn enable_backup_restore_privileges() {
+    let _ = enable_privilege("SeBackupPrivilege");
+    let _ = enable_privilege("SeRestorePrivilege");
 }
 
 fn open_volume_handle(volume_path: &str) -> Result<HANDLE> {
@@ -204,6 +266,10 @@ fn query_extents(handle: HANDLE, path: &str) -> Result<Vec<(i64, i64, i64)>> {
             )
         };
         let err = io::Error::last_os_error();
+        if ok == 0 && err.raw_os_error() == Some(38) {
+            // ERROR_HANDLE_EOF: empty files have no extents.
+            return Ok(extents);
+        }
         let returned = returned as usize;
         if returned < 16 {
             if ok == 0 {
@@ -295,29 +361,38 @@ fn collect_entries(directory: &str, out: &mut Vec<(String, bool)>) -> Result<()>
 }
 
 fn open_entry(path: &str, is_dir: bool, writable: bool) -> io::Result<HANDLE> {
+    let _ = is_dir;
     let wide = to_wide(path);
     let access = if writable {
         GENERIC_READ | GENERIC_WRITE
     } else {
         GENERIC_READ
     };
-    let flags = if is_dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 };
-    let handle = unsafe {
-        CreateFileW(
-            wide.as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            null(),
-            OPEN_EXISTING,
-            flags,
-            null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(handle)
+    let mut last_error = None;
+    for attempt in 0..3 {
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                null_mut(),
+            )
+        };
+        if handle != INVALID_HANDLE_VALUE {
+            return Ok(handle);
+        }
+        let error = io::Error::last_os_error();
+        let retryable = matches!(error.raw_os_error(), Some(5) | Some(32));
+        last_error = Some(error);
+        if !retryable || attempt == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    Err(last_error.unwrap_or_else(|| io::Error::other("no se pudo abrir el archivo")))
 }
 
 struct ExtentMove<'a> {
@@ -420,11 +495,19 @@ fn move_extents(
 /// Extents can be split across multiple free runs so a subsequent filesystem
 /// shrink succeeds even when free space is fragmented.
 pub fn relocate_volume_tail(volume_path: &str, keep_lcn_exclusive: u64) -> Result<()> {
+    enable_backup_restore_privileges();
     let volume = open_volume_handle(volume_path)?;
     let result = (|| -> Result<()> {
         let mut bitmap = read_volume_bitmap(volume)?;
-        if bitmap.allocated_at_or_above(keep_lcn_exclusive) == 0 {
+        let tail_allocated = bitmap.allocated_at_or_above(keep_lcn_exclusive);
+        if tail_allocated == 0 {
             return Ok(());
+        }
+        let free_below = bitmap.free_below(keep_lcn_exclusive);
+        if tail_allocated > free_below {
+            return Err(Error::Operation(format!(
+                "no hay suficiente espacio libre por debajo del nuevo límite del volumen para reubicar los datos de la cola: hay que mover {tail_allocated} clusters y solo hay {free_below} libres"
+            )));
         }
 
         let mut entries = Vec::new();
@@ -493,6 +576,7 @@ fn relocate_partial_entries(
                 && (*lcn as u64).saturating_add((*vcn_end - *vcn_start) as u64)
                     > keep_lcn_exclusive
         });
+        let mut restore_readonly = None;
         if needs_move && !writable {
             unsafe {
                 CloseHandle(file);
@@ -503,8 +587,32 @@ fn relocate_partial_entries(
                     writable = true;
                 }
                 Err(err) => {
-                    skipped.push(format!("{path} (sin acceso de escritura: {err})"));
-                    continue;
+                    let wide = to_wide(&path);
+                    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+                    if attrs != INVALID_FILE_ATTRIBUTES
+                        && attrs & FILE_ATTRIBUTE_READONLY != 0
+                        && unsafe {
+                            SetFileAttributesW(wide.as_ptr(), attrs & !FILE_ATTRIBUTE_READONLY)
+                        } != 0
+                    {
+                        match open_entry(&path, is_dir, true) {
+                            Ok(handle) => {
+                                file = handle;
+                                writable = true;
+                                restore_readonly = Some(attrs);
+                            }
+                            Err(retry_err) => {
+                                unsafe {
+                                    SetFileAttributesW(wide.as_ptr(), attrs);
+                                }
+                                skipped.push(format!("{path} (sin acceso de escritura: {retry_err})"));
+                                continue;
+                            }
+                        }
+                    } else {
+                        skipped.push(format!("{path} (sin acceso de escritura: {err})"));
+                        continue;
+                    }
                 }
             }
         }
@@ -524,6 +632,12 @@ fn relocate_partial_entries(
         let _ = writable;
         unsafe {
             CloseHandle(file);
+        }
+        if let Some(attrs) = restore_readonly {
+            let wide = to_wide(&path);
+            unsafe {
+                SetFileAttributesW(wide.as_ptr(), attrs);
+            }
         }
     }
     Ok(skipped)
@@ -560,6 +674,18 @@ mod tests {
         let (chunk_target3, chunk_count3) =
             allocate_free_chunk(&mut bitmap, 16, 2, &mut cursor).unwrap();
         assert_eq!((chunk_target3, chunk_count3), (6, 2));
+    }
+
+    #[test]
+    fn free_below_counts_only_unallocated_bits_in_range() {
+        let bitmap = VolumeBitmap {
+            start_lcn: 0,
+            bit_count: 16,
+            bits: vec![0b0000_0011, 0b1000_0000],
+        };
+        assert_eq!(bitmap.free_below(4), 2);
+        assert_eq!(bitmap.free_below(10), 8);
+        assert_eq!(bitmap.free_below(16), 13);
     }
 
     #[test]
