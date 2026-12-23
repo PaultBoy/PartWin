@@ -4,6 +4,7 @@ use std::process::ExitCode;
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
 use partwin_core::fs::{self, FilesystemKind};
+use partwin_core::partition::convert;
 use partwin_core::partition::gpt;
 use partwin_core::partition::table::TableModel;
 use partwin_core::service;
@@ -43,6 +44,23 @@ enum Command {
     Mkfs(MkfsArgs),
     /// Asigna o quita la letra de unidad de una partición/volumen
     Letter(LetterArgs),
+    /// Convierte la tabla de particiones entre MBR y GPT conservando los datos
+    Convert(ConvertArgs),
+}
+
+#[derive(Args)]
+struct ConvertArgs {
+    #[command(flatten)]
+    device: DeviceArgs,
+    /// Esquema de destino: gpt o mbr
+    #[arg(long, value_parser = ["gpt", "mbr"])]
+    scheme: String,
+    /// Confirma la operación destructiva sobre la tabla de particiones
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar el disco
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -299,6 +317,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Edit(args) => edit_command(args),
         Command::Mkfs(args) => mkfs_command(args),
         Command::Letter(args) => letter_command(args),
+        Command::Convert(args) => convert_command(args),
     }
 }
 
@@ -1121,5 +1140,50 @@ fn letter_command(args: LetterArgs) -> Result<(), String> {
         Some(letter) => println!("Letra {letter}: asignada a la partición {partition}."),
         None => println!("Letra de unidad quitada a la partición {partition}."),
     }
+    Ok(())
+}
+
+fn convert_command(args: ConvertArgs) -> Result<(), String> {
+    let target = args.device.resolve()?;
+    if args.dry_run {
+        let plan = match &target {
+            Target::Disk(index) => service::plan_physical_disk_conversion(*index, &args.scheme)
+                .map_err(describe_error)?,
+            Target::Image(path) => {
+                let mut device =
+                    ImageDevice::open(path, 512).map_err(|err| err.to_string())?;
+                convert::plan_conversion(&mut device, &args.scheme)
+                    .map_err(|err| err.to_string())?
+            }
+        };
+        let label = match &target {
+            Target::Disk(index) => format!("disco {index}"),
+            Target::Image(path) => format!("imagen {}", path.display()),
+        };
+        println!(
+            "[dry-run] Se convertiría el {label} de {} a {} conservando {} partición(es); no se realizaron cambios.",
+            plan.outcome.from.to_uppercase(),
+            plan.outcome.to.to_uppercase(),
+            plan.outcome.partitions
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "convertir la tabla de particiones")?;
+    let scheme = args.scheme.clone();
+    let outcome = match target {
+        Target::Disk(index) => service::convert_physical_disk_scheme(index, &scheme)
+            .map_err(describe_error)?,
+        Target::Image(path) => with_image(&path, |device, journal_path| {
+            run_engine_op(device, journal_path, |engine| {
+                engine.convert_partition_table(&scheme)
+            })
+        })?,
+    };
+    println!(
+        "Esquema de particiones convertido de {} a {} ({} particiones conservadas).",
+        outcome.from.to_uppercase(),
+        outcome.to.to_uppercase(),
+        outcome.partitions
+    );
     Ok(())
 }

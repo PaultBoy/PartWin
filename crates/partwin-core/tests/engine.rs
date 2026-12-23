@@ -2,9 +2,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use partwin_core::partition::gpt::{self, GptEntry};
-use partwin_core::partition::table::TableModel;
+use partwin_core::partition::mbr::{MbrEntry, MbrRaw};
+use partwin_core::partition::table::{MbrModel, TableModel};
 use partwin_core::{
-    BlockDevice, CreatePartitionOptions, DiskEngine, ImageDevice, WriteSession,
+    BlockDevice, CreatePartitionOptions, DiskEngine, ImageDevice, PartitionMetadataUpdate,
+    WriteSession,
 };
 
 const SECTOR: u32 = 512;
@@ -777,6 +779,315 @@ fn move_recovery_after_crash_before_commit() {
     }
     assert_pattern(&mut dev, new_lba, initial_lba, partition_lbas);
 
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn mbr_gpt_roundtrip_preserves_partition_data_and_boot_flags() {
+    const BASIC_DATA_GUID: &str = "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+    const LINUX_FILESYSTEM_GUID: &str = "0FC63DAF-8483-4772-8E79-3D69D8477DE4";
+
+    let paths = test_paths("convert-roundtrip");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_mbr(&mut dev, &paths);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let first = engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_mbr_type(0x07))
+            .unwrap();
+        let second = engine
+            .create_partition(&CreatePartitionOptions::new(8 * MIB).with_mbr_type(0x83))
+            .unwrap();
+        assert_eq!((first, second), (1, 2));
+        engine
+            .update_partition_metadata(
+                1,
+                &PartitionMetadataUpdate {
+                    active: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        engine.commit().unwrap();
+    }
+
+    let initial = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    assert_eq!(initial.len(), 2);
+    let first_lba = initial[0].offset_bytes / SECTOR as u64;
+    let first_sectors = initial[0].size_bytes / SECTOR as u64;
+    let second_lba = initial[1].offset_bytes / SECTOR as u64;
+    let second_sectors = initial[1].size_bytes / SECTOR as u64;
+    write_pattern(&mut dev, first_lba, first_sectors);
+    write_pattern(&mut dev, second_lba, second_sectors);
+
+    // MBR -> GPT keeps extents, maps types, translates the active flag into the
+    // GPT legacy-BIOS-bootable attribute and generates a valid backup GPT.
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let outcome = engine.convert_partition_table("gpt").unwrap();
+        assert_eq!(outcome.from, "mbr");
+        assert_eq!(outcome.to, "gpt");
+        assert_eq!(outcome.partitions, 2);
+        engine.commit().unwrap();
+    }
+
+    let gpt_table = TableModel::read_from(&mut dev).unwrap();
+    let gpt_partitions = gpt_table.partitions(SECTOR);
+    assert_eq!(gpt_partitions.len(), 2);
+    assert_eq!(gpt_partitions[0].offset_bytes, initial[0].offset_bytes);
+    assert_eq!(gpt_partitions[0].size_bytes, initial[0].size_bytes);
+    assert_eq!(gpt_partitions[0].type_id, BASIC_DATA_GUID);
+    assert_eq!(gpt_partitions[0].attributes, Some(4));
+    assert!(gpt_partitions[0].unique_id.is_some());
+    assert_eq!(gpt_partitions[1].offset_bytes, initial[1].offset_bytes);
+    assert_eq!(gpt_partitions[1].size_bytes, initial[1].size_bytes);
+    assert_eq!(gpt_partitions[1].type_id, LINUX_FILESYSTEM_GUID);
+    assert_eq!(gpt_partitions[1].attributes, Some(0));
+    assert_eq!(backup_gpt_entries(&mut dev).len(), 2);
+    assert_pattern(&mut dev, first_lba, first_lba, first_sectors);
+    assert_pattern(&mut dev, second_lba, second_lba, second_sectors);
+
+    // GPT -> MBR restores the active flag and clears stale GPT metadata.
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let outcome = engine.convert_partition_table("mbr").unwrap();
+        assert_eq!(outcome.from, "gpt");
+        assert_eq!(outcome.to, "mbr");
+        engine.commit().unwrap();
+    }
+
+    let mbr_table = TableModel::read_from(&mut dev).unwrap();
+    let mbr_partitions = mbr_table.partitions(SECTOR);
+    assert_eq!(mbr_partitions.len(), 2);
+    assert_eq!(mbr_partitions[0].type_id, "0x07");
+    assert_eq!(mbr_partitions[0].active, Some(true));
+    assert_eq!(mbr_partitions[0].offset_bytes, initial[0].offset_bytes);
+    assert_eq!(mbr_partitions[0].size_bytes, initial[0].size_bytes);
+    assert_eq!(mbr_partitions[1].type_id, "0x83");
+    assert_eq!(mbr_partitions[1].active, Some(false));
+    assert_eq!(mbr_partitions[1].offset_bytes, initial[1].offset_bytes);
+    assert_eq!(mbr_partitions[1].size_bytes, initial[1].size_bytes);
+
+    let ss = SECTOR as usize;
+    let mut sector1 = vec![0u8; ss];
+    dev.read_at(SECTOR as u64, &mut sector1).unwrap();
+    assert_ne!(&sector1[..8], gpt::GPT_SIGNATURE);
+    assert!(sector1.iter().all(|&b| b == 0));
+    let mut primary_entries = vec![0u8; ss];
+    dev.read_at(2 * SECTOR as u64, &mut primary_entries).unwrap();
+    assert!(primary_entries.iter().all(|&b| b == 0));
+    let total_sectors = IMAGE_SIZE / SECTOR as u64;
+    let mut last_sector = vec![0u8; ss];
+    dev.read_at((total_sectors - 1) * SECTOR as u64, &mut last_sector)
+        .unwrap();
+    assert!(last_sector.iter().all(|&b| b == 0));
+    assert_pattern(&mut dev, first_lba, first_lba, first_sectors);
+    assert_pattern(&mut dev, second_lba, second_lba, second_sectors);
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn gpt_to_mbr_marks_efi_partition_active() {
+    let paths = test_paths("convert-efi-active");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let options = CreatePartitionOptions::new(4 * MIB).with_gpt_type_guid(
+            gpt::parse_guid("C12A7328-F81F-11D2-BA4B-00A0C93EC93B").unwrap(),
+        );
+        engine.create_partition(&options).unwrap();
+        engine.commit().unwrap();
+    }
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.convert_partition_table("mbr").unwrap();
+        engine.commit().unwrap();
+    }
+    let partitions = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0].type_id, "0xEF");
+    assert_eq!(partitions[0].active, Some(true));
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn conversion_rollback_restores_original_table() {
+    let paths = test_paths("convert-rollback");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("Keep"))
+            .unwrap();
+        engine.commit().unwrap();
+    }
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.convert_partition_table("mbr").unwrap();
+        assert!(matches!(engine.table, TableModel::Mbr(_)));
+        engine.rollback().unwrap();
+    }
+    let table = TableModel::read_from(&mut dev).unwrap();
+    match table {
+        TableModel::Gpt(model) => {
+            let partitions = model.entries.iter().flatten().collect::<Vec<_>>();
+            assert_eq!(partitions.len(), 1);
+            assert_eq!(partitions[0].name, "Keep");
+        }
+        _ => panic!("rollback did not restore GPT"),
+    }
+    assert_eq!(backup_gpt_entries(&mut dev).len(), 1);
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn conversion_rejects_unsupported_and_dangerous_cases() {
+    // GPT with more than four partitions cannot become MBR.
+    let paths = test_paths("convert-too-many");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        for index in 0..5 {
+            engine
+                .create_partition(
+                    &CreatePartitionOptions::new(MIB).with_name(format!("P{index}")),
+                )
+                .unwrap();
+        }
+        engine.commit().unwrap();
+    }
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let err = engine.convert_partition_table("mbr").unwrap_err();
+        assert!(
+            err.to_string().contains("4 particiones"),
+            "unexpected error: {err}"
+        );
+        engine.rollback().unwrap();
+    }
+    assert!(matches!(
+        TableModel::read_from(&mut dev).unwrap(),
+        TableModel::Gpt(_)
+    ));
+    drop(dev);
+    cleanup(&paths);
+
+    // MBR with an extended partition cannot become GPT.
+    let paths = test_paths("convert-extended");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    let table = TableModel::Mbr(Box::new(MbrModel {
+        raw: MbrRaw {
+            boot_code: [0u8; 440],
+            disk_signature: 0x1234_5678,
+            entries: [Some(MbrEntry::new_lba(0x05, 2048, 4096)), None, None, None],
+        },
+    }));
+    {
+        let mut session = WriteSession::begin(&mut dev, Some(paths.journal.clone())).unwrap();
+        table
+            .write(&mut session, IMAGE_SIZE / SECTOR as u64, SECTOR)
+            .unwrap();
+        session.commit().unwrap();
+    }
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let err = engine.convert_partition_table("gpt").unwrap_err();
+        assert!(
+            err.to_string().contains("extendida"),
+            "unexpected error: {err}"
+        );
+        engine.rollback().unwrap();
+    }
+    drop(dev);
+    cleanup(&paths);
+
+    // MBR partition occupying the tail where GPT stores its backup structures.
+    let paths = test_paths("convert-tail-overlap");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_mbr(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(63 * MIB).with_mbr_type(0x07))
+            .unwrap();
+        engine.commit().unwrap();
+    }
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let err = engine.convert_partition_table("gpt").unwrap_err();
+        assert!(
+            err.to_string().contains("reservadas"),
+            "unexpected error: {err}"
+        );
+        engine.rollback().unwrap();
+    }
+    drop(dev);
+    cleanup(&paths);
+
+    // Corrupt GPT backup header must block conversion.
+    let paths = test_paths("convert-backup-corrupt");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_name("Data"))
+            .unwrap();
+        engine.commit().unwrap();
+    }
+    let total_sectors = IMAGE_SIZE / SECTOR as u64;
+    let backup_offset = (total_sectors - 1) * SECTOR as u64;
+    let mut backup = vec![0u8; SECTOR as usize];
+    dev.read_at(backup_offset, &mut backup).unwrap();
+    backup[0] ^= 0xFF;
+    dev.write_at(backup_offset, &backup).unwrap();
+    dev.flush().unwrap();
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let err = engine.convert_partition_table("mbr").unwrap_err();
+        assert!(
+            err.to_string().contains("respaldo"),
+            "unexpected error: {err}"
+        );
+        engine.rollback().unwrap();
+    }
+    assert!(matches!(
+        TableModel::read_from(&mut dev).unwrap(),
+        TableModel::Gpt(_)
+    ));
+    drop(dev);
+    cleanup(&paths);
+
+    // Unknown GPT type GUID has no MBR equivalent.
+    let paths = test_paths("convert-unknown-type");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_gpt(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let options = CreatePartitionOptions::new(4 * MIB).with_gpt_type_guid(
+            gpt::parse_guid("12345678-1234-1234-1234-123456789ABC").unwrap(),
+        );
+        engine.create_partition(&options).unwrap();
+        engine.commit().unwrap();
+    }
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let err = engine.convert_partition_table("mbr").unwrap_err();
+        assert!(
+            err.to_string().contains("sin equivalente MBR"),
+            "unexpected error: {err}"
+        );
+        engine.rollback().unwrap();
+    }
     drop(dev);
     cleanup(&paths);
 }

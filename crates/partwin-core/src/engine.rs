@@ -5,7 +5,8 @@ use crate::error::{Error, Result};
 use crate::fs;
 use crate::journal::WriteSession;
 use crate::move_plan::{self, MovePlan};
-use crate::partition::gpt::GptEntry;
+use crate::partition::convert;
+use crate::partition::gpt::{GptEntry, GptHeader};
 use crate::partition::mbr::MbrEntry;
 use crate::partition::table::{
     self, DEFAULT_ALIGNMENT_BYTES, DEFAULT_MBR_TYPE, GptModel, MbrModel, TableModel,
@@ -127,6 +128,52 @@ impl<'a> DiskEngine<'a> {
 
     pub fn total_sectors(&self) -> u64 {
         self.total_sectors
+    }
+
+    /// Converts the partition table between MBR and GPT without moving or
+    /// resizing partitions. Partition data is preserved; GPT names, unique
+    /// GUIDs and non-boot attributes are regenerated or lost on conversion.
+    ///
+    /// The source table is validated first (protective MBR, GPT backup header
+    /// and entry array, MBR extended/unsupported types) and all changes are
+    /// journaled so a rollback restores the original scheme.
+    pub fn convert_partition_table(
+        &mut self,
+        scheme: &str,
+    ) -> Result<convert::ConversionOutcome> {
+        let target = convert::normalize_scheme(scheme)?;
+        let from = convert::scheme_label(&self.table);
+        if from == target {
+            return Err(Error::Operation(format!(
+                "el disco ya usa el esquema {}",
+                target.to_uppercase()
+            )));
+        }
+
+        let total_sectors = self.total_sectors;
+        let sector_size = self.sector_size;
+        let snapshot = self.table.clone();
+        convert::validate_source(
+            &snapshot,
+            |offset, buffer| self.session.read_at(offset, buffer),
+            total_sectors,
+            sector_size,
+        )?;
+        let new_table = convert::convert_table(&snapshot, target, total_sectors, sector_size)?;
+        new_table.validate(total_sectors, sector_size)?;
+
+        if let TableModel::Gpt(model) = &snapshot {
+            let header = model.header.clone();
+            clear_gpt_metadata(&mut self.session, &header, sector_size)?;
+        }
+        new_table.write(&mut self.session, total_sectors, sector_size)?;
+        let partitions = new_table.partitions(sector_size).len();
+        self.table = new_table;
+        Ok(convert::ConversionOutcome {
+            from,
+            to: target,
+            partitions,
+        })
     }
 
     /// Creates a partition in the first fitting free region.
@@ -691,6 +738,42 @@ impl<'a> DiskEngine<'a> {
     pub fn rollback(mut self) -> Result<()> {
         self.session.rollback()
     }
+}
+
+/// Zeroes the GPT primary/backup headers and entry arrays after a successful
+/// GPT-to-MBR conversion so no stale GPT structures remain on the disk.
+fn clear_gpt_metadata(
+    session: &mut WriteSession<'_>,
+    header: &GptHeader,
+    sector_size: u32,
+) -> Result<()> {
+    let ss = sector_size as u64;
+    let array_len = crate::partition::gpt::entry_array_len(header)?;
+    let array_sectors = (array_len as u64).div_ceil(ss);
+    let zero_sector = vec![0u8; sector_size as usize];
+    let zero_array = vec![0u8; (array_sectors * ss) as usize];
+
+    let primary_entries_offset = header
+        .partition_entry_lba
+        .checked_mul(ss)
+        .ok_or_else(|| Error::InvalidTable("GPT primary entry offset overflow".into()))?;
+    session.write_at(primary_entries_offset, &zero_array)?;
+    session.write_at(ss, &zero_sector)?;
+
+    let backup_entries_lba = header
+        .backup_lba
+        .checked_sub(array_sectors)
+        .ok_or_else(|| Error::InvalidTable("invalid GPT backup entry LBA".into()))?;
+    let backup_entries_offset = backup_entries_lba
+        .checked_mul(ss)
+        .ok_or_else(|| Error::InvalidTable("GPT backup entry offset overflow".into()))?;
+    session.write_at(backup_entries_offset, &zero_array)?;
+    let backup_header_offset = header
+        .backup_lba
+        .checked_mul(ss)
+        .ok_or_else(|| Error::InvalidTable("GPT backup header offset overflow".into()))?;
+    session.write_at(backup_header_offset, &zero_sector)?;
+    Ok(())
 }
 
 fn align_up(value: u64, alignment: u64) -> Option<u64> {

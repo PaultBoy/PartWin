@@ -2,6 +2,7 @@ use std::ffi::c_void;
 use std::io;
 use std::mem::{offset_of, size_of};
 use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_NO_MORE_FILES, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
@@ -233,10 +234,18 @@ pub fn volumes_on_disk(disk_index: u32) -> Result<Vec<VolumeInfo>> {
 
 /// Locks and dismounts every volume on the disk, keeping the volume handles
 /// open so the filesystems cannot be remounted while the raw disk is in use.
+///
+/// Transient locks from antivirus/indexer filters (common right after a volume
+/// is formatted, converted or mounted) are retried for a bounded time. The
+/// system/boot volume fails immediately because it can never be locked online.
 fn lock_and_dismount_volumes(disk_index: u32) -> Result<Vec<OwnedHandle>> {
     let volumes = volumes_on_disk(disk_index)?;
     let mut seen_paths: Vec<String> = Vec::new();
     let mut locked_handles: Vec<OwnedHandle> = Vec::new();
+    let system_drive = std::env::var("SystemRoot")
+        .ok()
+        .and_then(|path| path.chars().next())
+        .map(|letter| letter.to_ascii_uppercase());
 
     for volume in volumes {
         if seen_paths.contains(&volume.path) {
@@ -268,20 +277,40 @@ fn lock_and_dismount_volumes(disk_index: u32) -> Result<Vec<OwnedHandle>> {
         let owned = OwnedHandle(handle);
         let mut returned = 0u32;
 
-        let locked = unsafe {
-            DeviceIoControl(
-                owned.0,
-                FSCTL_LOCK_VOLUME,
-                null(),
-                0,
-                null_mut(),
-                0,
-                &mut returned,
-                null_mut(),
-            )
-        };
-        if locked == 0 {
+        let is_system_volume = system_drive.is_some_and(|system_drive| {
+            crate::fs::volume::volume_mount_points(&volume.path)
+                .unwrap_or_default()
+                .iter()
+                .any(|mount| {
+                    mount
+                        .chars()
+                        .next()
+                        .is_some_and(|letter| letter.to_ascii_uppercase() == system_drive)
+                })
+        });
+        let retry_deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let locked = unsafe {
+                DeviceIoControl(
+                    owned.0,
+                    FSCTL_LOCK_VOLUME,
+                    null(),
+                    0,
+                    null_mut(),
+                    0,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+            if locked != 0 {
+                break;
+            }
             let err = io::Error::last_os_error();
+            let retryable = matches!(err.raw_os_error(), Some(5) | Some(32) | Some(33));
+            if retryable && !is_system_volume && Instant::now() < retry_deadline {
+                std::thread::sleep(Duration::from_millis(400));
+                continue;
+            }
             return Err(Error::Operation(format!(
                 "cannot lock volume {}: {err}. Close programs using it; system or boot volumes must be operated offline.",
                 volume.path

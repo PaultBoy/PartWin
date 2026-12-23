@@ -7,6 +7,7 @@ use crate::fs::{self, FilesystemKind};
 use crate::journal::{
     WriteSession, default_journal_path, pending_journal_paths, recover_journal,
 };
+use crate::partition::convert::{self, ConversionOutcome};
 use crate::partition::table::TableModel;
 use crate::physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
 
@@ -66,6 +67,25 @@ pub fn format_physical_disk(disk_index: u32, scheme: &str) -> Result<()> {
     session.commit()?;
     device.update_properties()?;
     Ok(())
+}
+
+/// Converts a physical disk between MBR and GPT without disturbing partition
+/// data. The disk's volumes are locked and dismounted while the table changes.
+pub fn convert_physical_disk_scheme(
+    disk_index: u32,
+    scheme: &str,
+) -> Result<ConversionOutcome> {
+    convert::normalize_scheme(scheme)?;
+    with_engine(disk_index, |engine| engine.convert_partition_table(scheme))
+}
+
+/// Validates a conversion on a physical disk without modifying it.
+pub fn plan_physical_disk_conversion(
+    disk_index: u32,
+    scheme: &str,
+) -> Result<convert::ConversionPlan> {
+    let mut device = PhysicalDiskDevice::open_read_only(disk_index)?;
+    convert::plan_conversion(&mut device, scheme)
 }
 
 /// Creates a partition on a physical disk and returns its partition number.

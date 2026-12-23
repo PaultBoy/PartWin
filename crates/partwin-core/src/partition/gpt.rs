@@ -389,6 +389,7 @@ fn gpt_type_name(guid: &str) -> Option<&'static str> {
         "0FC63DAF-8483-4772-8E79-3D69D8477DE4" => Some("Linux Filesystem"),
         "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F" => Some("Linux Swap"),
         "21686148-6449-6E6F-744E-656564454649" => Some("BIOS Boot Partition"),
+        "E6D6D379-F507-44C2-A23C-238F2A3DF928" => Some("Linux LVM"),
         _ => None,
     }
 }

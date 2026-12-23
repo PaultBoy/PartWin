@@ -1,3 +1,4 @@
+pub mod convert;
 pub mod gpt;
 pub mod mbr;
 pub mod table;

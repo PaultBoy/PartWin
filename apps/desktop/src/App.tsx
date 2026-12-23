@@ -31,11 +31,18 @@ type JournalRecovery = {
   error: string | null;
 };
 
+type ConversionResult = {
+  from: string;
+  to: string;
+  partitions: number;
+};
+
 type SizeUnit = "MiB" | "GiB";
 
 type DialogState =
   | { kind: "create"; disk: Disk }
   | { kind: "format"; disk: Disk; scheme: "gpt" | "mbr" }
+  | { kind: "convert"; disk: Disk; scheme: "gpt" | "mbr" }
   | { kind: "delete"; disk: Disk; partition: Partition }
   | { kind: "resize"; disk: Disk; partition: Partition }
   | { kind: "move"; disk: Disk; partition: Partition }
@@ -101,6 +108,8 @@ function dialogTitle(dialog: DialogState): string {
       return `Crear partición en Disco ${dialog.disk.index}`;
     case "format":
       return `Formatear Disco ${dialog.disk.index} como ${dialog.scheme.toUpperCase()}`;
+    case "convert":
+      return `Convertir Disco ${dialog.disk.index} de ${dialog.disk.scheme.toUpperCase()} a ${dialog.scheme.toUpperCase()}`;
     case "delete":
       return `Eliminar partición ${dialog.partition.number} del Disco ${dialog.disk.index}`;
     case "resize":
@@ -122,6 +131,8 @@ function confirmLabel(dialog: DialogState): string {
       return "Crear partición";
     case "format":
       return "Formatear";
+    case "convert":
+      return "Convertir";
     case "delete":
       return "Eliminar";
     case "resize":
@@ -358,6 +369,10 @@ function App() {
         command = "format_disk";
         args = { diskIndex: dialog.disk.index, scheme: dialog.scheme };
         break;
+      case "convert":
+        command = "convert_disk";
+        args = { diskIndex: dialog.disk.index, scheme: dialog.scheme };
+        break;
       case "delete":
         command = "delete_partition";
         args = {
@@ -400,6 +415,12 @@ function App() {
       if (dialog.kind === "format-fs" && Array.isArray(result) && result.length > 0) {
         setRecoveryNotice(`Formateo completado. Aplicaciones cerradas: ${result.join(", ")}.`);
       }
+      if (dialog.kind === "convert" && result && typeof result === "object") {
+        const conversion = result as ConversionResult;
+        setRecoveryNotice(
+          `Disco ${dialog.disk.index} convertido de ${conversion.from.toUpperCase()} a ${conversion.to.toUpperCase()} (${conversion.partitions} particiones conservadas).`,
+        );
+      }
       setDialog(null);
       await refresh();
     } catch (err) {
@@ -409,7 +430,8 @@ function App() {
     }
   };
 
-  const formatDialog = dialog?.kind === "format" || dialog?.kind === "delete";
+  const dangerDialog =
+    dialog?.kind === "format" || dialog?.kind === "delete" || dialog?.kind === "convert";
 
   return (
     <main className="app">
@@ -482,6 +504,22 @@ function App() {
                   >
                     Formatear MBR
                   </button>
+                  {(disk.scheme === "gpt" || disk.scheme === "mbr") && (
+                    <button
+                      type="button"
+                      className="small"
+                      onClick={() =>
+                        openDialog({
+                          kind: "convert",
+                          disk,
+                          scheme: disk.scheme === "gpt" ? "mbr" : "gpt",
+                        })
+                      }
+                      disabled={busy}
+                    >
+                      {disk.scheme === "gpt" ? "Convertir a MBR" : "Convertir a GPT"}
+                    </button>
+                  )}
                 </div>
               </div>
             </header>
@@ -612,6 +650,20 @@ function App() {
                   {dialog.scheme.toUpperCase()}. Las particiones existentes y sus datos quedarán
                   inaccesibles o se perderán. Esta acción requiere permisos de administrador y no
                   se puede deshacer.
+                </div>
+              )}
+
+              {dialog.kind === "convert" && (
+                <div className="warning-box">
+                  <strong>Atención:</strong> se reescribirá solo la tabla de particiones del disco{" "}
+                  {dialog.disk.index} ({dialog.disk.path}) para convertirla de{" "}
+                  {dialog.disk.scheme.toUpperCase()} a {dialog.scheme.toUpperCase()}. Las
+                  particiones y sus datos se conservan en el mismo lugar, pero se pierden los
+                  nombres, atributos GPT y GUID únicos de las particiones. Requisitos: como máximo
+                  4 particiones primarias, sin particiones extendidas/lógicas y, para MBR, dentro
+                  del límite de direccionamiento de 2 TiB. Antes de convertir se validan el MBR
+                  protector y el GPT de respaldo. Si el disco es de arranque, revisá la
+                  configuración de arranque antes de reiniciar.
                 </div>
               )}
 
@@ -966,7 +1018,7 @@ function App() {
               </button>
               <button
                 type="button"
-                className={formatDialog ? "danger" : "primary"}
+                className={dangerDialog ? "danger" : "primary"}
                 onClick={() => void execute()}
                 disabled={busy}
               >

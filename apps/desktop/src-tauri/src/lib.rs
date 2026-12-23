@@ -29,6 +29,14 @@ struct JournalRecoveryDto {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ConversionDto {
+    from: String,
+    to: String,
+    partitions: usize,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 struct PartitionDto {
     number: u32,
     offset_bytes: u64,
@@ -110,6 +118,17 @@ fn list_disks() -> Result<Vec<DiskDto>, String> {
 #[tauri::command]
 fn format_disk(disk_index: u32, scheme: String) -> Result<(), String> {
     service::format_physical_disk(disk_index, &scheme).map_err(error_message)
+}
+
+#[tauri::command]
+fn convert_disk(disk_index: u32, scheme: String) -> Result<ConversionDto, String> {
+    service::convert_physical_disk_scheme(disk_index, &scheme)
+        .map(|outcome| ConversionDto {
+            from: outcome.from.to_string(),
+            to: outcome.to.to_string(),
+            partitions: outcome.partitions,
+        })
+        .map_err(error_message)
 }
 
 #[tauri::command]
@@ -267,6 +286,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             list_disks,
             format_disk,
+            convert_disk,
             create_partition,
             delete_partition,
             resize_partition,

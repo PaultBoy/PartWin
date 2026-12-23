@@ -234,3 +234,73 @@ fn cli_edit_partition_metadata_gpt_and_mbr() {
 
     cleanup(&path);
 }
+
+#[test]
+fn cli_convert_roundtrip_and_validation() {
+    let path = temp_image("convert");
+    let path_str = path.to_str().unwrap();
+
+    let out = partwin(&["format", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(out.status.success(), "format mbr failed: {}", stderr(&out));
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "4M", "--mbr-type", "0x07", "--yes",
+    ]);
+    assert!(out.status.success(), "create failed: {}", stderr(&out));
+    let out = partwin(&[
+        "edit", "--image", path_str, "--partition", "1", "--active", "--yes",
+    ]);
+    assert!(out.status.success(), "edit failed: {}", stderr(&out));
+
+    // Dry-run validates the conversion and leaves the table untouched.
+    let out = partwin(&[
+        "convert", "--image", path_str, "--scheme", "gpt", "--dry-run",
+    ]);
+    assert!(out.status.success(), "dry-run failed: {}", stderr(&out));
+    assert!(stdout(&out).contains("MBR a GPT"), "unexpected dry-run: {}", stdout(&out));
+    assert!(matches!(read_table(&path), TableModel::Mbr(_)));
+
+    // Conversion requires explicit confirmation.
+    let out = partwin(&["convert", "--image", path_str, "--scheme", "gpt"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--yes"));
+    assert!(matches!(read_table(&path), TableModel::Mbr(_)));
+
+    let out = partwin(&["convert", "--image", path_str, "--scheme", "gpt", "--yes"]);
+    assert!(out.status.success(), "convert to gpt failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0].type_id, "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7");
+    assert_eq!(partitions[0].size_bytes, 4 * MIB);
+    assert_eq!(partitions[0].attributes, Some(4));
+
+    let out = partwin(&["convert", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(out.status.success(), "convert to mbr failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0].type_id, "0x07");
+    assert_eq!(partitions[0].active, Some(true));
+    assert_eq!(partitions[0].size_bytes, 4 * MIB);
+
+    // Converting to the same scheme is rejected without touching the table.
+    let out = partwin(&["convert", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("ya usa"));
+    assert!(matches!(read_table(&path), TableModel::Mbr(_)));
+
+    // A GPT with five partitions cannot be converted to MBR.
+    let out = partwin(&["format", "--image", path_str, "--scheme", "gpt", "--yes"]);
+    assert!(out.status.success(), "format gpt failed: {}", stderr(&out));
+    for index in 1..=5 {
+        let out = partwin(&[
+            "create", "--image", path_str, "--size", "1M", "--name", &format!("P{index}"), "--yes",
+        ]);
+        assert!(out.status.success(), "create #{index} failed: {}", stderr(&out));
+    }
+    let out = partwin(&["convert", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("4 particiones"), "unexpected error: {}", stderr(&out));
+    assert_eq!(read_table(&path).partitions(512).len(), 5);
+    assert!(matches!(read_table(&path), TableModel::Gpt(_)));
+
+    cleanup(&path);
+}

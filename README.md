@@ -15,12 +15,14 @@ Gestor de particiones para Windows escrito en Rust.
 ## Estado
 
 - Lectura de discos físicos (GPT/MBR) y UI Tauri.
-- Capa de escritura sobre discos físicos (`PhysicalDiskDevice`): acceso raw con `FILE_FLAG_NO_BUFFERING`, bloqueo y desmontaje de los volúmenes del disco antes de escribir (`FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`) y liberación al cerrar. Los discos con volúmenes en uso o del sistema se rechazan de forma segura.
+- Capa de escritura sobre discos físicos (`PhysicalDiskDevice`): acceso raw con `FILE_FLAG_NO_BUFFERING`, bloqueo y desmontaje de los volúmenes del disco antes de escribir (`FSCTL_LOCK_VOLUME`, `FSCTL_DISMOUNT_VOLUME`) y liberación al cerrar, con reintentos acotados ante bloqueos transitorios de filtros de antivirus/indexador. Los discos con volúmenes en uso o del sistema se rechazan de forma segura (el volumen del sistema falla sin espera).
 - Motor de operaciones probado sobre imágenes de disco (`ImageDevice`) y sobre discos físicos virtuales (VHD): formateo GPT/MBR, creación, eliminación, redimensionado y movimiento de particiones, con journal de escritura y recuperación (`WriteSession`, `recover_journal`).
 - Operaciones expuestas en la CLI (`list`, `format`, `create`, `delete`, `resize`, `move`, `recover`) y en la UI de escritorio (botones por disco y por partición con diálogo de confirmación). La CLI soporta `--dry-run` y `list --json`; los discos con sistemas de archivos no reconocidos o no soportados (BitLocker, ReFS, ext2/3/4 o firmas desconocidas) se rechazan al redimensionar salvo `--table-only`. Los journals pendientes se recuperan al iniciar la UI y con `partwin recover --disk N`.
 - Capa de sistemas de archivos: detección y parseo de NTFS, FAT12/FAT16/FAT32 y exFAT. Redimensionado online de NTFS mediante `FSCTL_SHRINK_VOLUME`, `FSCTL_EXTEND_VOLUME` e `IOCTL_DISK_GROW_PARTITION` (con compensación si falla la actualización de la tabla). Reducción de FAT16/FAT32 (boot sector, boot sector de respaldo y FSInfo) y de exFAT (ambas regiones de arranque, checksums, `ClusterCount`/`VolumeLength` y `DataLength` de la allocation bitmap) tras verificar que los clusters finales estén libres. Ampliación de FAT16/FAT32 y exFAT dentro de la capacidad ya reservada en las tablas FAT y en la allocation bitmap (actualizando sectores de arranque, FSInfo, checksums y limpiando los bits de los nuevos clusters); si se necesita extender las tablas, se rechaza con un error claro. Al mover una partición se actualizan los metadatos que dependen de la posición: sectores ocultos en NTFS/FAT (primario y respaldo en FAT32) y `PartitionOffset` más checksums de ambas regiones de arranque en exFAT.
 - Formateo de particiones con sistema de archivos (partwin mkfs --partition N --fs ntfs|fat32|exfat --label ... y botón **Formatear FS** en la UI) usando el motor de formato de Windows (mifs.dll!FormatEx), con etiqueta, formateo rápido/completo, reintentos con backoff, opción explícita --force-dismount y --close-handles (checkboxes en la UI) para intentar desmontaje forzado o cierre coordinado de aplicaciones vía Restart Manager (enumerando handles abiertos del volumen en un proceso auxiliar aislado para registrar las rutas exactas) si el volumen está en uso; si Windows mantiene handles que impiden el bloqueo, devuelve error claro listando los procesos detectados y el caso offline queda en P6.
-- Gestión de letras de unidad (partwin letter --partition N --drive E|--remove y botón **Letra** en la UI): asignar, cambiar o quitar la letra del volumen de una partición con validación de conflictos y restauración de la letra anterior si falla el cambio.\n- Edición de metadatos de particiones (GPT: nombre, tipo, atributos; MBR: tipo, activa) desde CLI (partwin edit) y UI, con --dry-run; alineación seleccionable al crear particiones en la UI.
+- Gestión de letras de unidad (partwin letter --partition N --drive E|--remove y botón **Letra** en la UI): asignar, cambiar o quitar la letra del volumen de una partición con validación de conflictos y restauración de la letra anterior si falla el cambio.
+- Conversión MBR ↔ GPT sin mover datos (`partwin convert --scheme gpt|mbr [--dry-run]` y botón **Convertir a GPT/MBR** en la UI): conserva offsets, tamaños, tipos compatibles y el flag de arranque (activa ↔ atributo GPT *legacy BIOS bootable*; un ESP pasa a MBR como 0xEF activa). Valida el MBR protector, el encabezado y la tabla de particiones GPT de respaldo y las firmas antes de escribir; rechaza de forma segura GPT con más de 4 particiones, MBR con particiones extendidas, tipos sin equivalente, particiones que invaden las áreas reservadas de GPT (p. ej. el final del disco) y discos fuera del límite LBA32 de MBR. Las escrituras sobre la tabla son journalizadas (rollback disponible) y se eliminan las estructuras GPT obsoletas al pasar a MBR.
+- Edición de metadatos de particiones (GPT: nombre, tipo, atributos; MBR: tipo, activa) desde CLI (partwin edit) y UI, con --dry-run; alineación seleccionable al crear particiones en la UI.
 - Movimientos crash-safe: plan de move con redo y progreso persistido por chunks (staging con CRC y escritura atómica del plan), recuperación automática de journals y planes de move al abrir la UI u operar un disco (ecover_move_plan), y tests de fallo inyectado a mitad de copia y crash antes de commit.\n- Pendiente: ver [ROADMAP.md](ROADMAP.md) para la priorización detallada (formateo de particiones, conversión MBR/GPT, clonado, agente offline, etc.).
 
 ## Roadmap
@@ -34,10 +36,10 @@ La priorización por impacto/esfuerzo y los criterios de salida están en [ROADM
   - `block`: abstracción de dispositivo por sectores (`BlockDevice`) e implementación sobre archivos de imagen (`ImageDevice`).
   - `physical`: implementación de `BlockDevice` sobre discos físicos de Windows (`PhysicalDiskDevice`), con bloqueo/desmontaje de volúmenes y enumeración de volúmenes por disco.
   - `journal`: write-ahead journal con rollback automático al soltar la sesión y recuperación tras un cierre inesperado.
-  - `engine`: operaciones sobre particiones (crear, eliminar, redimensionar, mover) con validación de invariantes antes de cada escritura.
+  - `engine`: operaciones sobre particiones (crear, eliminar, redimensionar, mover, convertir MBR/GPT) con validación de invariantes antes de cada escritura.
   - `fs`: detección y parseo de sistemas de archivos (NTFS, FAT12/16/32, exFAT), operaciones de redimensionado online sobre volúmenes montados y helpers de checksums/FSInfo.
   - `service`: operaciones de alto nivel sobre discos físicos (formateo, crear, eliminar, redimensionar con sistema de archivos, mover) con recuperación de journal y aviso de cambios a Windows.
-  - `partition`: modelos y serialización de GPT y MBR.
+  - `partition`: modelos y serialización de GPT y MBR, y conversión validada entre ambos esquemas.
 - `crates/partwin-cli`: línea de comandos (`partwin`) para listar y operar sobre discos físicos o imágenes de disco.
 - `apps/desktop`: interfaz de escritorio Tauri 2 + React + TypeScript. Consume `partwin-core` a través de comandos Tauri.
 
@@ -61,6 +63,10 @@ partwin move --disk 1 --partition 1 --delta +1G --yes
 
 # Eliminar la entrada de la partición
 partwin delete --disk 1 --partition 1 --yes
+
+# Convertir la tabla de particiones sin mover los datos (MBR -> GPT o GPT -> MBR)
+partwin convert --disk 1 --scheme gpt --yes
+partwin convert --image disco.img --scheme mbr --dry-run
 
 # Las mismas operaciones sobre una imagen de disco (sin tocar discos físicos)
 partwin format --image disco.img --scheme gpt --yes
