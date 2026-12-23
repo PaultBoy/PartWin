@@ -181,6 +181,8 @@ function App() {
   const [sizeValue, setSizeValue] = useState("1");
   const [sizeUnit, setSizeUnit] = useState<SizeUnit>("GiB");
   const [partitionName, setPartitionName] = useState("");
+  const [createMbrType, setCreateMbrType] = useState("0x07");
+  const [createLogical, setCreateLogical] = useState(false);
   const [alignmentBytes, setAlignmentBytes] = useState(MIB);
   const [editName, setEditName] = useState("");
   const [editGptType, setEditGptType] = useState(GPT_TYPES[0].id);
@@ -245,6 +247,8 @@ function App() {
     setSizeValue("1");
     setSizeUnit("GiB");
     setPartitionName("");
+    setCreateMbrType("0x07");
+    setCreateLogical(false);
     setAlignmentBytes(MIB);
     setDirection("forward");
     if (next.kind === "edit") {
@@ -290,6 +294,17 @@ function App() {
           setDialogError("Ingresá un tamaño válido mayor que 0.");
           return;
         }
+        let mbrType: number | null = null;
+        let logical = false;
+        if (dialog.disk.scheme === "mbr") {
+          const parsedMbrType = parseMbrTypeInput(createMbrType);
+          if (parsedMbrType === null) {
+            setDialogError("Ingresá un tipo MBR válido (por ejemplo 0x07 o 0x0F).");
+            return;
+          }
+          mbrType = parsedMbrType;
+          logical = createLogical;
+        }
         command = "create_partition";
         args = {
           diskIndex: dialog.disk.index,
@@ -297,7 +312,8 @@ function App() {
           name: partitionName.trim() || null,
           alignmentBytes,
           gptTypeGuid: null,
-          mbrType: null,
+          mbrType,
+          logical,
         };
         break;
       }
@@ -432,6 +448,8 @@ function App() {
 
   const dangerDialog =
     dialog?.kind === "format" || dialog?.kind === "delete" || dialog?.kind === "convert";
+  const isExtendedPartition = (partition: Partition) =>
+    ["0x05", "0x0F", "0x85"].includes(partition.typeId);
 
   return (
     <main className="app">
@@ -558,7 +576,7 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "edit", disk, partition })}
-                              disabled={busy}
+                              disabled={busy || isExtendedPartition(partition)}
                             >
                               Editar
                             </button>
@@ -566,7 +584,7 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "resize", disk, partition })}
-                              disabled={busy}
+                              disabled={busy || isExtendedPartition(partition)}
                             >
                               Redimensionar
                             </button>
@@ -574,7 +592,7 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "move", disk, partition })}
-                              disabled={busy}
+                              disabled={busy || isExtendedPartition(partition)}
                             >
                               Mover
                             </button>
@@ -582,7 +600,7 @@ function App() {
                               type="button"
                               className="small"
                               onClick={() => openDialog({ kind: "letter", disk, partition })}
-                              disabled={busy}
+                              disabled={busy || isExtendedPartition(partition)}
                             >
                               Letra
                             </button>
@@ -590,7 +608,7 @@ function App() {
                               type="button"
                               className="small danger"
                               onClick={() => openDialog({ kind: "format-fs", disk, partition })}
-                              disabled={busy}
+                              disabled={busy || isExtendedPartition(partition)}
                             >
                               Formatear FS
                             </button>
@@ -730,9 +748,41 @@ function App() {
                       <option value={512}>512 B</option>
                     </select>
                   </div>
+                  {dialog.disk.scheme === "mbr" && (
+                    <>
+                      <div className="field">
+                        <label htmlFor="create-mbr-type">Tipo MBR</label>
+                        <input
+                          id="create-mbr-type"
+                          type="text"
+                          value={createMbrType}
+                          onChange={(event) => setCreateMbrType(event.currentTarget.value)}
+                          disabled={busy || createLogical}
+                          placeholder="0x07"
+                        />
+                        <p className="hint">
+                          0x07 datos (NTFS/exFAT), 0x0C FAT32, 0x83 Linux, 0x0F extendida. Para
+                          particiones lógicas primero creá una partición extendida.
+                        </p>
+                      </div>
+                      <label className="checkbox-field">
+                        <input
+                          type="checkbox"
+                          checked={createLogical}
+                          onChange={(event) => setCreateLogical(event.currentTarget.checked)}
+                          disabled={busy}
+                        />
+                        Crear como partición lógica (dentro de la partición extendida)
+                      </label>
+                      <p className="hint">
+                        Las particiones lógicas se numeran desde 5 y usan una cadena de EBR dentro
+                        de la partición extendida.
+                      </p>
+                    </>
+                  )}
                   <p className="hint">
-                    Se usará el primer espacio libre con esta alineación. Tipo: datos básicos en
-                    GPT (0x07 en MBR).
+                    Se usará el primer espacio libre con esta alineación. En GPT el tipo por
+                    defecto es datos básicos de Microsoft.
                   </p>
                 </>
               )}
@@ -987,15 +1037,22 @@ function App() {
                           {dialog.partition.typeId}
                         </p>
                       </div>
-                      <label className="checkbox-field">
-                        <input
-                          type="checkbox"
-                          checked={editActive}
-                          onChange={(event) => setEditActive(event.currentTarget.checked)}
-                          disabled={busy}
-                        />
-                        Marcar como partición activa
-                      </label>
+                      {dialog.partition.number <= 4 ? (
+                        <label className="checkbox-field">
+                          <input
+                            type="checkbox"
+                            checked={editActive}
+                            onChange={(event) => setEditActive(event.currentTarget.checked)}
+                            disabled={busy}
+                          />
+                          Marcar como partición activa
+                        </label>
+                      ) : (
+                        <p className="hint">
+                          Las particiones lógicas no se marcan como activas; el arranque se
+                          configura en una partición primaria.
+                        </p>
+                      )}
                     </>
                   )}
                   <p className="hint">

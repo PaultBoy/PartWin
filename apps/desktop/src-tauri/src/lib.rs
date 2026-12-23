@@ -139,6 +139,7 @@ fn create_partition(
     alignment_bytes: Option<u64>,
     gpt_type_guid: Option<String>,
     mbr_type: Option<u8>,
+    logical: Option<bool>,
 ) -> Result<(), String> {
     let mut options = CreatePartitionOptions::new(size_bytes);
     options.name = name.filter(|name| !name.is_empty());
@@ -152,6 +153,7 @@ fn create_partition(
         );
     }
     options.mbr_type = mbr_type;
+    options.logical = logical.unwrap_or(false);
 
     service::create_physical_partition(disk_index, &options)
         .map(|_| ())

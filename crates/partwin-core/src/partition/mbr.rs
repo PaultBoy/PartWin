@@ -125,6 +125,28 @@ pub fn protective_mbr(sector_size: usize, total_sectors: u64) -> Vec<u8> {
     serialize(&raw, sector_size)
 }
 
+/// Returns true for MBR partition types that describe an extended container.
+pub fn is_extended_type(partition_type: u8) -> bool {
+    matches!(partition_type, 0x05 | 0x0F | 0x85)
+}
+
+/// Builds a sector-sized EBR sector with a logical entry and an optional link
+/// to the next EBR. `logical.start_lba` is relative to this EBR; the next
+/// entry's `start_lba` is relative to the extended container start.
+pub fn serialize_ebr(
+    disk_signature: u32,
+    logical: MbrEntry,
+    next: Option<MbrEntry>,
+    sector_size: usize,
+) -> Vec<u8> {
+    let raw = MbrRaw {
+        boot_code: [0u8; 440],
+        disk_signature,
+        entries: [Some(logical), next, None, None],
+    };
+    serialize(&raw, sector_size)
+}
+
 /// Parses the MBR at LBA 0 into normalized partitions.
 pub fn parse_sector(sector: &[u8], sector_size: u32) -> Option<MbrTable> {
     let raw = parse_raw(sector)?;

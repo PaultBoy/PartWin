@@ -9,10 +9,13 @@ use crate::error::{Error, Result};
 
 const PLAN_MAGIC: &[u8; 8] = b"PWMOVE01";
 const CHUNK_MAGIC: &[u8; 8] = b"PWCHUNK1";
+/// High bit of the persisted partition index marks an MBR logical partition.
+const LOGICAL_INDEX_FLAG: u32 = 1 << 31;
 
 #[derive(Debug, Clone)]
 pub struct MovePlan {
     pub partition_index: u32,
+    pub logical: bool,
     pub old_first: u64,
     pub old_last: u64,
     pub new_first: u64,
@@ -25,8 +28,10 @@ pub struct MovePlan {
 }
 
 impl MovePlan {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         partition_index: u32,
+        logical: bool,
         old_first: u64,
         old_last: u64,
         new_first: u64,
@@ -50,6 +55,7 @@ impl MovePlan {
         let forward = new_first < old_first;
         Ok(Self {
             partition_index,
+            logical,
             old_first,
             old_last,
             new_first,
@@ -90,7 +96,13 @@ impl MovePlan {
     fn encode(&self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(8 + 4 + 8 * 4 + 4 + 8 + 1 + 8 + 8 + 4);
         bytes.extend_from_slice(PLAN_MAGIC);
-        bytes.extend_from_slice(&self.partition_index.to_le_bytes());
+        let encoded_index = self.partition_index
+            | if self.logical {
+                LOGICAL_INDEX_FLAG
+            } else {
+                0
+            };
+        bytes.extend_from_slice(&encoded_index.to_le_bytes());
         bytes.extend_from_slice(&self.old_first.to_le_bytes());
         bytes.extend_from_slice(&self.old_last.to_le_bytes());
         bytes.extend_from_slice(&self.new_first.to_le_bytes());
@@ -124,7 +136,9 @@ impl MovePlan {
             u32::from_le_bytes(bytes[offset..offset + 4].try_into().unwrap())
         };
         let mut offset = 8;
-        let partition_index = read_u32(offset);
+        let encoded_index = read_u32(offset);
+        let logical = encoded_index & LOGICAL_INDEX_FLAG != 0;
+        let partition_index = encoded_index & !LOGICAL_INDEX_FLAG;
         offset += 4;
         let old_first = read_u64(offset);
         offset += 8;
@@ -145,6 +159,7 @@ impl MovePlan {
         let total_chunks = read_u64(offset);
         let plan = Self {
             partition_index,
+            logical,
             old_first,
             old_last,
             new_first,

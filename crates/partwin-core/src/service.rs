@@ -268,7 +268,12 @@ fn resize_ntfs_partition(
 
         let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes)
             .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
-        match grow_partition_live(disk_index, partition_number, -shrink_bytes) {
+        match grow_partition_live(
+            disk_index,
+            partition_number,
+            partition_offset_bytes,
+            -shrink_bytes,
+        ) {
             Ok(()) => Ok(()),
             Err(err) => {
                 if fs_shrunk {
@@ -290,7 +295,12 @@ fn resize_ntfs_partition(
         // extend into.
         let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes)
             .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
-        grow_partition_live(disk_index, partition_number, grow_bytes)?;
+        grow_partition_live(
+            disk_index,
+            partition_number,
+            partition_offset_bytes,
+            grow_bytes,
+        )?;
         if new_sectors > current_volume_sectors {
             fs::volume::extend_volume(&volume.path, new_sectors).map_err(|err| {
                 Error::Operation(format!(
@@ -305,10 +315,17 @@ fn resize_ntfs_partition(
 fn grow_partition_live(
     disk_index: u32,
     partition_number: u32,
+    partition_offset_bytes: u64,
     bytes_to_grow: i64,
 ) -> Result<()> {
     let mut device = PhysicalDiskDevice::open_without_volume_locks(disk_index)?;
-    device.grow_partition(partition_number, bytes_to_grow)
+    let windows_partition_number = device.resolve_partition_number(partition_offset_bytes)
+        .map_err(|err| {
+            Error::Operation(format!(
+                "no se pudo resolver el número de partición de Windows para la partición {partition_number}: {err}"
+            ))
+        })?;
+    device.grow_partition(windows_partition_number, bytes_to_grow)
 }
 
 fn fat_type_label(fat_type: fs::fat::FatType) -> &'static str {
@@ -995,7 +1012,12 @@ fn grow_fat_partition(
 
     let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes)
         .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
-    grow_partition_live(disk_index, partition_number, grow_bytes)?;
+    grow_partition_live(
+        disk_index,
+        partition_number,
+        partition_offset_bytes,
+        grow_bytes,
+    )?;
 
     let metadata_result = (|| -> Result<()> {
         let mut device = PhysicalDiskDevice::open(disk_index)?;
@@ -1089,7 +1111,12 @@ fn grow_fat_partition(
     })();
 
     if let Err(err) = metadata_result {
-        let rollback = grow_partition_live(disk_index, partition_number, -grow_bytes);
+        let rollback = grow_partition_live(
+            disk_index,
+            partition_number,
+            partition_offset_bytes,
+            -grow_bytes,
+        );
         return match rollback {
             Ok(()) => Err(Error::Operation(format!(
                 "{err}; se restauró el tamaño original de la partición"
@@ -1311,7 +1338,12 @@ fn grow_exfat_partition(
 
     let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes)
         .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
-    grow_partition_live(disk_index, partition_number, grow_bytes)?;
+    grow_partition_live(
+        disk_index,
+        partition_number,
+        partition_offset_bytes,
+        grow_bytes,
+    )?;
 
     let metadata_result = (|| -> Result<()> {
         let mut device = PhysicalDiskDevice::open(disk_index)?;
@@ -1398,7 +1430,12 @@ fn grow_exfat_partition(
     })();
 
     if let Err(err) = metadata_result {
-        let rollback = grow_partition_live(disk_index, partition_number, -grow_bytes);
+        let rollback = grow_partition_live(
+            disk_index,
+            partition_number,
+            partition_offset_bytes,
+            -grow_bytes,
+        );
         return match rollback {
             Ok(()) => Err(Error::Operation(format!(
                 "{err}; se restauró el tamaño original de la partición"

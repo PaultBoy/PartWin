@@ -14,9 +14,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 use windows_sys::Win32::System::Ioctl::{
-    DISK_EXTENT, DISK_GEOMETRY_EX, DISK_GROW_PARTITION, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_UPDATE_PROPERTIES,
-    VOLUME_DISK_EXTENTS,
+    DISK_EXTENT, DISK_GEOMETRY_EX, DISK_GROW_PARTITION, DRIVE_LAYOUT_INFORMATION_EX,
+    FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX,
+    IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_GROW_PARTITION, IOCTL_DISK_UPDATE_PROPERTIES,
+    PARTITION_INFORMATION_EX, VOLUME_DISK_EXTENTS,
 };
 
 use crate::block::BlockDevice;
@@ -530,6 +531,81 @@ impl PhysicalDiskDevice {
     /// while keeping the raw disk handle open.
     pub fn release_volume_locks(&mut self) {
         self._volume_locks.clear();
+    }
+
+    /// Resolves the partition number assigned by Windows to the partition that
+    /// starts at `offset_bytes`. Windows numbers MBR logical partitions
+    /// differently from their on-disk EBR slot (partition table slot numbers are
+    /// not the same as the kernel layout numbering), so storage IOCTLs must use
+    /// the number reported by `IOCTL_DISK_GET_DRIVE_LAYOUT_EX`.
+    pub fn resolve_partition_number(&self, offset_bytes: u64) -> Result<u32> {
+        let header_size = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+        let entry_size = size_of::<PARTITION_INFORMATION_EX>();
+        let mut capacity_entries = 128usize;
+        loop {
+            let buffer_len = header_size + entry_size * capacity_entries;
+            let mut buffer = vec![0u8; buffer_len];
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.handle.0,
+                    IOCTL_DISK_GET_DRIVE_LAYOUT_EX,
+                    null(),
+                    0,
+                    buffer.as_mut_ptr() as *mut c_void,
+                    buffer.len() as u32,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+            if ok == 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() == Some(122) && capacity_entries < 1024 {
+                    let needed = returned as usize;
+                    capacity_entries = if needed > buffer_len {
+                        ((needed - header_size).div_ceil(entry_size))
+                            .max(capacity_entries * 2)
+                    } else {
+                        capacity_entries * 2
+                    };
+                    continue;
+                }
+                return Err(Error::Operation(format!(
+                    "IOCTL_DISK_GET_DRIVE_LAYOUT_EX falló: {err}"
+                )));
+            }
+            if (returned as usize) < header_size {
+                return Err(Error::Operation(
+                    "respuesta corta de IOCTL_DISK_GET_DRIVE_LAYOUT_EX".into(),
+                ));
+            }
+            let count = u32::from_ne_bytes(buffer[4..8].try_into().unwrap()) as usize;
+            if count > capacity_entries
+                || (returned as usize) < header_size + count * entry_size
+            {
+                if capacity_entries < 1024 {
+                    capacity_entries = (count.max(1) * 2).max(capacity_entries * 2);
+                    continue;
+                }
+                return Err(Error::Operation(
+                    "el layout de Windows supera la cantidad máxima de particiones soportada"
+                        .into(),
+                ));
+            }
+            for index in 0..count {
+                let offset = header_size + index * entry_size;
+                let entry = unsafe {
+                    (buffer.as_ptr().add(offset) as *const PARTITION_INFORMATION_EX)
+                        .read_unaligned()
+                };
+                if entry.StartingOffset >= 0 && entry.StartingOffset as u64 == offset_bytes {
+                    return Ok(entry.PartitionNumber);
+                }
+            }
+            return Err(Error::Operation(format!(
+                "no se encontró en el layout de Windows la partición con offset {offset_bytes}"
+            )));
+        }
     }
 
     /// Grows (positive delta) or shrinks (negative delta) a partition in place

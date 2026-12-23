@@ -620,7 +620,7 @@ fn rejects_no_space_and_reserved_mbr_disks() {
     drop(dev);
     cleanup(&paths);
 
-    // Extended MBR partitions are rejected rather than corrupted.
+    // An existing extended MBR container is parsed and primary creation avoids it.
     let paths = test_paths("mbr-extended");
     let mut dev = new_image(&paths, 32 * MIB);
     let mut raw = partwin_core::partition::mbr::MbrRaw {
@@ -636,9 +636,16 @@ fn rejects_no_space_and_reserved_mbr_disks() {
     dev.flush().unwrap();
 
     let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
-    let result = engine.create_partition(&CreatePartitionOptions::new(MIB));
-    assert!(result.is_err());
-    engine.rollback().unwrap();
+    let number = engine
+        .create_partition(&CreatePartitionOptions::new(MIB))
+        .unwrap();
+    assert_eq!(number, 2);
+    let partitions = engine.table.partitions(SECTOR);
+    assert_eq!(partitions.len(), 2);
+    assert_eq!(partitions[0].number, 1);
+    assert_eq!(partitions[1].number, 2);
+    assert_eq!(partitions[1].offset_bytes, 3 * MIB);
+    engine.commit().unwrap();
 
     drop(dev);
     cleanup(&paths);
@@ -990,6 +997,8 @@ fn conversion_rejects_unsupported_and_dangerous_cases() {
             disk_signature: 0x1234_5678,
             entries: [Some(MbrEntry::new_lba(0x05, 2048, 4096)), None, None, None],
         },
+        logicals: Vec::new(),
+        extended_slot: Some(0),
     }));
     {
         let mut session = WriteSession::begin(&mut dev, Some(paths.journal.clone())).unwrap();
@@ -1086,6 +1095,274 @@ fn conversion_rejects_unsupported_and_dangerous_cases() {
             err.to_string().contains("sin equivalente MBR"),
             "unexpected error: {err}"
         );
+        engine.rollback().unwrap();
+    }
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn mbr_logical_partitions_lifecycle_and_persistence() {
+    let paths = test_paths("mbr-logical");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_mbr(&mut dev, &paths);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let primary = engine
+            .create_partition(&CreatePartitionOptions::new(4 * MIB).with_mbr_type(0x07))
+            .unwrap();
+        assert_eq!(primary, 1);
+        let extended = engine
+            .create_partition(&CreatePartitionOptions::new(32 * MIB).with_mbr_type(0x0F))
+            .unwrap();
+        assert_eq!(extended, 2);
+
+        let first_logical = engine
+            .create_partition(
+                &CreatePartitionOptions::new(4 * MIB)
+                    .with_mbr_type(0x83)
+                    .with_logical(true),
+            )
+            .unwrap();
+        let second_logical = engine
+            .create_partition(
+                &CreatePartitionOptions::new(8 * MIB)
+                    .with_mbr_type(0x07)
+                    .with_logical(true),
+            )
+            .unwrap();
+        assert_eq!((first_logical, second_logical), (5, 6));
+
+        // Creating a second extended container is rejected.
+        let err = engine
+            .create_partition(&CreatePartitionOptions::new(2 * MIB).with_mbr_type(0x0F))
+            .unwrap_err();
+        assert!(err.to_string().contains("extendida"), "unexpected error: {err}");
+        // A GPT-style logical partition is rejected.
+        let err = engine
+            .create_partition(&CreatePartitionOptions::new(MIB).with_logical(true).with_mbr_type(0x05))
+            .unwrap_err();
+        assert!(err.to_string().contains("extendido"), "unexpected error: {err}");
+        engine.commit().unwrap();
+    }
+
+    let table = TableModel::read_from(&mut dev).unwrap();
+    let partitions = table.partitions(SECTOR);
+    assert_eq!(partitions.len(), 4);
+    assert_eq!(partitions[0].number, 1);
+    assert_eq!(partitions[0].offset_bytes, MIB);
+    assert_eq!(partitions[0].size_bytes, 4 * MIB);
+    assert_eq!(partitions[1].number, 2);
+    assert_eq!(partitions[1].type_id, "0x0F");
+    assert_eq!(partitions[1].offset_bytes, 5 * MIB);
+    assert_eq!(partitions[1].size_bytes, 32 * MIB);
+    assert_eq!(partitions[2].number, 5);
+    assert_eq!(partitions[2].offset_bytes, 6 * MIB);
+    assert_eq!(partitions[2].size_bytes, 4 * MIB);
+    assert_eq!(partitions[2].type_id, "0x83");
+    assert_eq!(partitions[3].number, 6);
+    assert_eq!(partitions[3].offset_bytes, 11 * MIB);
+    assert_eq!(partitions[3].size_bytes, 8 * MIB);
+    assert_eq!(partitions[3].type_id, "0x07");
+
+    // Verify the on-disk EBR chain pointers and relative offsets.
+    let ss = SECTOR as usize;
+    let mut first_ebr = vec![0u8; ss];
+    dev.read_at(5 * MIB, &mut first_ebr).unwrap();
+    let first_ebr = partwin_core::partition::mbr::parse_raw(&first_ebr).unwrap();
+    let first_logical = first_ebr.entries[0].unwrap();
+    assert_eq!(first_logical.partition_type, 0x83);
+    assert_eq!(first_logical.start_lba, 2048);
+    assert_eq!(first_logical.sector_count, 8192);
+    let link = first_ebr.entries[1].unwrap();
+    assert_eq!(link.partition_type, 0x0F);
+    assert_eq!(link.start_lba, 10240);
+    let mut second_ebr = vec![0u8; ss];
+    dev.read_at(10 * MIB, &mut second_ebr).unwrap();
+    let second_ebr = partwin_core::partition::mbr::parse_raw(&second_ebr).unwrap();
+    let second_logical = second_ebr.entries[0].unwrap();
+    assert_eq!(second_logical.partition_type, 0x07);
+    assert_eq!(second_logical.start_lba, 2048);
+    assert_eq!(second_logical.sector_count, 16384);
+    assert!(second_ebr.entries[1].is_none());
+
+    let second_lba = (11 * MIB) / SECTOR as u64;
+    let second_sectors = (8 * MIB) / SECTOR as u64;
+    write_pattern(&mut dev, second_lba, second_sectors);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        // Logical metadata edit works; active flag is rejected on logicals.
+        engine
+            .update_partition_metadata(
+                5,
+                &PartitionMetadataUpdate {
+                    mbr_type: Some(0x82),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let err = engine
+            .update_partition_metadata(
+                5,
+                &PartitionMetadataUpdate {
+                    active: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("activa"), "unexpected error: {err}");
+
+        // The extended container itself is hidden and cannot be edited/moved.
+        let err = engine
+            .update_partition_metadata(
+                2,
+                &PartitionMetadataUpdate {
+                    mbr_type: Some(0x07),
+                    ..Default::default()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("extendida"), "unexpected error: {err}");
+
+        // Resizing logical 5 into EBR 2 / logical 6 is rejected.
+        let err = engine.resize_partition(5, 5 * MIB).unwrap_err();
+        assert!(err.to_string().contains("EBR"), "unexpected error: {err}");
+        // Moving logical 6 onto its own EBR is rejected.
+        let err = engine.move_partition(6, -(MIB as i64)).unwrap_err();
+        assert!(err.to_string().contains("EBR"), "unexpected error: {err}");
+        // Moving logical 6 forward by 1 MiB preserves its data.
+        engine.move_partition(6, MIB as i64).unwrap();
+        // Growing logical 6 to 10 MiB fits inside the extended container.
+        engine.resize_partition(6, 10 * MIB).unwrap();
+        engine.commit().unwrap();
+    }
+
+    let new_lba = second_lba + MIB / SECTOR as u64;
+    assert_pattern(&mut dev, new_lba, second_lba, second_sectors);
+    let table = TableModel::read_from(&mut dev).unwrap();
+    let partitions = table.partitions(SECTOR);
+    assert_eq!(partitions.len(), 4);
+    assert_eq!(partitions[0].type_id, "0x07");
+    assert_eq!(partitions[1].number, 2);
+    assert_eq!(partitions[1].type_id, "0x0F");
+    assert_eq!(partitions[2].number, 5);
+    assert_eq!(partitions[2].type_id, "0x82");
+    assert_eq!(partitions[3].number, 6);
+    assert_eq!(partitions[3].offset_bytes, 12 * MIB);
+    assert_eq!(partitions[3].size_bytes, 10 * MIB);
+
+    // Deleting the first logical re-points the chain from the extended start.
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.delete_partition(5).unwrap();
+        engine.commit().unwrap();
+    }
+    {
+        let mut ebr = vec![0u8; ss];
+        dev.read_at(5 * MIB, &mut ebr).unwrap();
+        let ebr = partwin_core::partition::mbr::parse_raw(&ebr).unwrap();
+        let entry = ebr.entries[0].unwrap();
+        assert_eq!(entry.partition_type, 0x07);
+        assert_eq!(entry.start_lba, 14336);
+        assert_eq!(entry.sector_count, 20480);
+        assert!(ebr.entries[1].is_none());
+    }
+    let partitions = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    assert_eq!(partitions.len(), 3);
+    assert_eq!(partitions[2].number, 5);
+    assert_eq!(partitions[2].offset_bytes, 12 * MIB);
+    assert_eq!(partitions[2].size_bytes, 10 * MIB);
+
+    // Deleting the last logical clears the EBR, then the container can be deleted.
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.delete_partition(5).unwrap();
+        engine.commit().unwrap();
+    }
+    let mut ebr = vec![0u8; ss];
+    dev.read_at(5 * MIB, &mut ebr).unwrap();
+    assert!(ebr.iter().all(|&b| b == 0));
+    assert_eq!(TableModel::read_from(&mut dev).unwrap().partitions(SECTOR).len(), 2);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.delete_partition(2).unwrap();
+        engine.commit().unwrap();
+    }
+    let partitions = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    assert_eq!(partitions.len(), 1);
+    assert_eq!(partitions[0].number, 1);
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn mbr_logical_move_recovery_after_crash() {
+    let paths = test_paths("mbr-logical-move-crash");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_mbr(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine
+            .create_partition(&CreatePartitionOptions::new(32 * MIB).with_mbr_type(0x0F))
+            .unwrap();
+        engine
+            .create_partition(
+                &CreatePartitionOptions::new(4 * MIB)
+                    .with_mbr_type(0x07)
+                    .with_logical(true),
+            )
+            .unwrap();
+        engine.commit().unwrap();
+    }
+    let partitions = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    let logical = partitions
+        .iter()
+        .find(|partition| partition.number == 5)
+        .unwrap()
+        .clone();
+    let initial_lba = logical.offset_bytes / SECTOR as u64;
+    let partition_lbas = (4 * MIB) / SECTOR as u64;
+    write_pattern(&mut dev, initial_lba, partition_lbas);
+
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        engine.move_partition(5, MIB as i64).unwrap();
+        // Simulate a crash before engine.commit().
+    }
+
+    let (move_path, _) = partwin_core::move_plan::move_paths(&paths.journal);
+    assert!(move_path.exists());
+    assert_eq!(partwin_core::recover_journal(&mut dev, &paths.journal).unwrap(), 0);
+    assert!(partwin_core::recover_move_plan(&mut dev, &paths.journal).unwrap());
+
+    let new_lba = initial_lba + MIB / SECTOR as u64;
+    let partitions = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    let logical = partitions
+        .iter()
+        .find(|partition| partition.number == 5)
+        .unwrap();
+    assert_eq!(logical.offset_bytes, new_lba * SECTOR as u64);
+    assert_eq!(logical.size_bytes, 4 * MIB);
+    assert_pattern(&mut dev, new_lba, initial_lba, partition_lbas);
+
+    drop(dev);
+    cleanup(&paths);
+}
+
+#[test]
+fn mbr_logical_requires_extended_container() {
+    let paths = test_paths("mbr-logical-no-extended");
+    let mut dev = new_image(&paths, IMAGE_SIZE);
+    format_mbr(&mut dev, &paths);
+    {
+        let mut engine = DiskEngine::open(&mut dev, Some(paths.journal.clone())).unwrap();
+        let err = engine
+            .create_partition(&CreatePartitionOptions::new(MIB).with_logical(true))
+            .unwrap_err();
+        assert!(err.to_string().contains("extendida"), "unexpected error: {err}");
         engine.rollback().unwrap();
     }
     drop(dev);

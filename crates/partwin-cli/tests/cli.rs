@@ -304,3 +304,87 @@ fn cli_convert_roundtrip_and_validation() {
 
     cleanup(&path);
 }
+
+#[test]
+fn cli_mbr_extended_and_logical_partitions() {
+    let path = temp_image("logical");
+    let path_str = path.to_str().unwrap();
+
+    let out = partwin(&["format", "--image", path_str, "--scheme", "mbr", "--yes"]);
+    assert!(out.status.success(), "format mbr failed: {}", stderr(&out));
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "4M", "--mbr-type", "0x07", "--yes",
+    ]);
+    assert!(out.status.success(), "create primary failed: {}", stderr(&out));
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "32M", "--mbr-type", "0x0F", "--yes",
+    ]);
+    assert!(out.status.success(), "create extended failed: {}", stderr(&out));
+
+    // Creating a logical partition without an extended container fails; with one it works.
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "4M", "--mbr-type", "0x83", "--logical",
+        "--yes",
+    ]);
+    assert!(out.status.success(), "create logical failed: {}", stderr(&out));
+
+    let out = partwin(&["list", "--image", path_str]);
+    assert!(out.status.success(), "list failed: {}", stderr(&out));
+    let text = stdout(&out);
+    assert!(text.contains("Extended"), "list output missing extended: {text}");
+    assert!(text.contains("0x83"), "list output missing logical: {text}");
+
+    let out = partwin(&[
+        "move", "--image", path_str, "--partition", "5", "--delta", "+1M", "--yes",
+    ]);
+    assert!(out.status.success(), "move logical failed: {}", stderr(&out));
+    let out = partwin(&[
+        "resize", "--image", path_str, "--partition", "5", "--size", "6M", "--yes",
+    ]);
+    assert!(out.status.success(), "resize logical failed: {}", stderr(&out));
+    let partitions = read_table(&path).partitions(512);
+    let logical = partitions
+        .iter()
+        .find(|partition| partition.number == 5)
+        .unwrap()
+        .clone();
+    assert_eq!(logical.offset_bytes, 7 * MIB);
+    assert_eq!(logical.size_bytes, 6 * MIB);
+    assert_eq!(logical.type_id, "0x83");
+
+    let out = partwin(&[
+        "edit", "--image", path_str, "--partition", "5", "--mbr-type", "0x17", "--yes",
+    ]);
+    assert!(out.status.success(), "edit logical failed: {}", stderr(&out));
+    assert_eq!(
+        read_table(&path)
+            .partitions(512)
+            .into_iter()
+            .find(|partition| partition.number == 5)
+            .unwrap()
+            .type_id,
+        "0x17"
+    );
+
+    // Deleting the extended partition while logicals exist is rejected.
+    let out = partwin(&["delete", "--image", path_str, "--partition", "2", "--yes"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("lógicas"), "unexpected error: {}", stderr(&out));
+
+    let out = partwin(&["delete", "--image", path_str, "--partition", "5", "--yes"]);
+    assert!(out.status.success(), "delete logical failed: {}", stderr(&out));
+    let out = partwin(&["delete", "--image", path_str, "--partition", "2", "--yes"]);
+    assert!(out.status.success(), "delete extended failed: {}", stderr(&out));
+    assert_eq!(read_table(&path).partitions(512).len(), 1);
+
+    // Creating a logical on GPT is rejected.
+    let out = partwin(&["format", "--image", path_str, "--scheme", "gpt", "--yes"]);
+    assert!(out.status.success(), "format gpt failed: {}", stderr(&out));
+    let out = partwin(&[
+        "create", "--image", path_str, "--size", "1M", "--logical", "--yes",
+    ]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("MBR"), "unexpected error: {}", stderr(&out));
+
+    cleanup(&path);
+}

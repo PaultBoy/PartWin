@@ -132,6 +132,9 @@ struct CreateArgs {
     /// Tipo MBR para la nueva partición (por ejemplo 0x07 o 0x83)
     #[arg(long)]
     mbr_type: Option<String>,
+    /// Crea una partición lógica dentro de la partición extendida MBR existente
+    #[arg(long)]
+    logical: bool,
     /// Confirma la operación destructiva
     #[arg(long)]
     yes: bool,
@@ -454,12 +457,16 @@ fn create_command(args: CreateArgs) -> Result<(), String> {
     };
     if args.dry_run {
         let disk = inspect_target(&target)?;
+        let kind = if args.logical { "lógica " } else { "" };
         println!(
-            "[dry-run] Se crearía una partición de {} en {} ({}); no se realizaron cambios.",
+            "[dry-run] Se crearía una partición {kind}de {} en {} ({}); no se realizaron cambios.",
             format_size(size_bytes),
             disk.path,
             describe_scheme(&disk.table)
         );
+        if args.logical && !matches!(disk.table, PartitionTable::Mbr(_)) {
+            return Err("Las particiones lógicas solo son válidas en tablas MBR.".into());
+        }
         return Ok(());
     }
     require_yes(args.yes, "crear una partición")?;
@@ -469,6 +476,7 @@ fn create_command(args: CreateArgs) -> Result<(), String> {
     options.alignment_bytes = alignment_bytes;
     options.gpt_type_guid = gpt_type_guid;
     options.mbr_type = mbr_type;
+    options.logical = args.logical;
 
     let number = match target {
         Target::Disk(index) => service::create_physical_partition(index, &options)

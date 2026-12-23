@@ -7,11 +7,11 @@ use crate::journal::WriteSession;
 use crate::move_plan::{self, MovePlan};
 use crate::partition::convert;
 use crate::partition::gpt::{GptEntry, GptHeader};
-use crate::partition::mbr::MbrEntry;
+use crate::partition::mbr::{self, MbrEntry};
 use crate::partition::table::{
-    self, DEFAULT_ALIGNMENT_BYTES, DEFAULT_MBR_TYPE, GptModel, MbrModel, TableModel,
+    self, DEFAULT_ALIGNMENT_BYTES, DEFAULT_MBR_TYPE, GptModel, MbrLogicalPartition, MbrModel,
+    TableModel,
 };
-
 
 /// Parameters for creating a new partition.
 #[derive(Debug, Clone)]
@@ -21,6 +21,8 @@ pub struct CreatePartitionOptions {
     pub alignment_bytes: u64,
     pub gpt_type_guid: Option<[u8; 16]>,
     pub mbr_type: Option<u8>,
+    /// Create a logical partition inside the existing MBR extended container.
+    pub logical: bool,
 }
 
 impl CreatePartitionOptions {
@@ -31,7 +33,13 @@ impl CreatePartitionOptions {
             alignment_bytes: DEFAULT_ALIGNMENT_BYTES,
             gpt_type_guid: None,
             mbr_type: None,
+            logical: false,
         }
+    }
+
+    pub fn with_logical(mut self, logical: bool) -> Self {
+        self.logical = logical;
+        self
     }
 
     pub fn with_name(mut self, name: impl Into<String>) -> Self {
@@ -76,6 +84,7 @@ struct MovePlanLba {
     old_last: u64,
     new_first: u64,
     new_last: u64,
+    logical: bool,
 }
 
 impl MovePlanLba {
@@ -197,6 +206,11 @@ impl<'a> DiskEngine<'a> {
 
         let number = match &mut self.table {
             TableModel::Gpt(model) => {
+                if options.logical {
+                    return Err(Error::Operation(
+                        "las particiones lógicas solo son válidas en tablas MBR".into(),
+                    ));
+                }
                 let first_usable = model.header.first_usable_lba;
                 let last_usable = model.header.last_usable_lba;
                 let occupied = gpt_occupied(model, None);
@@ -232,9 +246,9 @@ impl<'a> DiskEngine<'a> {
             }
             TableModel::Mbr(model) => {
                 let mbr_type = options.mbr_type.unwrap_or(DEFAULT_MBR_TYPE);
-                if mbr_type == 0 || matches!(mbr_type, 0x05 | 0x0F | 0x85) {
+                if mbr_type == 0 || mbr_type == 0xEE {
                     return Err(Error::Operation(format!(
-                        "unsupported MBR partition type 0x{mbr_type:02X}"
+                        "tipo de partición MBR no válido: 0x{mbr_type:02X}"
                     )));
                 }
                 if lbas > u32::MAX as u64 {
@@ -243,36 +257,92 @@ impl<'a> DiskEngine<'a> {
                     ));
                 }
 
-                let range_start = align_lbas.max(1);
-                let range_end = self
-                    .total_sectors
-                    .saturating_sub(1)
-                    .min(u32::MAX as u64);
-                let occupied = mbr_occupied(model, None);
-                let start = find_first_fit(&occupied, range_start, range_end, lbas, align_lbas)
-                    .ok_or_else(|| {
+                if options.logical {
+                    if mbr::is_extended_type(mbr_type) {
+                        return Err(Error::Operation(
+                            "una partición lógica no puede ser de tipo extendido".into(),
+                        ));
+                    }
+                    let ext_slot = model.extended_slot.ok_or_else(|| {
                         Error::Operation(
-                            "not enough contiguous free space for the requested partition".into(),
+                            "no hay una partición extendida; creá primero una partición extendida (por ejemplo tipo 0x0F)"
+                                .into(),
                         )
                     })?;
-                let slot = model
-                    .raw
-                    .entries
-                    .iter()
-                    .position(Option::is_none)
-                    .ok_or_else(|| {
+                    let ext = model.raw.entries[ext_slot].ok_or_else(|| {
+                        Error::Operation("la partición extendida no existe en el MBR".into())
+                    })?;
+                    let ext_start = ext.start_lba as u64;
+                    let ext_end = ext_start + ext.sector_count as u64;
+                    let (ebr_lba, start) =
+                        find_logical_fit(&model.logicals, ext_start, ext_end, lbas, align_lbas)
+                            .ok_or_else(|| {
+                                Error::Operation(
+                                    "no hay espacio libre suficiente dentro de la partición extendida"
+                                        .into(),
+                                )
+                            })?;
+                    let relative_start = u32::try_from(start - ebr_lba).map_err(|_| {
                         Error::Operation(
-                            "no free primary partition slot in the MBR (4 slots available)".into(),
+                            "desplazamiento relativo de la partición lógica fuera de rango".into(),
                         )
                     })?;
+                    let entry = MbrEntry::new_lba(mbr_type, relative_start, lbas as u32);
+                    model.logicals.push(MbrLogicalPartition { ebr_lba, entry });
+                    let index = model.logicals.len() as u32 - 1;
+                    5 + index
+                } else {
+                    let range_start = align_lbas.max(1);
+                    let range_end = self
+                        .total_sectors
+                        .saturating_sub(1)
+                        .min(u32::MAX as u64);
+                    let occupied = mbr_occupied(model, None);
+                    let start =
+                        find_first_fit(&occupied, range_start, range_end, lbas, align_lbas)
+                            .ok_or_else(|| {
+                                Error::Operation(
+                                    "not enough contiguous free space for the requested partition"
+                                        .into(),
+                                )
+                            })?;
+                    let slot = model
+                        .raw
+                        .entries
+                        .iter()
+                        .position(Option::is_none)
+                        .ok_or_else(|| {
+                            Error::Operation(
+                                "no free primary partition slot in the MBR (4 slots available)"
+                                    .into(),
+                            )
+                        })?;
 
-                model.raw.entries[slot] = Some(MbrEntry::new_lba(
-                    mbr_type,
-                    start as u32,
-                    lbas as u32,
-                ));
+                    if mbr::is_extended_type(mbr_type)
+                        && (model.extended_slot.is_some()
+                            || model
+                                .raw
+                                .entries
+                                .iter()
+                                .flatten()
+                                .any(|entry| mbr::is_extended_type(entry.partition_type)))
+                    {
+                        return Err(Error::Operation(
+                            "ya existe una partición extendida en el disco".into(),
+                        ));
+                    }
 
-                (slot + 1) as u32
+                    model.raw.entries[slot] = Some(MbrEntry::new_lba(
+                        mbr_type,
+                        start as u32,
+                        lbas as u32,
+                    ));
+                    if mbr::is_extended_type(mbr_type) {
+                        model.extended_slot = Some(slot);
+                    }
+
+                    (slot + 1) as u32
+                }
             }
         };
 
@@ -285,26 +355,69 @@ impl<'a> DiskEngine<'a> {
         if number == 0 {
             return Err(Error::Operation("partition number must be >= 1".into()));
         }
-        let index = (number - 1) as usize;
-        let removed = match &mut self.table {
-            TableModel::Gpt(model) => model
-                .entries
-                .get_mut(index)
-                .map(|slot| slot.take().is_some())
-                .unwrap_or(false),
-            TableModel::Mbr(model) => match model.raw.entries.get_mut(index) {
-                Some(slot) => {
-                    let existed = slot.is_some();
-                    *slot = None;
-                    existed
+        match &mut self.table {
+            TableModel::Gpt(model) => {
+                let index = (number - 1) as usize;
+                let removed = model
+                    .entries
+                    .get_mut(index)
+                    .map(|slot| slot.take().is_some())
+                    .unwrap_or(false);
+                if !removed {
+                    return Err(Error::Operation(format!(
+                        "partition {number} does not exist"
+                    )));
                 }
-                None => false,
-            },
-        };
-        if !removed {
-            return Err(Error::Operation(format!(
-                "partition {number} does not exist"
-            )));
+            }
+            TableModel::Mbr(model) => {
+                if number >= 5 {
+                    let index = (number - 5) as usize;
+                    if index >= model.logicals.len() {
+                        return Err(Error::Operation(format!(
+                            "la partición lógica {number} no existe"
+                        )));
+                    }
+                    model.logicals.remove(index);
+                    if index == 0
+                        && let Some(first) = model.logicals.first_mut()
+                        && let Some(ext_slot) = model.extended_slot
+                        && let Some(ext) = model.raw.entries[ext_slot]
+                    {
+                        let ext_start = ext.start_lba as u64;
+                        let absolute_start = first.first_lba();
+                        first.ebr_lba = ext_start;
+                        first.entry.start_lba = u32::try_from(absolute_start - ext_start)
+                            .map_err(|_| {
+                                Error::Operation(
+                                    "desplazamiento relativo de la partición lógica fuera de rango"
+                                        .into(),
+                                )
+                            })?;
+                    }
+                } else {
+                    let index = (number - 1) as usize;
+                    let Some(slot) = model.raw.entries.get(index) else {
+                        return Err(Error::Operation(format!(
+                            "partition {number} does not exist"
+                        )));
+                    };
+                    let Some(entry) = *slot else {
+                        return Err(Error::Operation(format!(
+                            "partition {number} does not exist"
+                        )));
+                    };
+                    if mbr::is_extended_type(entry.partition_type) {
+                        if !model.logicals.is_empty() {
+                            return Err(Error::Operation(
+                                "la partición extendida contiene particiones lógicas; eliminá primero las particiones lógicas"
+                                    .into(),
+                            ));
+                        }
+                        model.extended_slot = None;
+                    }
+                    model.raw.entries[index] = None;
+                }
+            }
         }
         self.flush_table()
     }
@@ -375,42 +488,83 @@ impl<'a> DiskEngine<'a> {
                             .into(),
                     ));
                 }
-                if model.raw.entries.get(index).and_then(Option::as_ref).is_none() {
-                    return Err(Error::Operation(format!(
-                        "partition {number} does not exist"
-                    )));
-                }
-                if let Some(partition_type) = update.mbr_type {
-                    if partition_type == 0 {
+                if number >= 5 {
+                    let logical_index = (number - 5) as usize;
+                    let logical = model.logicals.get_mut(logical_index).ok_or_else(|| {
+                        Error::Operation(format!("la partición lógica {number} no existe"))
+                    })?;
+                    if update.active.is_some() {
                         return Err(Error::Operation(
-                            "el tipo de partición MBR no puede ser 0".into(),
+                            "la marca de partición activa solo aplica a particiones primarias MBR"
+                                .into(),
                         ));
                     }
-                    let entry = model.raw.entries[index].as_mut().unwrap();
-                    if entry.partition_type != partition_type {
-                        entry.partition_type = partition_type;
-                        changed = true;
-                    }
-                }
-                if let Some(active) = update.active {
-                    let currently_active =
-                        model.raw.entries[index].as_ref().unwrap().boot_indicator == 0x80;
-                    if active && !currently_active {
-                        for (other_index, slot) in model.raw.entries.iter_mut().enumerate() {
-                            if other_index == index {
-                                continue;
-                            }
-                            if let Some(other) = slot
-                                && other.boot_indicator == 0x80
-                            {
-                                other.boot_indicator = 0;
-                            }
+                    if let Some(partition_type) = update.mbr_type {
+                        if partition_type == 0
+                            || partition_type == 0xEE
+                            || mbr::is_extended_type(partition_type)
+                        {
+                            return Err(Error::Operation(format!(
+                                "tipo de partición MBR no válido para una partición lógica: 0x{partition_type:02X}"
+                            )));
                         }
-                        model.raw.entries[index].as_mut().unwrap().boot_indicator = 0x80;
-                        changed = true;
-                    } else if !active && currently_active {
-                        model.raw.entries[index].as_mut().unwrap().boot_indicator = 0;
-                        changed = true;
+                        if logical.entry.partition_type != partition_type {
+                            logical.entry.partition_type = partition_type;
+                            changed = true;
+                        }
+                    }
+                } else {
+                    if model.raw.entries.get(index).and_then(Option::as_ref).is_none() {
+                        return Err(Error::Operation(format!(
+                            "partition {number} does not exist"
+                        )));
+                    }
+                    if mbr::is_extended_type(
+                        model.raw.entries[index].as_ref().unwrap().partition_type,
+                    ) {
+                        return Err(Error::Operation(
+                            "no se puede editar la partición extendida; editá sus particiones lógicas"
+                                .into(),
+                        ));
+                    }
+                    if let Some(partition_type) = update.mbr_type {
+                        if partition_type == 0 || partition_type == 0xEE {
+                            return Err(Error::Operation(format!(
+                                "tipo de partición MBR no válido: 0x{partition_type:02X}"
+                            )));
+                        }
+                        if mbr::is_extended_type(partition_type) {
+                            return Err(Error::Operation(
+                                "no se puede convertir una partición primaria en extendida mediante edición"
+                                    .into(),
+                            ));
+                        }
+                        let entry = model.raw.entries[index].as_mut().unwrap();
+                        if entry.partition_type != partition_type {
+                            entry.partition_type = partition_type;
+                            changed = true;
+                        }
+                    }
+                    if let Some(active) = update.active {
+                        let currently_active =
+                            model.raw.entries[index].as_ref().unwrap().boot_indicator == 0x80;
+                        if active && !currently_active {
+                            for (other_index, slot) in model.raw.entries.iter_mut().enumerate() {
+                                if other_index == index {
+                                    continue;
+                                }
+                                if let Some(other) = slot
+                                    && other.boot_indicator == 0x80
+                                {
+                                    other.boot_indicator = 0;
+                                }
+                            }
+                            model.raw.entries[index].as_mut().unwrap().boot_indicator = 0x80;
+                            changed = true;
+                        } else if !active && currently_active {
+                            model.raw.entries[index].as_mut().unwrap().boot_indicator = 0;
+                            changed = true;
+                        }
                     }
                 }
             }
@@ -486,46 +640,100 @@ impl<'a> DiskEngine<'a> {
                         "partition is too large for an MBR partition table".into(),
                     ));
                 }
-                let first = {
-                    let entry = model
-                        .raw
-                        .entries
-                        .get(index)
-                        .and_then(Option::as_ref)
+                if number >= 5 {
+                    let logical_index = (number - 5) as usize;
+                    let extended_slot = model.extended_slot.ok_or_else(|| {
+                        Error::Operation("la partición lógica no tiene una extendida contenedora".into())
+                    })?;
+                    let ext = model.raw.entries[extended_slot].ok_or_else(|| {
+                        Error::Operation("la partición extendida no existe en el MBR".into())
+                    })?;
+                    let ext_end = ext.start_lba as u64 + ext.sector_count as u64;
+                    let first = model
+                        .logicals
+                        .get(logical_index)
                         .ok_or_else(|| {
-                            Error::Operation(format!("partition {number} does not exist"))
-                        })?;
-                    entry.start_lba as u64
-                };
-                let new_end_exclusive = first
-                    .checked_add(new_lbas)
-                    .ok_or_else(|| Error::Operation("partition LBA range overflow".into()))?;
-                if new_end_exclusive > self.total_sectors
-                    || new_end_exclusive > u32::MAX as u64 + 1
-                {
-                    return Err(Error::Operation(
-                        "new partition size lies outside the addressable disk area".into(),
-                    ));
-                }
-                let new_last = new_end_exclusive - 1;
-
-                for (other_index, slot) in model.raw.entries.iter().enumerate() {
-                    if other_index == index {
-                        continue;
+                            Error::Operation(format!("la partición lógica {number} no existe"))
+                        })?
+                        .first_lba();
+                    let new_end_exclusive = first
+                        .checked_add(new_lbas)
+                        .ok_or_else(|| Error::Operation("partition LBA range overflow".into()))?;
+                    if new_end_exclusive > ext_end
+                        || new_end_exclusive > u32::MAX as u64 + 1
+                    {
+                        return Err(Error::Operation(
+                            "el nuevo tamaño excede el espacio de la partición extendida".into(),
+                        ));
                     }
-                    if let Some(other) = slot {
-                        let other_first = other.start_lba as u64;
-                        let other_last = other_first + other.sector_count as u64 - 1;
-                        if ranges_overlap(first, new_last, other_first, other_last) {
+                    let new_last = new_end_exclusive - 1;
+                    for (other_index, other) in model.logicals.iter().enumerate() {
+                        if other_index == logical_index {
+                            continue;
+                        }
+                        if ranges_overlap(first, new_last, other.first_lba(), other.last_lba()) {
                             return Err(Error::Operation(format!(
-                                "resizing partition {number} would overlap partition {}",
-                                other_index + 1
+                                "redimensionar la partición lógica {number} se solaparía con la partición lógica {}",
+                                other_index + 5
                             )));
                         }
                     }
-                }
-                if let Some(entry) = model.raw.entries[index].as_mut() {
-                    entry.sector_count = new_lbas as u32;
+                    for other in &model.logicals {
+                        if other.ebr_lba >= first && other.ebr_lba <= new_last {
+                            return Err(Error::Operation(format!(
+                                "redimensionar la partición lógica {number} se solaparía con un EBR"
+                            )));
+                        }
+                    }
+                    model.logicals[logical_index].entry.sector_count = new_lbas as u32;
+                } else {
+                    let first = {
+                        let entry = model
+                            .raw
+                            .entries
+                            .get(index)
+                            .and_then(Option::as_ref)
+                            .ok_or_else(|| {
+                                Error::Operation(format!("partition {number} does not exist"))
+                            })?;
+                        if mbr::is_extended_type(entry.partition_type) {
+                            return Err(Error::Operation(
+                                "no se puede redimensionar la partición extendida directamente; redimensioná sus particiones lógicas"
+                                    .into(),
+                            ));
+                        }
+                        entry.start_lba as u64
+                    };
+                    let new_end_exclusive = first
+                        .checked_add(new_lbas)
+                        .ok_or_else(|| Error::Operation("partition LBA range overflow".into()))?;
+                    if new_end_exclusive > self.total_sectors
+                        || new_end_exclusive > u32::MAX as u64 + 1
+                    {
+                        return Err(Error::Operation(
+                            "new partition size lies outside the addressable disk area".into(),
+                        ));
+                    }
+                    let new_last = new_end_exclusive - 1;
+
+                    for (other_index, slot) in model.raw.entries.iter().enumerate() {
+                        if other_index == index {
+                            continue;
+                        }
+                        if let Some(other) = slot {
+                            let other_first = other.start_lba as u64;
+                            let other_last = other_first + other.sector_count as u64 - 1;
+                            if ranges_overlap(first, new_last, other_first, other_last) {
+                                return Err(Error::Operation(format!(
+                                    "resizing partition {number} would overlap partition {}",
+                                    other_index + 1
+                                )));
+                            }
+                        }
+                    }
+                    if let Some(entry) = model.raw.entries[index].as_mut() {
+                        entry.sector_count = new_lbas as u32;
+                    }
                 }
             }
         }
@@ -576,6 +784,7 @@ impl<'a> DiskEngine<'a> {
             * self.sector_size as usize) as u64;
         let mut copy_plan = MovePlan::new(
             plan.index as u32,
+            plan.logical,
             plan.old_first,
             plan.old_last,
             plan.new_first,
@@ -611,6 +820,7 @@ impl<'a> DiskEngine<'a> {
         update_table_entry_after_move(
             &mut self.table,
             plan.index,
+            plan.logical,
             plan.new_first,
             plan.new_last,
         )?;
@@ -663,15 +873,81 @@ impl<'a> DiskEngine<'a> {
                     old_last,
                     new_first,
                     new_last,
+                    logical: false,
                 })
             }
             TableModel::Mbr(model) => {
+                if number >= 5 {
+                    let logical_index = (number - 5) as usize;
+                    let logical = model.logicals.get(logical_index).ok_or_else(|| {
+                        Error::Operation(format!("la partición lógica {number} no existe"))
+                    })?;
+                    let extended_slot = model.extended_slot.ok_or_else(|| {
+                        Error::Operation(
+                            "la partición lógica no tiene una extendida contenedora".into(),
+                        )
+                    })?;
+                    let ext = model.raw.entries[extended_slot].ok_or_else(|| {
+                        Error::Operation("la partición extendida no existe en el MBR".into())
+                    })?;
+                    let ext_start = ext.start_lba as u64;
+                    let ext_end = ext_start + ext.sector_count as u64;
+                    let old_first = logical.first_lba();
+                    let old_last = logical.last_lba();
+                    let new_first_i = old_first as i128 + delta_lbas;
+                    let new_last_i = new_first_i + (old_last - old_first) as i128;
+                    if new_first_i < ext_start as i128 || new_last_i >= ext_end as i128 {
+                        return Err(Error::Operation(
+                            "moved logical partition would leave the extended partition".into(),
+                        ));
+                    }
+                    let new_first = new_first_i as u64;
+                    let new_last = new_last_i as u64;
+                    if new_first <= logical.ebr_lba {
+                        return Err(Error::Operation(
+                            "moving the logical partition would overlap its EBR".into(),
+                        ));
+                    }
+                    for (other_index, other) in model.logicals.iter().enumerate() {
+                        if other_index == logical_index {
+                            continue;
+                        }
+                        if ranges_overlap(new_first, new_last, other.first_lba(), other.last_lba()) {
+                            return Err(Error::Operation(format!(
+                                "moving partition {number} would overlap logical partition {}",
+                                other_index + 5
+                            )));
+                        }
+                    }
+                    for other in &model.logicals {
+                        if other.ebr_lba >= new_first && other.ebr_lba <= new_last {
+                            return Err(Error::Operation(
+                                "moving the logical partition would overlap an EBR".into(),
+                            ));
+                        }
+                    }
+                    return Ok(MovePlanLba {
+                        index: logical_index,
+                        old_first,
+                        old_last,
+                        new_first,
+                        new_last,
+                        logical: true,
+                    });
+                }
+
                 let entry = model
                     .raw
                     .entries
                     .get(index)
                     .and_then(Option::as_ref)
                     .ok_or_else(|| Error::Operation(format!("partition {number} does not exist")))?;
+                if mbr::is_extended_type(entry.partition_type) {
+                    return Err(Error::Operation(
+                        "no se puede mover la partición extendida; mové sus particiones lógicas"
+                            .into(),
+                    ));
+                }
                 let old_first = entry.start_lba as u64;
                 let old_last = old_first + entry.sector_count as u64 - 1;
                 let new_first_i = old_first as i128 + delta_lbas;
@@ -710,6 +986,7 @@ impl<'a> DiskEngine<'a> {
                     old_last,
                     new_first,
                     new_last,
+                    logical: false,
                 })
             }
         }
@@ -813,6 +1090,57 @@ fn find_first_fit(
         Some(candidate)
     } else {
         None
+    }
+}
+
+/// Finds free space inside an extended container for a new logical partition.
+/// Returns `(ebr_lba, logical_start_lba)`. The first logical partition's EBR
+/// must live at the container start; later EBRs are placed at the first sector
+/// of the chosen free gap and the logical data starts at the next aligned LBA.
+fn find_logical_fit(
+    logicals: &[MbrLogicalPartition],
+    ext_start: u64,
+    ext_end_exclusive: u64,
+    lbas: u64,
+    align_lbas: u64,
+) -> Option<(u64, u64)> {
+    if lbas == 0 || align_lbas == 0 || ext_start >= ext_end_exclusive {
+        return None;
+    }
+    let mut occupied: Vec<(u64, u64)> = Vec::new();
+    for logical in logicals {
+        occupied.push((logical.first_lba(), logical.last_lba()));
+        occupied.push((logical.ebr_lba, logical.ebr_lba));
+    }
+    occupied.sort_unstable_by_key(|&(start, _)| start);
+
+    let first_slot = logicals.is_empty();
+    let mut cursor = ext_start;
+    loop {
+        if cursor >= ext_end_exclusive {
+            return None;
+        }
+        let ebr_lba = if first_slot { ext_start } else { cursor };
+        if let Some(&(_, end)) = occupied
+            .iter()
+            .find(|&&(start, end)| ebr_lba >= start && ebr_lba <= end)
+        {
+            cursor = end.checked_add(1)?;
+            continue;
+        }
+        let logical_start = align_up(ebr_lba.checked_add(1)?, align_lbas)?;
+        let logical_end = logical_start.checked_add(lbas - 1)?;
+        if logical_end >= ext_end_exclusive {
+            return None;
+        }
+        if let Some(&(_, end)) = occupied
+            .iter()
+            .find(|&&(start, end)| logical_start <= end && start <= logical_end)
+        {
+            cursor = end.checked_add(1)?;
+            continue;
+        }
+        return Some((ebr_lba, logical_start));
     }
 }
 
@@ -1069,11 +1397,17 @@ fn patch_moved_exfat(
 fn update_table_entry_after_move(
     table: &mut TableModel,
     index: usize,
+    logical: bool,
     new_first: u64,
     new_last: u64,
 ) -> Result<()> {
     match table {
         TableModel::Gpt(model) => {
+            if logical {
+                return Err(Error::Operation(
+                    "un plan de movimiento lógico no corresponde a una tabla GPT".into(),
+                ));
+            }
             let entry = model
                 .entries
                 .get_mut(index)
@@ -1085,20 +1419,44 @@ fn update_table_entry_after_move(
             entry.last_lba = new_last;
         }
         TableModel::Mbr(model) => {
-            let entry = model
-                .raw
-                .entries
-                .get_mut(index)
-                .and_then(Option::as_mut)
-                .ok_or_else(|| {
-                    Error::Operation(format!("partition slot {} no longer exists", index + 1))
+            if logical {
+                let logical_partition = model.logicals.get_mut(index).ok_or_else(|| {
+                    Error::Operation(format!(
+                        "la partición lógica {} ya no existe",
+                        index + 5
+                    ))
                 })?;
-            let start_lba = u32::try_from(new_first)
-                .map_err(|_| Error::Operation("moved MBR partition LBA is out of range".into()))?;
-            let sector_count = u32::try_from(new_last - new_first + 1)
-                .map_err(|_| Error::Operation("moved MBR partition size is out of range".into()))?;
-            entry.start_lba = start_lba;
-            entry.sector_count = sector_count;
+                let relative_start = new_first
+                    .checked_sub(logical_partition.ebr_lba)
+                    .and_then(|value| u32::try_from(value).ok())
+                    .ok_or_else(|| {
+                        Error::Operation(
+                            "moved logical partition offset is out of range".into(),
+                        )
+                    })?;
+                let sector_count = u32::try_from(new_last - new_first + 1).map_err(|_| {
+                    Error::Operation("moved logical partition size is out of range".into())
+                })?;
+                logical_partition.entry.start_lba = relative_start;
+                logical_partition.entry.sector_count = sector_count;
+            } else {
+                let entry = model
+                    .raw
+                    .entries
+                    .get_mut(index)
+                    .and_then(Option::as_mut)
+                    .ok_or_else(|| {
+                        Error::Operation(format!("partition slot {} no longer exists", index + 1))
+                    })?;
+                let start_lba = u32::try_from(new_first).map_err(|_| {
+                    Error::Operation("moved MBR partition LBA is out of range".into())
+                })?;
+                let sector_count = u32::try_from(new_last - new_first + 1).map_err(|_| {
+                    Error::Operation("moved MBR partition size is out of range".into())
+                })?;
+                entry.start_lba = start_lba;
+                entry.sector_count = sector_count;
+            }
         }
     }
     Ok(())
@@ -1132,6 +1490,7 @@ pub fn recover_move_plan(
     update_table_entry_after_move(
         &mut engine.table,
         plan.partition_index as usize,
+        plan.logical,
         plan.new_first,
         plan.new_last,
     )?;

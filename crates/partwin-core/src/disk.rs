@@ -17,7 +17,7 @@ use windows_sys::Win32::System::Ioctl::{
 use crate::error::{Error, Result};
 use crate::partition::gpt::{self, GPT_SIGNATURE};
 use crate::partition::mbr;
-use crate::partition::{GptTable, PartitionTable};
+use crate::partition::{GptTable, MbrTable, PartitionTable};
 
 const MAX_PHYSICAL_DRIVES: u32 = 32;
 
@@ -180,10 +180,20 @@ fn read_table(file: &File, sector_size: u32, disk_size: u64) -> Result<Partition
 
     let mut mbr_sector = vec![0u8; sector_size_usize];
     read_exact_at(file, 0, &mut mbr_sector)?;
-    Ok(match mbr::parse_sector(&mbr_sector, sector_size) {
-        Some(table) => PartitionTable::Mbr(table),
-        None => PartitionTable::Unknown,
-    })
+    let Some(raw) = mbr::parse_raw(&mbr_sector) else {
+        return Ok(PartitionTable::Unknown);
+    };
+    let model = crate::partition::table::read_mbr_model(
+        raw,
+        disk_size / sector_size as u64,
+        sector_size,
+        |offset, buffer| read_exact_at(file, offset, buffer).map_err(Error::from),
+    )?;
+    let partitions = crate::partition::table::MbrModel::partitions(&model, sector_size);
+    Ok(PartitionTable::Mbr(MbrTable {
+        disk_signature: model.raw.disk_signature,
+        partitions,
+    }))
 }
 
 /// Opens every physical drive and reads its partition table.
