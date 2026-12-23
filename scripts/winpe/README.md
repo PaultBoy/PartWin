@@ -1,0 +1,55 @@
+# PartWin WinPE (P6)
+
+Guía para ejecutar `partwin-agent` desde Windows PE y aplicar operaciones encoladas sobre el disco del sistema.
+
+## Requisitos
+
+- Windows ADK + complemento **Windows PE** para la versión de Windows (incluye `copype.cmd` y `MakeWinPEMedia.cmd`).
+- `cargo build --release -p partwin-agent`.
+
+## Construir la imagen WinPE
+
+```powershell
+cargo build --release -p partwin-agent
+powershell -ExecutionPolicy Bypass -File scripts\winpe\build-winpe.ps1
+```
+
+El script:
+
+1. Copia los archivos base de WinPE (`copype amd64`).
+2. Copia `partwin-agent.exe` a `Windows\System32` y a la raíz del medio.
+3. Genera `startnet.cmd`: ejecuta `wpeinit`, busca `ProgramData\PartWin\offline\queue.json` en las unidades disponibles, ejecuta el agente con log en `ProgramData\PartWin\offline\agent.log` y reinicia/shutdown según `-ShutdownCommand` (por defecto `wpeutil reboot`).
+4. Genera la ISO `partwin-winpe.iso` (configurable con `-IsoPath`).
+
+Para crear un USB arrancable se puede usar `MakeWinPEMedia /UFD <media> <letra>` con la carpeta `%TEMP%\PartWinWinPE\media` generada por el script.
+
+## Programar operaciones desde Windows
+
+En Windows (como administrador, para poder escribir en `C:\ProgramData` y identificar discos físicos):
+
+```powershell
+# Ejemplos; requieren --yes porque se ejecutan destructivamente en el próximo arranque
+partwin offline add-format --disk 0 --partition 3 --fs ntfs --label Datos --yes
+partwin offline add-resize --disk 0 --partition 3 --size 64G --yes
+partwin offline add-edit --disk 0 --partition 3 --name Datos --yes
+partwin offline add-clone-disk --disk 0 --to-disk 1 --preserve-ids --yes
+partwin offline add-repair-boot --disk 1 --yes
+
+partwin offline list
+partwin offline list --json
+```
+
+La cola se guarda en `%ProgramData%\PartWin\offline\queue.json`. Cada operación guarda una referencia estable del disco (GUID GPT, firma MBR y tamaño; o índice + tamaño como fallback) y el agente la resuelve en WinPE, donde la numeración de discos puede cambiar. Las operaciones se ejecutan en orden; una falla detiene la cola (`failed`) y deja las siguientes `pending`. Las entradas `running` que dejó un corte se reintentan al volver a ejecutar el agente. `partwin offline reset --id N` rearma una operación fallida y `remove`/`clear` la quitan.
+
+## Arrancar en WinPE y volver a Windows
+
+1. Arrancar la máquina/VM desde la ISO/USB de WinPE.
+2. `startnet.cmd` ejecuta `partwin-agent`, que procesa la cola y escribe progreso en `ProgramData\PartWin\offline\progress.json` y log en `agent.log`.
+3. El agente reinicia al terminar (configurable al construir la ISO).
+4. De vuelta en Windows, revisar `partwin offline list` para ver el resultado de cada operación.
+
+## Limitaciones actuales de esta entrega
+
+- La ISO/USB WinPE requiere el ADK instalado en la máquina que la construye; no se incluye una imagen WinPE precompilada en el repositorio.
+- BitLocker: los volúmenes cifrados deben estar desbloqueados o con protector suspendido antes de operar offline; el manejo automático de BitLocker queda como fase posterior.
+- La reparación de BCD usa `bcdboot`/`bcdedit` del entorno WinPE o de Windows; la verificación de arranque real en VM queda documentada como paso de laboratorio.

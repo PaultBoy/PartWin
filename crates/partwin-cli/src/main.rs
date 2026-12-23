@@ -61,6 +61,30 @@ enum Command {
     Restore(RestoreArgs),
     /// Gestiona la cola de operaciones offline para ejecutar desde WinPE (partwin-agent)
     Offline(OfflineArgs),
+    /// Repara el BCD/arranque de un disco con bcdboot sobre su partición ESP/activa
+    RepairBoot(RepairBootArgs),
+}
+
+#[derive(Args)]
+struct RepairBootArgs {
+    /// Número de disco físico
+    #[arg(long)]
+    disk: u32,
+    /// Número de partición que contiene la instalación de Windows (opcional, se autodetecta)
+    #[arg(long)]
+    partition: Option<u32>,
+    /// Directorio de Windows a usar como origen (por ejemplo C:\Windows)
+    #[arg(long, value_name = "PATH")]
+    windows_dir: Option<PathBuf>,
+    /// Firmware: uefi, bios o all (por defecto según la tabla del disco)
+    #[arg(long, value_parser = ["uefi", "bios", "all"])]
+    firmware: Option<String>,
+    /// Confirma la operación destructiva sobre el arranque
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar el arranque
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -71,6 +95,9 @@ struct OfflineArgs {
     /// Muestra la operación sin modificar la cola
     #[arg(long, global = true)]
     dry_run: bool,
+    /// Confirma que la operación encolada es destructiva al ejecutarse offline
+    #[arg(long, global = true)]
+    yes: bool,
     #[command(subcommand)]
     command: OfflineCommand,
 }
@@ -103,6 +130,8 @@ enum OfflineCommand {
     AddBackup(OfflineBackupArgs),
     /// Encola un restore de backup
     AddRestore(OfflineRestoreArgs),
+    /// Encola una reparación de BCD/arranque con bcdboot
+    AddRepairBoot(OfflineRepairBootArgs),
     /// Lista las operaciones de la cola
     List {
         /// Salida JSON
@@ -292,6 +321,18 @@ struct OfflineRestoreArgs {
     to_disk: u32,
     #[arg(long)]
     partition: Option<u32>,
+}
+
+#[derive(Args)]
+struct OfflineRepairBootArgs {
+    #[arg(long)]
+    disk: u32,
+    #[arg(long)]
+    partition: Option<u32>,
+    #[arg(long, value_name = "PATH")]
+    windows_dir: Option<PathBuf>,
+    #[arg(long, value_parser = ["uefi", "bios", "all"])]
+    firmware: Option<String>,
 }
 
 #[derive(Args)]
@@ -691,7 +732,48 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Backup(args) => backup_command(args),
         Command::Restore(args) => restore_command(args),
         Command::Offline(args) => offline_command(args),
+        Command::RepairBoot(args) => repair_boot_command(args),
     }
+}
+
+fn repair_boot_command(args: RepairBootArgs) -> Result<(), String> {
+    if args.dry_run {
+        let report = partwin_core::repair_boot_on_disk(
+            args.disk,
+            args.partition,
+            args.windows_dir.as_deref(),
+            args.firmware.as_deref(),
+            true,
+        )
+        .map_err(describe_error)?;
+        println!(
+            "[dry-run] Se repararía el BCD del disco {} (partición destino {}, firmware {}) usando {}; no se realizaron cambios.",
+            report.disk_index, report.target_partition, report.firmware, report.windows_dir
+        );
+        return Ok(());
+    }
+    require_yes(args.yes, "reparar el BCD/arranque")?;
+    let report = partwin_core::repair_boot_on_disk(
+        args.disk,
+        args.partition,
+        args.windows_dir.as_deref(),
+        args.firmware.as_deref(),
+        false,
+    )
+    .map_err(describe_error)?;
+    println!(
+        "BCD reparado en el disco {} (partición {}, firmware {}): {}{}",
+        report.disk_index,
+        report.target_partition,
+        report.firmware,
+        report.bcd_path,
+        if report.bcdboot_output.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", report.bcdboot_output.replace('\n', " "))
+        }
+    );
+    Ok(())
 }
 
 fn offline_command(args: OfflineArgs) -> Result<(), String> {
@@ -705,6 +787,12 @@ fn offline_command(args: OfflineArgs) -> Result<(), String> {
         if args.dry_run {
             println!("[dry-run] Se encolaría: {label}");
             return Ok(());
+        }
+        if !args.yes {
+            return Err(
+                "encolar una operación offline es destructiva cuando la ejecute el agente; volvé a ejecutar con --yes para confirmar."
+                    .into(),
+            );
         }
         let id = queue.enqueue(operation);
         queue
@@ -891,6 +979,17 @@ fn offline_command(args: OfflineArgs) -> Result<(), String> {
                 file: a.file.to_string_lossy().into_owned(),
                 dest_disk,
                 dest_partition: a.partition,
+            })?;
+        }
+        OfflineCommand::AddRepairBoot(a) => {
+            let disk = offline::capture_disk_ref(a.disk).map_err(describe_error)?;
+            enqueue(OfflineOperation::RepairBoot {
+                disk,
+                windows_partition: a.partition,
+                windows_dir: a
+                    .windows_dir
+                    .map(|path| path.to_string_lossy().into_owned()),
+                firmware: a.firmware,
             })?;
         }
         OfflineCommand::List { json } => {

@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod bcd;
 pub mod block;
 pub mod clone;
 pub mod disk;
@@ -20,6 +21,7 @@ pub use backup::{
     backup_between_locations, inspect_backup, preview_restore_backup, recover_restore_plan,
     restore_backup_between_locations,
 };
+pub use bcd::{BcdRepairReport, detect_boot_target, repair_boot_on_disk};
 pub use block::{BlockDevice, ImageDevice};
 pub use clone::{
     CloneDiskPreview, CloneDiskReport, CloneLocation, ClonePartitionReport, ClonePartitionTarget,

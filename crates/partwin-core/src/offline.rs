@@ -212,6 +212,12 @@ pub enum OfflineOperation {
         dest_disk: OfflineDiskRef,
         dest_partition: Option<u32>,
     },
+    RepairBoot {
+        disk: OfflineDiskRef,
+        windows_partition: Option<u32>,
+        windows_dir: Option<String>,
+        firmware: Option<String>,
+    },
 }
 
 impl OfflineOperation {
@@ -328,6 +334,13 @@ impl OfflineOperation {
                 dest_partition
                     .map(|number| format!("partición {number}"))
                     .unwrap_or_else(|| "destino por defecto".into())
+            ),
+            OfflineOperation::RepairBoot {
+                disk, firmware, ..
+            } => format!(
+                "reparar BCD/arranque de {} ({})",
+                disk.describe(),
+                firmware.as_deref().unwrap_or("automático")
             ),
         }
     }
@@ -559,6 +572,25 @@ fn execute_operation(
                     .unwrap_or_else(|| "destino".into()),
                 report.bytes_written,
                 report.sha256
+            ))
+        }
+        OfflineOperation::RepairBoot {
+            disk,
+            windows_partition,
+            windows_dir,
+            firmware,
+        } => {
+            let index = resolve_disk_ref(disk)?;
+            let report = crate::bcd::repair_boot_on_disk(
+                index,
+                *windows_partition,
+                windows_dir.as_deref().map(Path::new),
+                firmware.as_deref(),
+                false,
+            )?;
+            Ok(format!(
+                "BCD reparado en la partición {} ({}, firmware {})",
+                report.target_partition, report.bcd_path, report.firmware
             ))
         }
     }
