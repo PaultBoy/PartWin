@@ -792,6 +792,24 @@ fn open_partition_source_for_clone(
     }
 }
 
+fn open_disk_source_for_clone(source_location: &CloneLocation) -> Result<Box<dyn BlockDevice>> {
+    match open_source_location_with_mode(source_location, true, None) {
+        Ok(device) => Ok(device),
+        Err(primary) => {
+            if let CloneLocation::Physical(disk_index) = source_location {
+                match crate::vss::VssDiskDevice::open(*disk_index) {
+                    Ok(device) => Ok(Box::new(device)),
+                    Err(vss_err) => Err(Error::Operation(format!(
+                        "{primary}; además falló el snapshot VSS: {vss_err}"
+                    ))),
+                }
+            } else {
+                Err(primary)
+            }
+        }
+    }
+}
+
 fn open_recovery_source(
     source_location: &CloneLocation,
     dest_disk: Option<u32>,
@@ -1900,7 +1918,7 @@ pub fn clone_disk_between_locations(
             recover_move_plan(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
             recover_disk_clone_plan(&mut dest, &journal)?;
-            let mut source = open_source_location_with_mode(source_location, true, None)?;
+            let mut source = open_disk_source_for_clone(source_location)?;
             clone_disk_on_devices(
                 &mut *source,
                 &mut dest,
@@ -1919,7 +1937,7 @@ pub fn clone_disk_between_locations(
             recover_move_plan(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
             recover_disk_clone_plan(&mut dest, &journal)?;
-            let mut source = open_source_location_with_mode(source_location, true, None)?;
+            let mut source = open_disk_source_for_clone(source_location)?;
             let report = clone_disk_on_devices(
                 &mut *source,
                 &mut dest,
@@ -1974,7 +1992,7 @@ pub fn recover_disk_clone_plan(dest: &mut dyn BlockDevice, journal_path: &Path) 
             "el tamaño de sector del destino no coincide con el plan de clonado de disco".into(),
         ));
     }
-    let mut source = open_source_location_with_mode(&manifest.source, true, None)?;
+    let mut source = open_disk_source_for_clone(&manifest.source)?;
     if source.sector_size() != manifest.sector_size {
         return Err(Error::Operation(
             "el tamaño de sector del origen no coincide con el plan de clonado de disco".into(),

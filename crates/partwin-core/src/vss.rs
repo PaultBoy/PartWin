@@ -1,7 +1,7 @@
 use std::fs::File;
 use std::io;
 use std::os::windows::fs::FileExt;
-use std::os::windows::io::FromRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle};
 use std::os::windows::process::CommandExt;
 use std::process::Command;
 use std::ptr::{null, null_mut};
@@ -9,11 +9,12 @@ use std::ptr::{null, null_mut};
 use serde::Deserialize;
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileSizeEx, OPEN_EXISTING,
 };
 
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
+use crate::partition::table::TableModel;
 use crate::physical::{PhysicalDiskDevice, to_wide, volumes_on_disk};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -147,6 +148,16 @@ fn open_device_file(path: &str) -> Result<File> {
     Ok(unsafe { File::from_raw_handle(handle) })
 }
 
+fn device_file_size(file: &File) -> Option<u64> {
+    let mut size = 0i64;
+    let ok = unsafe { GetFileSizeEx(file.as_raw_handle() as _, &mut size) };
+    if ok != 0 && size >= 0 {
+        Some(size as u64)
+    } else {
+        None
+    }
+}
+
 fn read_file_at(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<()> {
     let mut done = 0usize;
     while done < buf.len() {
@@ -174,6 +185,7 @@ pub struct HybridPartitionDevice<D: BlockDevice> {
     sector_size: u32,
     base_offset: u64,
     partition_size: u64,
+    snapshot_size: u64,
     original_size: u64,
 }
 
@@ -193,12 +205,16 @@ impl<D: BlockDevice> HybridPartitionDevice<D> {
                 "la geometría del snapshot VSS no está alineada al sector".into(),
             ));
         }
+        let snapshot_size = device_file_size(&snapshot)
+            .unwrap_or(partition_size)
+            .min(partition_size);
         Ok(Self {
             original,
             snapshot,
             sector_size,
             base_offset,
             partition_size,
+            snapshot_size,
             original_size,
         })
     }
@@ -214,6 +230,14 @@ impl<D: BlockDevice> BlockDevice for HybridPartitionDevice<D> {
     }
 
     fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let partition_end = self
+            .base_offset
+            .checked_add(self.partition_size)
+            .ok_or_else(|| Error::Operation("rango de partición VSS desbordado".into()))?;
+        let snapshot_end = self
+            .base_offset
+            .checked_add(self.snapshot_size)
+            .ok_or_else(|| Error::Operation("rango de snapshot VSS desbordado".into()))?;
         let mut done = 0usize;
         while done < buf.len() {
             let pos = offset
@@ -221,19 +245,26 @@ impl<D: BlockDevice> BlockDevice for HybridPartitionDevice<D> {
                 .ok_or_else(|| Error::Operation("lectura VSS desbordada".into()))?;
             if pos < self.base_offset {
                 let len = (self.base_offset - pos).min((buf.len() - done) as u64) as usize;
-                self.original
-                    .read_at(pos, &mut buf[done..done + len])?;
+                self.original.read_at(pos, &mut buf[done..done + len])?;
+                done += len;
+            } else if pos >= partition_end {
+                return Err(Error::Operation(
+                    "lectura fuera de la partición en snapshot VSS".into(),
+                ));
+            } else if pos < snapshot_end {
+                let len = (snapshot_end - pos).min((buf.len() - done) as u64) as usize;
+                read_file_at(
+                    &mut self.snapshot,
+                    pos - self.base_offset,
+                    &mut buf[done..done + len],
+                )?;
                 done += len;
             } else {
-                let end = self
-                    .base_offset
-                    .checked_add(self.partition_size)
-                    .ok_or_else(|| Error::Operation("rango de partición VSS desbordado".into()))?;
-                if pos >= end {
-                    return Err(Error::Operation("lectura fuera de la partición en snapshot VSS".into()));
-                }
-                let len = (end - pos).min((buf.len() - done) as u64) as usize;
-                read_file_at(&mut self.snapshot, pos - self.base_offset, &mut buf[done..done + len])?;
+                // The snapshot device can be slightly shorter than the
+                // partition (for example the trailing backup boot sector);
+                // read that tail from the original disk.
+                let len = (partition_end - pos).min((buf.len() - done) as u64) as usize;
+                self.original.read_at(pos, &mut buf[done..done + len])?;
                 done += len;
             }
         }
@@ -248,6 +279,228 @@ impl<D: BlockDevice> BlockDevice for HybridPartitionDevice<D> {
 
     fn flush(&mut self) -> Result<()> {
         Ok(())
+    }
+}
+
+struct SnapshotSegment {
+    start: u64,
+    end: u64,
+    snapshot: File,
+}
+
+/// Virtual disk view combining snapshotted partition ranges with the original
+/// disk for partition tables, gaps and non-snapshotted partitions.
+pub struct CompositeDiskDevice<D: BlockDevice> {
+    original: D,
+    sector_size: u32,
+    original_size: u64,
+    segments: Vec<SnapshotSegment>,
+}
+
+impl<D: BlockDevice> CompositeDiskDevice<D> {
+    /// `segments` are `(partition_offset, partition_size, snapshot_file)`.
+    pub fn new(
+        original: D,
+        segments: Vec<(u64, u64, File)>,
+    ) -> Result<Self> {
+        let sector_size = original.sector_size();
+        let original_size = original.size_bytes();
+        let mut mapped = Vec::with_capacity(segments.len());
+        for (start, partition_size, snapshot) in segments {
+            if !start.is_multiple_of(sector_size as u64)
+                || !partition_size.is_multiple_of(sector_size as u64)
+            {
+                return Err(Error::Operation(
+                    "la geometría del snapshot VSS de disco no está alineada al sector".into(),
+                ));
+            }
+            let snapshot_size = device_file_size(&snapshot)
+                .unwrap_or(partition_size)
+                .min(partition_size);
+            if snapshot_size == 0 {
+                continue;
+            }
+            let end = start
+                .checked_add(snapshot_size)
+                .ok_or_else(|| Error::Operation("rango de snapshot VSS desbordado".into()))?;
+            mapped.push(SnapshotSegment {
+                start,
+                end,
+                snapshot,
+            });
+        }
+        mapped.sort_by_key(|segment| segment.start);
+        for pair in mapped.windows(2) {
+            if pair[0].end > pair[1].start {
+                return Err(Error::Operation(
+                    "los rangos de snapshot VSS se solapan".into(),
+                ));
+            }
+        }
+        Ok(Self {
+            original,
+            sector_size,
+            original_size,
+            segments: mapped,
+        })
+    }
+}
+
+impl<D: BlockDevice> BlockDevice for CompositeDiskDevice<D> {
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.original_size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let end_buf = offset
+            .checked_add(buf.len() as u64)
+            .ok_or_else(|| Error::Operation("lectura VSS desbordada".into()))?;
+        if end_buf > self.original_size {
+            return Err(Error::Operation(
+                "lectura fuera del disco en snapshot VSS".into(),
+            ));
+        }
+        let mut done = 0usize;
+        while done < buf.len() {
+            let pos = offset + done as u64;
+            let segment_index = self
+                .segments
+                .iter()
+                .position(|segment| pos >= segment.start && pos < segment.end);
+            if let Some(index) = segment_index {
+                let segment = &mut self.segments[index];
+                let len = (segment.end - pos).min((buf.len() - done) as u64) as usize;
+                read_file_at(
+                    &mut segment.snapshot,
+                    pos - segment.start,
+                    &mut buf[done..done + len],
+                )?;
+                done += len;
+            } else {
+                let next_start = self
+                    .segments
+                    .iter()
+                    .filter(|segment| segment.start > pos)
+                    .map(|segment| segment.start)
+                    .min()
+                    .unwrap_or(end_buf);
+                let len = (next_start.min(end_buf) - pos) as usize;
+                if len == 0 {
+                    return Err(Error::Operation(
+                        "lectura VSS inconsistente".into(),
+                    ));
+                }
+                self.original
+                    .read_at(pos, &mut buf[done..done + len])?;
+                done += len;
+            }
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, _offset: u64, _buf: &[u8]) -> Result<()> {
+        Err(Error::Operation(
+            "el dispositivo de snapshot VSS es de solo lectura".into(),
+        ))
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+}
+
+/// Whole live disk view using VSS snapshots for every partition backed by a
+/// mounted drive-letter volume. Non-volume/raw partitions are read from the
+/// original disk.
+pub struct VssDiskDevice {
+    inner: CompositeDiskDevice<PhysicalDiskDevice>,
+    _snapshots: Vec<VssSnapshot>,
+    pub snapshotted_partitions: Vec<u32>,
+    pub raw_partitions: Vec<u32>,
+}
+
+impl VssDiskDevice {
+    pub fn open(disk_index: u32) -> Result<Self> {
+        Self::open_with_filter(disk_index, None)
+    }
+
+    fn open_with_filter(disk_index: u32, allowed: Option<&[u32]>) -> Result<Self> {
+        let mut original = PhysicalDiskDevice::open_read_only(disk_index)?;
+        let sector_size = original.sector_size();
+        let table = TableModel::read_from(&mut original)?;
+        let partitions = table.partitions(sector_size);
+        let volumes = volumes_on_disk(disk_index)?;
+        let mut snapshots = Vec::new();
+        let mut segments = Vec::new();
+        let mut snapshotted_partitions = Vec::new();
+        let mut raw_partitions = Vec::new();
+        for partition in partitions {
+            if let Some(hex) = partition.type_id.strip_prefix("0x")
+                && let Ok(kind) = u8::from_str_radix(hex, 16)
+                && crate::partition::mbr::is_extended_type(kind)
+            {
+                continue;
+            }
+            if allowed.is_some_and(|numbers| !numbers.contains(&partition.number)) {
+                raw_partitions.push(partition.number);
+                continue;
+            }
+            let volume = volumes
+                .iter()
+                .find(|volume| volume.starting_offset == partition.offset_bytes as i64);
+            let Some(volume) = volume else {
+                raw_partitions.push(partition.number);
+                continue;
+            };
+            let letter = crate::fs::volume::current_drive_letter(&volume.path)?;
+            let Some(letter) = letter else {
+                raw_partitions.push(partition.number);
+                continue;
+            };
+            let spec = format!("{letter}:\\");
+            let snapshot = VssSnapshot::create(&spec).map_err(|err| {
+                Error::Operation(format!(
+                    "no se pudo crear el snapshot VSS del volumen {letter}: durante el clonado/backup en caliente del disco {disk_index}: {err}. Para disco completo probá desde WinPE offline"
+                ))
+            })?;
+            let file = open_device_file(snapshot.device_path())?;
+            segments.push((partition.offset_bytes, partition.size_bytes, file));
+            snapshotted_partitions.push(partition.number);
+            snapshots.push(snapshot);
+        }
+        let inner = CompositeDiskDevice::new(original, segments)?;
+        Ok(Self {
+            inner,
+            _snapshots: snapshots,
+            snapshotted_partitions,
+            raw_partitions,
+        })
+    }
+}
+
+impl BlockDevice for VssDiskDevice {
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.inner.size_bytes()
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_at(offset, buf)
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        self.inner.write_at(offset, buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.inner.flush()
     }
 }
 
@@ -367,6 +620,117 @@ mod tests {
         assert!(hybrid.read_at(base + partition_data.len() as u64, &mut sector).is_err());
         let _ = std::fs::remove_file(&disk_path);
         let _ = std::fs::remove_file(&snapshot_path);
+    }
+
+    #[test]
+    fn hybrid_tail_beyond_snapshot_reads_from_original_disk() {
+        let disk_path = temp_path("tail-disk");
+        let snapshot_path = temp_path("tail-snapshot");
+        let mut disk = ImageDevice::create(&disk_path, 4 * 1024 * 1024, 512).unwrap();
+        let base = 1024 * 1024u64;
+        let partition_size = 1024 * 1024u64;
+        let original_data = vec![0x33u8; partition_size as usize];
+        disk.write_at(base, &original_data).unwrap();
+        let snapshot_size = 512 * 1024usize;
+        let mut snapshot_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&snapshot_path)
+            .unwrap();
+        snapshot_file.write_all(&vec![0x22u8; snapshot_size]).unwrap();
+        snapshot_file.flush().unwrap();
+        drop(snapshot_file);
+        let snapshot = File::open(&snapshot_path).unwrap();
+        let mut hybrid =
+            HybridPartitionDevice::new(disk, snapshot, base, partition_size).unwrap();
+        let mut sector = vec![0u8; 512];
+        hybrid.read_at(base + 4096, &mut sector).unwrap();
+        assert!(sector.iter().all(|&byte| byte == 0x22));
+        hybrid.read_at(base + snapshot_size as u64 + 4096, &mut sector).unwrap();
+        assert!(sector.iter().all(|&byte| byte == 0x33));
+        let _ = std::fs::remove_file(&disk_path);
+        let _ = std::fs::remove_file(&snapshot_path);
+    }
+
+    #[test]
+    fn composite_disk_maps_snapshot_segments_and_original_gaps() {
+        let disk_path = temp_path("composite-disk");
+        let snapshot_path = temp_path("composite-snapshot");
+        let mut disk = ImageDevice::create(&disk_path, 4 * 1024 * 1024, 512).unwrap();
+        let table_data = vec![0x11u8; 512];
+        disk.write_at(0, &table_data).unwrap();
+        let partition_original = vec![0x44u8; 1024 * 1024];
+        disk.write_at(2 * 1024 * 1024, &partition_original).unwrap();
+        let mut snapshot_file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&snapshot_path)
+            .unwrap();
+        snapshot_file.write_all(&vec![0x22u8; 1024 * 1024]).unwrap();
+        snapshot_file.flush().unwrap();
+        drop(snapshot_file);
+        let snapshot = File::open(&snapshot_path).unwrap();
+        let mut composite = CompositeDiskDevice::new(
+            disk,
+            vec![(1024 * 1024u64, 1024 * 1024u64, snapshot)],
+        )
+        .unwrap();
+        let mut sector = vec![0u8; 512];
+        composite.read_at(0, &mut sector).unwrap();
+        assert!(sector.iter().all(|&byte| byte == 0x11));
+        composite.read_at(1024 * 1024, &mut sector).unwrap();
+        assert!(sector.iter().all(|&byte| byte == 0x22));
+        composite.read_at(2 * 1024 * 1024, &mut sector).unwrap();
+        assert!(sector.iter().all(|&byte| byte == 0x44));
+        let _ = std::fs::remove_file(&disk_path);
+        let _ = std::fs::remove_file(&snapshot_path);
+    }
+
+    #[test]
+    #[ignore = "requiere administrador y crea una instantánea VSS temporal en C:"]
+    fn vss_disk_device_reads_live_system_partition() {
+        let mut found = None;
+        for disk in 0..16u32 {
+            let Ok(volumes) = volumes_on_disk(disk) else {
+                continue;
+            };
+            for volume in volumes {
+                if crate::fs::volume::current_drive_letter(&volume.path)
+                    .ok()
+                    .flatten()
+                    == Some('C')
+                {
+                    found = Some((disk, volume.starting_offset as u64));
+                    break;
+                }
+            }
+            if found.is_some() {
+                break;
+            }
+        }
+        let (disk_index, offset) = found.expect("no se encontró el volumen C:");
+        let mut reader = PhysicalDiskDevice::open_read_only(disk_index).unwrap();
+        let sector_size = reader.sector_size();
+        let table = TableModel::read_from(&mut reader).unwrap();
+        let partition = table
+            .partitions(sector_size)
+            .into_iter()
+            .find(|partition| partition.offset_bytes == offset)
+            .expect("no se encontró la partición de C:");
+        drop(reader);
+        let mut device = VssDiskDevice::open_with_filter(disk_index, Some(&[partition.number])).unwrap();
+        assert!(device.snapshotted_partitions.contains(&partition.number));
+        let mut boot = vec![0u8; 512];
+        device.read_at(offset, &mut boot).unwrap();
+        assert_eq!(&boot[3..7], b"NTFS");
+        assert_eq!(&boot[510..512], &[0x55, 0xAA]);
+        let mut table_sector = vec![0u8; 512];
+        device.read_at(0, &mut table_sector).unwrap();
+        assert_ne!(&table_sector[510..512], &[0, 0]);
     }
 
     #[test]

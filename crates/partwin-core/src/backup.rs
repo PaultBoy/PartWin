@@ -489,6 +489,21 @@ fn open_vss_backup_source(
     Ok((Box::new(device), geometry))
 }
 
+fn open_vss_disk_backup_source(
+    disk_index: u32,
+) -> Result<(Box<dyn BlockDevice>, BackupGeometry)> {
+    let device = crate::vss::VssDiskDevice::open(disk_index)?;
+    let geometry = (
+        BackupKind::Disk,
+        0,
+        device.size_bytes(),
+        device.sector_size(),
+        0,
+        None,
+    );
+    Ok((Box::new(device), geometry))
+}
+
 pub fn backup_between_locations(
     source_location: &CloneLocation,
     partition: Option<u32>,
@@ -504,10 +519,14 @@ pub fn backup_between_locations(
                 (source, geometry)
             }
             Err(primary) => {
-                if let (CloneLocation::Physical(disk_index), Some(partition_number)) =
-                    (source_location, partition)
-                {
-                    match open_vss_backup_source(*disk_index, partition_number) {
+                if let CloneLocation::Physical(disk_index) = source_location {
+                    let result = match partition {
+                        Some(partition_number) => {
+                            open_vss_backup_source(*disk_index, partition_number)
+                        }
+                        None => open_vss_disk_backup_source(*disk_index),
+                    };
+                    match result {
                         Ok(result) => result,
                         Err(vss_err) => {
                             return Err(Error::Operation(format!(

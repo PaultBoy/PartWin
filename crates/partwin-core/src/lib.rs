@@ -47,4 +47,6 @@ pub use journal::{
 };
 pub use partition::{GptTable, MbrTable, PartitionInfo, PartitionTable};
 pub use physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
-pub use vss::{HybridPartitionDevice, VssPartitionDevice, VssSnapshot};
+pub use vss::{
+    CompositeDiskDevice, HybridPartitionDevice, VssDiskDevice, VssPartitionDevice, VssSnapshot,
+};
