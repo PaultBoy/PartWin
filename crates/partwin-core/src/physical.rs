@@ -61,14 +61,14 @@ impl Drop for OwnedHandle {
 }
 
 /// RAW handles are only sent/received by the current thread in this module.
-struct AlignedBuffer {
+pub(crate) struct AlignedBuffer {
     ptr: *mut u8,
     len: usize,
     layout: std::alloc::Layout,
 }
 
 impl AlignedBuffer {
-    fn new(len: usize, align: usize) -> Result<Self> {
+    pub(crate) fn new(len: usize, align: usize) -> Result<Self> {
         let layout = std::alloc::Layout::from_size_align(len, align)
             .map_err(|_| Error::Operation("invalid aligned buffer layout".into()))?;
         let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
@@ -84,11 +84,11 @@ impl AlignedBuffer {
         self.len
     }
 
-    fn as_slice(&self) -> &[u8] {
+    pub(crate) fn as_slice(&self) -> &[u8] {
         unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
     }
 
-    fn as_mut_slice(&mut self) -> &mut [u8] {
+    pub(crate) fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
     }
 }

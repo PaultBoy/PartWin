@@ -8,16 +8,18 @@ use std::ptr::{null, null_mut};
 use serde::Deserialize;
 use windows_sys::Win32::Foundation::{GENERIC_READ, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_BEGIN, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileSizeEx, OPEN_EXISTING,
-    ReadFile, SetFilePointerEx,
+    CreateFileW, FILE_BEGIN, FILE_FLAG_NO_BUFFERING, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileSizeEx, OPEN_EXISTING, ReadFile, SetFilePointerEx,
 };
 
 use crate::block::BlockDevice;
 use crate::error::{Error, Result};
 use crate::partition::table::TableModel;
-use crate::physical::{PhysicalDiskDevice, to_wide, volumes_on_disk};
+use crate::physical::{AlignedBuffer, PhysicalDiskDevice, to_wide, volumes_on_disk};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const SNAPSHOT_ALIGNMENT: u64 = 4096;
+const SNAPSHOT_READ_CHUNK: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Deserialize)]
 struct SnapshotJson {
@@ -128,6 +130,9 @@ impl Drop for VssSnapshot {
 
 fn open_device_file(path: &str) -> Result<File> {
     let wide = to_wide(path);
+    // Buffered reads from a volume shadow-copy device can serve stale cached
+    // data for cold blocks while background writes happen; unbuffered reads
+    // with an aligned buffer are coherent with the frozen snapshot.
     let handle = unsafe {
         CreateFileW(
             wide.as_ptr(),
@@ -135,7 +140,7 @@ fn open_device_file(path: &str) -> Result<File> {
             FILE_SHARE_READ | FILE_SHARE_WRITE,
             null(),
             OPEN_EXISTING,
-            0,
+            FILE_FLAG_NO_BUFFERING,
             null_mut(),
         )
     };
@@ -162,9 +167,30 @@ fn device_file_size(file: &File) -> Option<u64> {
 /// Hitting EOF is not an error: some VSS snapshot devices (notably volumes on
 /// VHDs) reject `GetFileSizeEx` and expose fewer readable bytes than the
 /// partition size; callers fall back to the original disk for that tail.
+///
+/// The snapshot handle is opened with `FILE_FLAG_NO_BUFFERING`, so the read is
+/// rounded to the alignment/sector granularity, performed into an aligned
+/// buffer, and the requested slice is copied back to `buf`.
 fn read_file_some(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<usize> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    let align = SNAPSHOT_ALIGNMENT;
+    let aligned_start = offset & !(align - 1);
+    let delta = usize::try_from(offset - aligned_start)
+        .map_err(|_| Error::Operation("offset de snapshot VSS fuera de rango".into()))?;
+    let end = offset
+        .checked_add(buf.len() as u64)
+        .ok_or_else(|| Error::Operation("lectura de snapshot VSS desbordada".into()))?;
+    let aligned_end = end
+        .checked_add(align - 1)
+        .map(|value| value & !(align - 1))
+        .ok_or_else(|| Error::Operation("lectura de snapshot VSS desbordada".into()))?;
+    let total = usize::try_from(aligned_end - aligned_start)
+        .map_err(|_| Error::Operation("lectura de snapshot VSS demasiado grande".into()))?;
+    let mut aligned = AlignedBuffer::new(total, align as usize)?;
     let handle = file.as_raw_handle() as _;
-    let distance = i64::try_from(offset)
+    let distance = i64::try_from(aligned_start)
         .map_err(|_| Error::Operation("offset de snapshot VSS fuera de rango".into()))?;
     // Use the synchronous file pointer explicitly: volume shadow-copy device
     // handles do not reliably honor the OVERLAPPED offset used by seek_read.
@@ -176,19 +202,12 @@ fn read_file_some(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<usize>
         )));
     }
     let mut done = 0usize;
-    while done < buf.len() {
-        let remaining = buf.len() - done;
-        let to_read = remaining.min(u32::MAX as usize) as u32;
+    while done < total {
+        let remaining = total - done;
+        let want = remaining.min(SNAPSHOT_READ_CHUNK) as u32;
+        let ptr = unsafe { aligned.as_mut_slice().as_mut_ptr().add(done) };
         let mut read = 0u32;
-        let ok = unsafe {
-            ReadFile(
-                handle,
-                buf[done..].as_mut_ptr(),
-                to_read,
-                &mut read,
-                null_mut(),
-            )
-        };
+        let ok = unsafe { ReadFile(handle, ptr, want, &mut read, null_mut()) };
         if ok == 0 {
             return Err(Error::Operation(format!(
                 "error leyendo el snapshot VSS: {}",
@@ -198,9 +217,20 @@ fn read_file_some(file: &mut File, offset: u64, buf: &mut [u8]) -> Result<usize>
         if read == 0 {
             break;
         }
-        done += read as usize;
+        let read = read as usize;
+        done += read;
+        if read < want as usize {
+            // Unbuffered reads crossing the exposed snapshot end return the
+            // bytes up to EOF; stop here instead of issuing an unaligned tail.
+            break;
+        }
     }
-    Ok(done)
+    if done <= delta {
+        return Ok(0);
+    }
+    let available = buf.len().min(done - delta);
+    buf[..available].copy_from_slice(&aligned.as_slice()[delta..delta + available]);
+    Ok(available)
 }
 
 /// Block device combining the original disk (for partition table metadata
@@ -695,6 +725,23 @@ mod tests {
         assert!(sector.iter().all(|&byte| byte == 0x33));
         let _ = std::fs::remove_file(&disk_path);
         let _ = std::fs::remove_file(&snapshot_path);
+    }
+
+    #[test]
+    fn snapshot_reader_handles_unaligned_offsets_and_eof() {
+        let path = temp_path("aligned-read");
+        let data: Vec<u8> = (0..8192).map(|index| (index * 7 % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let mut file = open_device_file(&path.to_string_lossy()).unwrap();
+        let mut slice = vec![0u8; 100];
+        assert_eq!(read_file_some(&mut file, 123, &mut slice).unwrap(), 100);
+        assert_eq!(slice, data[123..223]);
+        let mut tail = vec![0u8; 512];
+        assert_eq!(read_file_some(&mut file, 8100, &mut tail).unwrap(), 92);
+        assert_eq!(&tail[..92], &data[8100..8192]);
+        let mut beyond = vec![0u8; 512];
+        assert_eq!(read_file_some(&mut file, 10000, &mut beyond).unwrap(), 0);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -843,6 +843,19 @@ fn run_copy_plan(
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<bool> {
+    run_copy_plan_internal(source, dest, plan, plan_path, progress, cancel, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_copy_plan_internal(
+    source: &mut dyn BlockDevice,
+    dest: &mut dyn BlockDevice,
+    plan: &mut CopyPlan,
+    plan_path: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &dyn Fn() -> bool,
+    mut source_hasher: Option<&mut Sha256>,
+) -> Result<bool> {
     while plan.next_chunk < plan.total_chunks {
         if cancel() {
             return Ok(false);
@@ -851,6 +864,9 @@ fn run_copy_plan(
         let (start, len) = plan.chunk_range(index);
         let mut buffer = vec![0u8; len];
         source.read_at(plan.source_offset + start, &mut buffer)?;
+        if let Some(hasher) = source_hasher.as_deref_mut() {
+            hasher.update(&buffer);
+        }
         dest.write_at(plan.dest_offset + start, &buffer)?;
         dest.flush()?;
         plan.next_chunk += 1;
@@ -894,6 +910,13 @@ fn hex_digest(bytes: &[u8]) -> String {
     text
 }
 
+fn finalize_digest(hasher: Sha256) -> [u8; 32] {
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 fn verify_copy(
     source: &mut dyn BlockDevice,
     dest: &mut dyn BlockDevice,
@@ -907,6 +930,16 @@ fn verify_copy(
         plan.chunk_size,
         cancel,
     )?;
+    verify_copy_with_digest(source, dest, plan, source_hash, cancel)
+}
+
+fn verify_copy_with_digest(
+    source: &mut dyn BlockDevice,
+    dest: &mut dyn BlockDevice,
+    plan: &CopyPlan,
+    source_hash: [u8; 32],
+    cancel: &dyn Fn() -> bool,
+) -> Result<[u8; 32]> {
     let dest_hash = sha256_range(
         dest,
         plan.dest_offset,
@@ -1131,11 +1164,34 @@ fn clone_partition_on_devices(
     }
     plan.save_atomic(&plan_path)?;
     let outcome = (|| -> Result<String> {
-        let completed = run_copy_plan(source, dest, &mut plan, &plan_path, progress, cancel)?;
+        let fresh_copy = plan.next_chunk == 0;
+        let mut source_hasher = Sha256::new();
+        let completed = if fresh_copy {
+            run_copy_plan_internal(
+                source,
+                dest,
+                &mut plan,
+                &plan_path,
+                progress,
+                cancel,
+                Some(&mut source_hasher),
+            )?
+        } else {
+            run_copy_plan(source, dest, &mut plan, &plan_path, progress, cancel)?
+        };
         if !completed {
             return Err(Error::Operation("operación cancelada".into()));
         }
-        let digest = verify_copy(source, dest, &plan, cancel)?;
+        // A live VSS snapshot can expose volatile free-space blocks whose
+        // shadow storage changes while the copy runs; for a fresh copy verify
+        // the destination against the bytes actually read from the source
+        // instead of re-reading the live snapshot.
+        let digest = if fresh_copy {
+            let source_hash = finalize_digest(source_hasher);
+            verify_copy_with_digest(source, dest, &plan, source_hash, cancel)?
+        } else {
+            verify_copy(source, dest, &plan, cancel)?
+        };
         let mut engine = DiskEngine::open(dest, Some(journal_path.to_path_buf()))?;
         finalize_clone(&mut engine, &plan, &blueprint.finalize)?;
         engine.commit()?;
@@ -1811,11 +1867,21 @@ fn copy_disk_segment(
     }
     plan.save_atomic(&plan_path)?;
     let result = (|| -> Result<[u8; 32]> {
-        let completed = run_copy_plan(source, dest, &mut plan, &plan_path, progress, cancel)?;
+        let mut source_hasher = Sha256::new();
+        let completed = run_copy_plan_internal(
+            source,
+            dest,
+            &mut plan,
+            &plan_path,
+            progress,
+            cancel,
+            Some(&mut source_hasher),
+        )?;
         if !completed {
             return Err(Error::Operation("operación cancelada".into()));
         }
-        verify_copy(source, dest, &plan, cancel)
+        let source_hash = finalize_digest(source_hasher);
+        verify_copy_with_digest(source, dest, &plan, source_hash, cancel)
     })();
     let _ = std::fs::remove_file(&plan_path);
     let digest = result?;
@@ -2176,6 +2242,53 @@ mod tests {
         let mut dest_data = vec![0u8; data.len()];
         dest.read_at(8192, &mut dest_data).unwrap();
         assert_eq!(dest_data, data);
+        let _ = std::fs::remove_file(source_path);
+        let _ = std::fs::remove_file(dest_path);
+        let _ = std::fs::remove_file(plan_path);
+    }
+
+    #[test]
+    fn fresh_copy_verifies_against_source_bytes_read_during_copy() {
+        let source_path = temp_path("stream-src");
+        let dest_path = temp_path("stream-dst");
+        let plan_path = temp_path("stream-plan");
+        let mut source = ImageDevice::create(&source_path, 1024 * 1024, 512).unwrap();
+        let mut dest = ImageDevice::create(&dest_path, 1024 * 1024, 512).unwrap();
+        let mut data = vec![0u8; 16 * 1024];
+        for (index, byte) in data.iter_mut().enumerate() {
+            *byte = (index % 251) as u8;
+        }
+        source.write_at(4096, &data).unwrap();
+        let mut plan = CopyPlan::new(
+            4096,
+            8192,
+            data.len() as u64,
+            512,
+            4096,
+            b"ctx".to_vec(),
+        )
+        .unwrap();
+        let mut progress = |_done: u64, _total: u64| {};
+        let mut hasher = Sha256::new();
+        let completed = run_copy_plan_internal(
+            &mut source,
+            &mut dest,
+            &mut plan,
+            &plan_path,
+            &mut progress,
+            &|| false,
+            Some(&mut hasher),
+        )
+        .unwrap();
+        assert!(completed);
+        // A live VSS snapshot can change free-space blocks after the copy;
+        // verify against the bytes actually read from the source.
+        source.write_at(4096, &vec![0xAAu8; data.len()]).unwrap();
+        let source_hash = finalize_digest(hasher);
+        let digest =
+            verify_copy_with_digest(&mut source, &mut dest, &plan, source_hash, &|| false)
+                .unwrap();
+        assert_eq!(digest, source_hash);
         let _ = std::fs::remove_file(source_path);
         let _ = std::fs::remove_file(dest_path);
         let _ = std::fs::remove_file(plan_path);
