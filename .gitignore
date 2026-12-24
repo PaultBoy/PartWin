@@ -2,3 +2,6 @@
 .atl/
 partwin-winpe.iso
 
+partwin-winpe.wim
+partwin-boot.sdi
+

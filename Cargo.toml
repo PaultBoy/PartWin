@@ -23,6 +23,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_RestartManager",
     "Win32_System_RemoteDesktop",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Ioctl",
     "Win32_UI_Controls_Dialogs",

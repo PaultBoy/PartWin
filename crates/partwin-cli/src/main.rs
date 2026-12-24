@@ -66,6 +66,33 @@ enum Command {
     /// Consulta y gestiona BitLocker (estado, suspender, reanudar, desbloquear, bloquear)
     #[command(name = "bitlocker")]
     BitLocker(BitLockerArgs),
+    /// Programa el próximo arranque en WinPE (entrada BCD WIM) o quita la entrada
+    BootWinpe(BootWinpeArgs),
+}
+
+#[derive(Args)]
+struct BootWinpeArgs {
+    /// Ruta al archivo boot.wim de WinPE
+    #[arg(long, value_name = "PATH")]
+    wim: Option<PathBuf>,
+    /// Ruta al archivo boot.sdi de WinPE
+    #[arg(long, value_name = "PATH")]
+    sdi: Option<PathBuf>,
+    /// Directorio de staging accesible por el administrador de arranque (por defecto ProgramData\PartWin\winpe)
+    #[arg(long, value_name = "DIR")]
+    staging_dir: Option<PathBuf>,
+    /// Descripción de la entrada BCD
+    #[arg(long, default_value = "PartWin WinPE")]
+    description: String,
+    /// Quita la entrada WinPE programada y los archivos preparados
+    #[arg(long)]
+    remove: bool,
+    /// Confirma la modificación del arranque
+    #[arg(long)]
+    yes: bool,
+    /// Valida y describe la operación sin modificar el arranque
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -794,7 +821,68 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Offline(args) => offline_command(args),
         Command::RepairBoot(args) => repair_boot_command(args),
         Command::BitLocker(args) => bitlocker_command(args),
+        Command::BootWinpe(args) => boot_winpe_command(args),
     }
+}
+
+fn boot_winpe_command(args: BootWinpeArgs) -> Result<(), String> {
+    if args.remove {
+        if args.wim.is_some() || args.sdi.is_some() || args.staging_dir.is_some() {
+            return Err("--remove no se combina con --wim, --sdi ni --staging-dir.".into());
+        }
+        if !args.dry_run {
+            require_yes(args.yes, "quitar la entrada de arranque WinPE")?;
+        }
+        let report = partwin_core::winpe_boot::remove_winpe_boot(args.dry_run)
+            .map_err(describe_error)?;
+        if report.dry_run {
+            println!(
+                "[dry-run] Se quitaría la entrada BCD {} y los archivos preparados.",
+                report.entry_id
+            );
+        } else {
+            println!(
+                "Entrada WinPE {} quitada (entrada BCD eliminada: {}, archivos eliminados: {}).",
+                report.entry_id,
+                if report.removed_entry { "sí" } else { "no estaba" },
+                report.removed_files.len()
+            );
+        }
+        return Ok(());
+    }
+    let wim = args
+        .wim
+        .ok_or_else(|| "Indicá --wim PATH o usá --remove.".to_string())?;
+    let sdi = args
+        .sdi
+        .ok_or_else(|| "Indicá --sdi PATH.".to_string())?;
+    if !args.dry_run {
+        require_yes(args.yes, "programar el próximo arranque en WinPE")?;
+    }
+    let report = partwin_core::winpe_boot::schedule_winpe_boot(
+        &wim,
+        &sdi,
+        args.staging_dir.as_deref(),
+        Some(&args.description),
+        args.dry_run,
+    )
+    .map_err(describe_error)?;
+    if report.dry_run {
+        println!(
+            "[dry-run] Se prepararía WinPE ({}) en {} y se programaría la entrada BCD {} para el próximo arranque.",
+            report.firmware,
+            report.staging_dir.display(),
+            report.entry_id
+        );
+    } else {
+        println!(
+            "Próximo arranque programado en WinPE ({}): entrada BCD {}, staging {}.",
+            report.firmware,
+            report.entry_id,
+            report.staging_dir.display()
+        );
+    }
+    Ok(())
 }
 
 fn bitlocker_command(args: BitLockerArgs) -> Result<(), String> {

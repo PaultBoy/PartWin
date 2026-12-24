@@ -15,6 +15,7 @@ pub mod offline;
 pub mod partition;
 pub mod physical;
 pub mod vss;
+pub mod winpe_boot;
 pub mod plan;
 pub mod service;
 
@@ -49,4 +50,8 @@ pub use partition::{GptTable, MbrTable, PartitionInfo, PartitionTable};
 pub use physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
 pub use vss::{
     CompositeDiskDevice, HybridPartitionDevice, VssDiskDevice, VssPartitionDevice, VssSnapshot,
+};
+pub use winpe_boot::{
+    WinpeBootRemovalReport, WinpeBootReport, WinpeBootState, default_winpe_staging_dir,
+    remove_winpe_boot, schedule_winpe_boot, winpe_boot_state_path,
 };

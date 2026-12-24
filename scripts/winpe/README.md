@@ -19,7 +19,19 @@ El script:
 1. Copia los archivos base de WinPE (`copype amd64`).
 2. Copia `partwin-agent.exe` a `Windows\System32` y a la raíz del medio.
 3. Genera `startnet.cmd`: ejecuta `wpeinit`, busca `ProgramData\PartWin\offline\queue.json` en las unidades disponibles (con reintentos y `diskpart rescan` mientras WinPE termina de montar los volúmenes), ejecuta el agente con log en `ProgramData\PartWin\offline\agent.log` y salida de consola en `agent-console.log`, y reinicia/shutdown según `-ShutdownCommand` (por defecto `wpeutil reboot`).
-4. Genera la ISO `partwin-winpe.iso` (configurable con `-IsoPath`).
+4. Genera la ISO `partwin-winpe.iso` (configurable con `-IsoPath`) y copia `partwin-winpe.wim` y `partwin-boot.sdi` junto a la ISO para programar el arranque.
+
+## Programar el próximo arranque en WinPE
+
+```powershell
+partwin boot-winpe --wim partwin-winpe.wim --sdi partwin-boot.sdi --yes
+# opcional: elegir un volumen de staging sin BitLocker
+partwin boot-winpe --wim partwin-winpe.wim --sdi partwin-boot.sdi --staging-dir D:\PartWin\WinPE --yes
+# quitar la entrada y los archivos preparados
+partwin boot-winpe --remove --yes
+```
+
+`boot-winpe` copia `boot.wim`/`boot.sdi` al staging (por defecto `%ProgramData%\PartWin\winpe`), crea la entrada BCD de arranque WIM por RAM disk (`{ramdiskoptions}` + osloader con `winload.efi` en UEFI o `winload.exe` en BIOS) y la programa como `bootsequence` de un solo uso; Windows sigue siendo la entrada por defecto. El staging debe estar en un volumen accesible por el administrador de arranque (si el volumen del sistema está cifrado con BitLocker, usá `--staging-dir` en un volumen sin cifrar). Validado en VM UEFI Gen2 y BIOS Gen1: el reinicio arranca WinPE, ejecuta el agente y vuelve a Windows al terminar; `--remove` limpia la entrada BCD y los archivos.
 
 Para crear un USB arrancable se puede usar `MakeWinPEMedia /UFD <media> <letra>` con la carpeta `%TEMP%\PartWinWinPE\media` generada por el script.
 
@@ -79,5 +91,5 @@ partwin bitlocker lock --volume D: --force-dismount --yes
 
 - La ISO/USB WinPE requiere el ADK instalado en la máquina que la construye; no se incluye una imagen WinPE precompilada en el repositorio.
 - `test-vm.ps1` usa una VM Gen1 (BIOS) porque el arranque UEFI Gen2 de la ISO WinPE no fue confiable en el entorno de prueba; el agente en sí es independiente del firmware.
-- La prueba automatizada `test-vm.ps1` cubre la ejecución real del agente en WinPE y el formateo offline de un VHD. Además se validó aparte el arranque real de clones con `clone-disk --force-new-ids`, BCD borrado y regenerado con `partwin repair-boot`: BIOS Gen1 con VHD MBR y UEFI Gen2 con VHD GPT/ESP (imagen Windows 11 Recovery PE), un escritorio gráfico Mini Windows 10 (WinXShell) desde el clon GPT/UEFI reparado, y `partwin repair-boot` ejecutado dentro de WinPE con su propio `bcdboot`. También se validó un Windows 10 Enterprise Evaluation estándar (instalación offline + unattend con OOBE y auto-logon) clonado con IDs nuevos, BCD borrado y regenerado con `repair-boot --firmware uefi`, arrancando hasta el escritorio en VM Gen2. Sigue pendiente la programación automática de la entrada de arranque al WinPE.
+- La prueba automatizada `test-vm.ps1` cubre la ejecución real del agente en WinPE y el formateo offline de un VHD. Además se validó aparte el arranque real de clones con `clone-disk --force-new-ids`, BCD borrado y regenerado con `partwin repair-boot`: BIOS Gen1 con VHD MBR y UEFI Gen2 con VHD GPT/ESP (imagen Windows 11 Recovery PE), un escritorio gráfico Mini Windows 10 (WinXShell) desde el clon GPT/UEFI reparado, y `partwin repair-boot` ejecutado dentro de WinPE con su propio `bcdboot`. También se validó un Windows 10 Enterprise Evaluation estándar (instalación offline + unattend con OOBE y auto-logon) clonado con IDs nuevos, BCD borrado y regenerado con `repair-boot --firmware uefi`, arrancando hasta el escritorio en VM Gen2. La programación automática del próximo arranque en WinPE (`partwin boot-winpe`) quedó validada en VM UEFI Gen2 y BIOS Gen1, incluyendo el retorno automático a Windows y la limpieza con `--remove`.
 - El backup/clonado en caliente con VSS cubre particiones/volúmenes; para consistencia estricta del disco completo se recomienda el agente offline en WinPE (los snapshots VSS por volumen no son atómicos entre sí).

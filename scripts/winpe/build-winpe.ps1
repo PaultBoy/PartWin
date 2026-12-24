@@ -123,4 +123,11 @@ try {
 if ($mediaExit -ne 0) {
     throw "MakeWinPEMedia falló con código $mediaExit"
 }
+$outputDir = Split-Path $IsoPath -Parent
+$wimOut = Join-Path $outputDir "partwin-winpe.wim"
+$sdiOut = Join-Path $outputDir "partwin-boot.sdi"
+Copy-Item (Join-Path $mediaDir "sources\boot.wim") $wimOut -Force
+Copy-Item (Join-Path $mediaDir "Boot\boot.sdi") $sdiOut -Force
 Write-Host "Listo: $IsoPath"
+Write-Host "WIM para arranque programado: $wimOut"
+Write-Host "SDI para arranque programado: $sdiOut"
