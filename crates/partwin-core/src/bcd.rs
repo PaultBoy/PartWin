@@ -248,14 +248,40 @@ pub fn repair_boot_on_disk(
     let mut restores = restores;
     let outcome = (|| -> Result<BcdRepairReport> {
         let target_letter = acquire_letter(&target_volume, &mut restores)?;
-        let output = Command::new("bcdboot")
-            .arg(&windows_dir)
-            .arg("/s")
-            .arg(format!("{target_letter}:"))
-            .arg("/f")
-            .arg(&firmware)
-            .output()
-            .map_err(|err| Error::Operation(format!("no se pudo ejecutar bcdboot: {err}")))?;
+        let run_bcdboot = |offline: bool| -> Result<std::process::Output> {
+            let mut command = Command::new("bcdboot");
+            command
+                .arg(&windows_dir)
+                .arg("/s")
+                .arg(format!("{target_letter}:"))
+                .arg("/f")
+                .arg(&firmware);
+            if offline {
+                command.arg("/offline");
+            }
+            command
+                .output()
+                .map_err(|err| Error::Operation(format!("no se pudo ejecutar bcdboot: {err}")))
+        };
+        let mut output = run_bcdboot(false)?;
+        // Newer bcdboot builds prefer the *EX boot files when Secure Boot is
+        // enabled on the host. Older Windows images don't ship EFI_EX and fail
+        // in that case; retry with `/offline` to force the normal 2011-signed
+        // binaries. Older bcdboot builds that don't understand `/offline` keep
+        // their original successful output because the retry only replaces a
+        // failed first attempt when it succeeds.
+        let boot_ex = Path::new(&windows_dir)
+            .join("Boot")
+            .join("EFI_EX")
+            .join("bootmgfw_EX.efi");
+        if !output.status.success()
+            && (firmware.eq_ignore_ascii_case("UEFI") || firmware.eq_ignore_ascii_case("ALL"))
+            && !boot_ex.exists()
+            && let Ok(retry) = run_bcdboot(true)
+            && retry.status.success()
+        {
+            output = retry;
+        }
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let combined = match (stdout.is_empty(), stderr.is_empty()) {
