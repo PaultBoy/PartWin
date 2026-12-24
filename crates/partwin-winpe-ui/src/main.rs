@@ -487,6 +487,7 @@ impl AppState {
             Action::FormatDisk { disk_index, scheme } => {
                 self.action_format_disk(disk_index, scheme);
             }
+            Action::RepairBoot(disk_index) => self.action_repair_boot(disk_index),
             Action::Convert { disk_index, target } => self.action_convert(disk_index, target),
             Action::CloneDisk(disk_index) => self.action_clone_disk(disk_index),
             Action::BackupDisk(disk_index) => self.action_backup(disk_index, None),
@@ -1187,6 +1188,131 @@ impl AppState {
             OfflineOperation::FormatDisk {
                 disk: reference,
                 scheme: scheme_text.to_string(),
+            },
+            false,
+        );
+    }
+
+    fn action_repair_boot(&mut self, disk_index: u32) {
+        let Some(disk) = self
+            .disks
+            .iter()
+            .find(|disk| disk.index == disk_index)
+            .cloned()
+        else {
+            return;
+        };
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
+            return;
+        };
+        let part_error = s.invalid_partition.to_string();
+        let dir_error = s.invalid_windows_dir.to_string();
+        let validate = move |values: &[String]| {
+            let partition_text = values.first().map(String::as_str).unwrap_or("").trim();
+            if !partition_text.is_empty()
+                && (partition_text
+                    .parse::<u32>()
+                    .ok()
+                    .is_none_or(|number| number == 0))
+            {
+                return Err(part_error.clone());
+            }
+            let windows_dir = values.get(1).map(String::as_str).unwrap_or("").trim();
+            if !windows_dir.is_empty() && !Path::new(windows_dir).exists() {
+                return Err(dir_error.clone());
+            }
+            Ok(())
+        };
+        let firmware_options = vec![
+            ComboOption {
+                label: s.firmware_auto.to_string(),
+                value: String::new(),
+            },
+            ComboOption {
+                label: "UEFI".to_string(),
+                value: "uefi".to_string(),
+            },
+            ComboOption {
+                label: "BIOS".to_string(),
+                value: "bios".to_string(),
+            },
+            ComboOption {
+                label: s.firmware_all.to_string(),
+                value: "all".to_string(),
+            },
+        ];
+        let spec = DialogSpec {
+            title: sfmt(s.repair_boot_title, &[disk.index.to_string()]),
+            fields: vec![
+                FieldSpec {
+                    label: s.windows_partition_optional.to_string(),
+                    kind: FieldKind::Text,
+                    default: String::new(),
+                },
+                FieldSpec {
+                    label: s.windows_dir_optional.to_string(),
+                    kind: FieldKind::Text,
+                    default: String::new(),
+                },
+                FieldSpec {
+                    label: s.firmware.to_string(),
+                    kind: FieldKind::Combo(firmware_options),
+                    default: String::new(),
+                },
+            ],
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate: Some(Box::new(validate)),
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let windows_partition = {
+            let text = values[0].trim();
+            if text.is_empty() {
+                None
+            } else {
+                text.parse::<u32>().ok().filter(|number| *number > 0)
+            }
+        };
+        let windows_dir = {
+            let text = values[1].trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        };
+        let firmware = {
+            let text = values[2].trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        };
+        let firmware_label = match firmware.as_deref() {
+            Some("uefi") => "UEFI".to_string(),
+            Some("bios") => "BIOS".to_string(),
+            Some("all") => s.firmware_all.to_string(),
+            _ => s.firmware_auto.to_string(),
+        };
+        let confirm_text = sfmt(
+            s.confirm_repair_boot,
+            &[disk.index.to_string(), firmware_label],
+        );
+        let title = s.confirm_title.to_string();
+        if !confirm(self.hwnd, &confirm_text, &title, true) {
+            return;
+        }
+        self.enqueue_operation(
+            OfflineOperation::RepairBoot {
+                disk: reference,
+                windows_partition,
+                windows_dir,
+                firmware,
             },
             false,
         );
@@ -1923,7 +2049,7 @@ unsafe extern "system" fn wnd_proc(
             let info = lparam as *mut MINMAXINFO;
             if !info.is_null() {
                 unsafe {
-                    (*info).ptMinTrackSize.x = 900;
+                    (*info).ptMinTrackSize.x = 920;
                     (*info).ptMinTrackSize.y = 560;
                 }
             }

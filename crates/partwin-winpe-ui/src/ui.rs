@@ -36,6 +36,7 @@ pub enum Action {
     RestoreBackup,
     Create(u32),
     FormatDisk { disk_index: u32, scheme: Scheme },
+    RepairBoot(u32),
     Convert { disk_index: u32, target: Scheme },
     CloneDisk(u32),
     BackupDisk(u32),
@@ -398,10 +399,10 @@ impl AppState {
                             enabled,
                             kind,
                         });
-                        action_x += width + 6;
+                        action_x += width + 4;
                     };
                 add_disk_button(
-                    124,
+                    116,
                     Action::Create(disk.index),
                     has_ref,
                     ButtonKind::Primary,
@@ -431,7 +432,7 @@ impl AppState {
                         Scheme::Gpt
                     };
                     add_disk_button(
-                        138,
+                        126,
                         Action::Convert {
                             disk_index: disk.index,
                             target,
@@ -441,15 +442,21 @@ impl AppState {
                     );
                 }
                 add_disk_button(
-                    108,
+                    100,
                     Action::CloneDisk(disk.index),
                     has_ref,
                     ButtonKind::Normal,
                 );
                 add_disk_button(
-                    114,
+                    104,
                     Action::BackupDisk(disk.index),
                     has_ref,
+                    ButtonKind::Normal,
+                );
+                add_disk_button(
+                    108,
+                    Action::RepairBoot(disk.index),
+                    has_ref && disk.scheme != Scheme::Unknown,
                     ButtonKind::Normal,
                 );
 
@@ -630,6 +637,7 @@ impl AppState {
                 Scheme::Gpt => s.convert_to_gpt.to_string(),
                 _ => s.convert_to_mbr.to_string(),
             },
+            Action::RepairBoot(_) => s.repair_boot.to_string(),
             Action::CloneDisk(_) => s.clone_disk.to_string(),
             Action::BackupDisk(_) => s.backup_disk.to_string(),
             Action::Resize => s.resize.to_string(),
