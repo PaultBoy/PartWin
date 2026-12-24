@@ -6,7 +6,7 @@ use partwin_core::partition::gpt;
 use partwin_core::plan::{CancelToken, PlanOperation, PlanProgress};
 use partwin_core::service;
 use partwin_core::{
-    BackupInfo, BackupKind, CloneDiskReport, CloneLocation, ClonePartitionReport,
+    BackupInfo, BackupKind, BcdRepairReport, CloneDiskReport, CloneLocation, ClonePartitionReport,
     ClonePartitionTarget, CreatePartitionOptions, DiskInfo, Error, PartitionInfo,
     PartitionMetadataUpdate, PartitionTable, RestoreReport, enumerate_disks,
 };
@@ -199,6 +199,36 @@ fn resolve_location(
     match resolve_target(disk_index, image_path)? {
         Target::Disk(index) => Ok(CloneLocation::Physical(index)),
         Target::Image(path) => Ok(CloneLocation::Image(std::path::PathBuf::from(path))),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BcdRepairReportDto {
+    disk_index: u32,
+    target_partition: u32,
+    target_letter: Option<char>,
+    windows_partition: Option<u32>,
+    windows_dir: String,
+    firmware: String,
+    bcd_path: String,
+    bcdboot_output: String,
+    dry_run: bool,
+}
+
+impl From<BcdRepairReport> for BcdRepairReportDto {
+    fn from(report: BcdRepairReport) -> Self {
+        Self {
+            disk_index: report.disk_index,
+            target_partition: report.target_partition,
+            target_letter: report.target_letter,
+            windows_partition: report.windows_partition,
+            windows_dir: report.windows_dir,
+            firmware: report.firmware,
+            bcd_path: report.bcd_path,
+            bcdboot_output: report.bcdboot_output,
+            dry_run: report.dry_run,
+        }
     }
 }
 
@@ -561,6 +591,30 @@ fn format_disk(
         Target::Disk(index) => service::format_physical_disk(index, &scheme),
         Target::Image(path) => image_service::format_image(Path::new(&path), &scheme),
     }
+    .map_err(error_message)
+}
+
+#[tauri::command]
+fn repair_boot(
+    disk_index: u32,
+    partition: Option<u32>,
+    windows_dir: Option<String>,
+    firmware: Option<String>,
+) -> Result<BcdRepairReportDto, String> {
+    let windows_dir = windows_dir
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let firmware = firmware
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty());
+    partwin_core::repair_boot_on_disk(
+        disk_index,
+        partition,
+        windows_dir.as_deref().map(Path::new),
+        firmware.as_deref(),
+        false,
+    )
+    .map(Into::into)
     .map_err(error_message)
 }
 
@@ -1048,6 +1102,7 @@ pub fn run() {
             open_image,
             pick_image_file,
             format_disk,
+            repair_boot,
             convert_disk,
             create_partition,
             delete_partition,

@@ -64,6 +64,18 @@ type RestoreResult = {
   sha256: string;
 };
 
+type BcdRepairResult = {
+  diskIndex: number;
+  targetPartition: number;
+  targetLetter: string | null;
+  windowsPartition: number | null;
+  windowsDir: string;
+  firmware: string;
+  bcdPath: string;
+  bcdbootOutput: string;
+  dryRun: boolean;
+};
+
 type SizeUnit = "MiB" | "GiB";
 
 type PlanOperationDto =
@@ -140,6 +152,7 @@ type DialogState =
   | { kind: "clone"; disk: Disk; partition: Partition }
   | { kind: "clone-disk"; disk: Disk }
   | { kind: "backup"; disk: Disk; partition: Partition | null }
+  | { kind: "repair-boot"; disk: Disk }
   | { kind: "restore" };
 
 const GPT_TYPES: { id: string; labelKey: MessageKey }[] = [
@@ -237,6 +250,8 @@ function dialogTitle(dialog: DialogState, t: Translate): string {
         : dialog.disk.imagePath
           ? t("dialog.backupImageTitle", { path: dialog.disk.imagePath })
           : t("dialog.backupDiskTitle", { index: dialog.disk.index });
+    case "repair-boot":
+      return t("dialog.repairBootTitle", { targetOf });
   }
 }
 
@@ -270,6 +285,8 @@ function confirmLabel(dialog: DialogState, t: Translate): string {
       return t("confirm.backup");
     case "restore":
       return t("confirm.restore");
+    case "repair-boot":
+      return t("confirm.repairBoot");
   }
 }
 
@@ -353,6 +370,9 @@ function App() {
   const [restoreInfo, setRestoreInfo] = useState<BackupInfo | null>(null);
   const [restoreDestKey, setRestoreDestKey] = useState("");
   const [restoreDestPartition, setRestoreDestPartition] = useState("");
+  const [bcdWindowsPartition, setBcdWindowsPartition] = useState("");
+  const [bcdWindowsDir, setBcdWindowsDir] = useState("");
+  const [bcdFirmware, setBcdFirmware] = useState<"auto" | "uefi" | "bios" | "all">("auto");
   const [selection, setSelection] = useState<{
     targetKey: string;
     partitionNumber: number;
@@ -557,6 +577,11 @@ function App() {
       setRestoreInfo(null);
       setRestoreDestKey(allTargets[0] ? diskKey(allTargets[0]) : "");
       setRestoreDestPartition("");
+    }
+    if (next.kind === "repair-boot") {
+      setBcdWindowsPartition("");
+      setBcdWindowsDir("");
+      setBcdFirmware("auto");
     }
     setDialog(next);
   };
@@ -841,6 +866,25 @@ function App() {
           compress: backupCompress,
         };
         break;
+      case "repair-boot": {
+        const rawPartition = bcdWindowsPartition.trim();
+        let windowsPartition: number | null = null;
+        if (rawPartition !== "") {
+          if (!/^\d+$/.test(rawPartition) || Number(rawPartition) < 1) {
+            setDialogError(t("error.invalidPartition"));
+            return;
+          }
+          windowsPartition = Number(rawPartition);
+        }
+        command = "repair_boot";
+        args = {
+          diskIndex: dialog.disk.index,
+          partition: windowsPartition,
+          windowsDir: bcdWindowsDir.trim() || null,
+          firmware: bcdFirmware === "auto" ? null : bcdFirmware,
+        };
+        break;
+      }
       case "restore": {
         if (restoreFile.trim() === "") {
           setDialogError(t("error.pickRestoreFile"));
@@ -935,56 +979,57 @@ function App() {
     setBusy(true);
     try {
       const result = await invoke<unknown>(command, args);
+      let successNotice: string | null = null;
       if (dialog.kind === "format-fs" && Array.isArray(result) && result.length > 0) {
-        setRecoveryNotice(t("notice.formatCompleted", { apps: result.join(", ") }));
+        successNotice = (t("notice.formatCompleted", { apps: result.join(", ") }));
       }
       if (dialog.kind === "convert" && result && typeof result === "object") {
         const conversion = result as ConversionResult;
-        setRecoveryNotice(
-          t("notice.converted", {
+        successNotice =           t("notice.converted", {
             target: diskLabel(dialog.disk, t),
             from: conversion.from.toUpperCase(),
             to: conversion.to.toUpperCase(),
             count: conversion.partitions,
-          }),
-        );
+          });
       }
       if (dialog.kind === "clone" && result && typeof result === "object") {
         const clone = result as ClonePartitionResult;
-        setRecoveryNotice(
-          t("notice.clonePartition", {
+        successNotice =           t("notice.clonePartition", {
             source: clone.sourcePartition,
             dest: clone.destPartition,
             size: formatSize(clone.bytesCopied),
             hash: clone.sha256.slice(0, 16),
-          }),
-        );
+          });
       }
       if (dialog.kind === "clone-disk" && result && typeof result === "object") {
         const clone = result as CloneDiskResult;
-        setRecoveryNotice(
-          t("notice.cloneDisk", {
+        successNotice =           t("notice.cloneDisk", {
             count: clone.partitionsCopied,
             size: formatSize(clone.bytesCopied),
             hash: clone.sha256.slice(0, 16),
-          }),
-        );
+          });
       }
       if (dialog.kind === "backup" && result && typeof result === "object") {
         const backup = result as BackupResult;
-        setRecoveryNotice(
-          t("notice.backupCreated", {
+        successNotice =           t("notice.backupCreated", {
             file: backupFile.trim(),
             size: formatSize(backup.info.payloadBytes),
             archive: formatSize(backup.archiveBytes),
             hash: backup.info.sha256.slice(0, 16),
-          }),
-        );
+          });
+      }
+      if (dialog.kind === "repair-boot" && result && typeof result === "object") {
+        const repair = result as BcdRepairResult;
+        successNotice =           t("notice.repairBoot", {
+            partition: repair.targetPartition,
+            targetOf: diskLabelOf(dialog.disk, t),
+            firmware: repair.firmware,
+            path: repair.bcdPath,
+          });
       }
       if (dialog.kind === "restore" && result && typeof result === "object") {
         const restore = result as RestoreResult;
-        setRecoveryNotice(
-          restore.kind === "disco"
+        successNotice =           restore.kind === "disco"
             ? t("notice.restoreDisk", {
                 size: formatSize(restore.bytesWritten),
                 hash: restore.sha256.slice(0, 16),
@@ -994,11 +1039,13 @@ function App() {
                 isNew: restore.newPartition ? t("notice.newPartitionSuffix") : "",
                 size: formatSize(restore.bytesWritten),
                 hash: restore.sha256.slice(0, 16),
-              }),
-        );
+              });
       }
       setDialog(null);
       await refresh();
+      if (successNotice) {
+        setRecoveryNotice(successNotice);
+      }
     } catch (err) {
       setDialogError(String(err));
     } finally {
@@ -1012,6 +1059,7 @@ function App() {
     dialog?.kind === "convert" ||
     dialog?.kind === "clone" ||
     dialog?.kind === "clone-disk" ||
+    dialog?.kind === "repair-boot" ||
     dialog?.kind === "restore";
 
   const operations = dialog ? dialogTitle(dialog, t) : null;
@@ -1188,6 +1236,16 @@ function App() {
                   >
                     {t("disk.backupDisk")}
                   </button>
+                  {!disk.imagePath && (
+                    <button
+                      type="button"
+                      className="small"
+                      onClick={() => openDialog({ kind: "repair-boot", disk })}
+                      disabled={busy || hasQueue || applyingPlan}
+                    >
+                      {t("disk.repairBoot")}
+                    </button>
+                  )}
                 </div>
               </div>
             </header>
@@ -1708,6 +1766,59 @@ function App() {
                     {t("backup.compress")}
                   </label>
                   <p className="hint">{t("backup.hint")}</p>
+                </>
+              )}
+
+              {dialog.kind === "repair-boot" && (
+                <>
+                  <div className="warning-box">
+                    {t("repairBoot.warning", { targetOf: diskLabelOf(dialog.disk, t) })}
+                  </div>
+                  <div className="field">
+                    <label htmlFor="repair-boot-partition">
+                      {t("field.windowsPartitionOptional")}
+                    </label>
+                    <input
+                      id="repair-boot-partition"
+                      type="text"
+                      value={bcdWindowsPartition}
+                      onChange={(event) => setBcdWindowsPartition(event.currentTarget.value)}
+                      disabled={busy}
+                      placeholder={t("placeholder.newPartition")}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="repair-boot-windows-dir">
+                      {t("field.windowsDirOptional")}
+                    </label>
+                    <input
+                      id="repair-boot-windows-dir"
+                      type="text"
+                      value={bcdWindowsDir}
+                      onChange={(event) => setBcdWindowsDir(event.currentTarget.value)}
+                      disabled={busy}
+                      placeholder={t("placeholder.autoWindowsDir")}
+                    />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="repair-boot-firmware">{t("field.firmware")}</label>
+                    <select
+                      id="repair-boot-firmware"
+                      value={bcdFirmware}
+                      onChange={(event) =>
+                        setBcdFirmware(
+                          event.currentTarget.value as "auto" | "uefi" | "bios" | "all",
+                        )
+                      }
+                      disabled={busy}
+                    >
+                      <option value="auto">{t("firmware.auto")}</option>
+                      <option value="uefi">UEFI</option>
+                      <option value="bios">BIOS</option>
+                      <option value="all">{t("firmware.all")}</option>
+                    </select>
+                  </div>
+                  <p className="hint">{t("repairBoot.hint")}</p>
                 </>
               )}
 

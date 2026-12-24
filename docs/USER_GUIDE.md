@@ -54,6 +54,7 @@ La ventana principal muestra los discos físicos y las imágenes abiertas como u
 - **Diagnóstico...**: exporta un informe JSON de soporte (versión, entorno, discos, cola offline, BitLocker, journals, herramientas y logs recientes).
 - **Actualizar**: refresca discos y recupera journals pendientes, mostrando un aviso si hubo recuperaciones.
 - **Cola de operaciones**: las acciones de tabla (crear, eliminar, redimensionar, mover, editar, convertir) se pueden encolar por disco, reordenar/quitar y aplicar en conjunto con **Aplicar todo**. La barra de progreso se actualiza por chunks y **Cancelar plan** detiene la operación de forma segura entre chunks, restaurando los datos sobrescritos cuando corresponde.
+- **Reparar BCD...** (discos físicos): repara el BCD/arranque del disco con `bcdboot`; permite indicar partición de Windows, directorio de Windows y firmware (Automático/UEFI/BIOS/Todos) de forma opcional. Requiere permisos de administrador y confirmación.
 - **Diálogos**: los campos de tamaño aceptan unidades (MiB/GiB), alineación, tipo GPT/MBR, nombre, atributos, visibilidad, letra, etiqueta y opciones de formateo (rápido/completo, desmontaje forzado, cierre de handles). Las operaciones destructivas siempre muestran un diálogo de confirmación.
 - Las acciones de volumen montado (formateo de sistema de archivos, etiqueta, letra) están orientadas a discos físicos; en imágenes se habilita la operación de tabla correspondiente.
 - La versión aparece junto al subtítulo de la ventana.
@@ -190,7 +191,7 @@ Probá primero:
 partwin repair-boot --disk 3 --firmware uefi --yes
 ```
 
-Si el firmware es BIOS/MBR usá `--firmware bios`. `repair-boot` usa `bcdboot` y reintenta con `/offline` en imágenes antiguas cuando falta `Boot\EFI_EX\bootmgfw_EX.efi`. Si el BCD no se puede reparar online, arrancá desde WinPE o medios de recuperación de Windows.
+Si el firmware es BIOS/MBR usá `--firmware bios`. `repair-boot` usa `bcdboot` y reintenta con `/offline` en imágenes antiguas cuando falta `Boot\EFI_EX\bootmgfw_EX.efi`. También está disponible en la app de escritorio con el botón **Reparar BCD...** de cada disco físico y en la interfaz de WinPE. Si el BCD no se puede reparar online, arrancá desde WinPE o medios de recuperación de Windows.
 
 ### Diagnóstico de soporte
 
@@ -215,7 +216,7 @@ El informe incluye versión, arquitectura, elevación, discos/particiones, cola 
 | VSS en caliente | Sí | Particiones y disco completo por volumen; snapshots por volumen no atómicos entre sí |
 | BitLocker | Gestión y suspensión del volumen del sistema | `status`, `suspend`, `resume`, `unlock`, `lock`; no soporta resize/formateo del FS BitLocker |
 | Agente offline / WinPE | Sí | Cola offline, agente y GUI WinPE nativa autoarrancable; requiere ADK + WinPE add-on para construir la ISO; probado en Hyper-V BIOS/UEFI |
-| BCD / arranque | Reparación con `bcdboot` | Detecta ESP/activa, firmware UEFI/BIOS/ALL; validado en VMs |
+| BCD / arranque | Reparación con `bcdboot` | Detecta ESP/activa, firmware UEFI/BIOS/ALL; validado en VMs; disponible en CLI, app de escritorio (**Reparar BCD...**) y GUI WinPE |
 | Volúmenes dinámicos, Storage Spaces | No soportado | No objetivo por ahora |
 | Recuperación de particiones borradas / borrado seguro | No soportado | No objetivo por ahora |
 
