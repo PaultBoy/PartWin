@@ -613,6 +613,16 @@ fn execute_operation(
     }
 }
 
+/// Executes a single offline operation directly (used by the WinPE UI for
+/// immediate actions that are not part of a transactional partition plan).
+pub fn execute_offline_operation(
+    operation: &OfflineOperation,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &dyn Fn() -> bool,
+) -> Result<String> {
+    execute_operation(operation, progress, cancel)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OfflineState {

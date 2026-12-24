@@ -2,9 +2,8 @@ use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use partwin_core::offline::{
-    OfflineProgress, OfflineQueue, OfflineRunReport, OfflineState, find_agent_queue_path,
-};
+use partwin_core::offline::{OfflineProgress, OfflineQueue, OfflineState, find_agent_queue_path};
+use partwin_core::plan::CancelToken;
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, IntersectClipRect, InvalidateRect, RestoreDC,
@@ -23,8 +22,9 @@ pub const TIMER_WORKER: usize = 1;
 
 pub struct WorkerState {
     pub done: bool,
-    pub outcome: Option<Result<OfflineRunReport, String>>,
-    pub queue_after: Option<OfflineQueue>,
+    pub outcome: Option<Result<String, String>>,
+    pub completed_ids: Vec<u64>,
+    pub direct: bool,
     pub log: Vec<String>,
 }
 
@@ -169,6 +169,7 @@ pub struct AppState {
     pub notice: Option<String>,
     pub hover: Option<Action>,
     pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub cancel_token: Option<CancelToken>,
     pub progress: Option<OfflineProgress>,
 }
 
@@ -197,6 +198,7 @@ impl AppState {
             notice: None,
             hover: None,
             cancel_flag: None,
+            cancel_token: None,
             progress: None,
         }
     }

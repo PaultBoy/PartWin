@@ -15,10 +15,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use partwin_core::offline::{
-    OfflineOperation, OfflineProgress, OfflineQueue, OfflineRunOptions, OfflineState,
-    run_offline_queue_with_cancel,
+    OfflineOperation, OfflineProgress, OfflineState, execute_offline_operation,
 };
 use partwin_core::partition::gpt;
+use partwin_core::plan::{CancelToken, PlanOperation, PlanProgress};
 use partwin_core::{BackupKind, CreatePartitionOptions, PartitionMetadataUpdate, inspect_backup};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, UpdateWindow};
@@ -141,6 +141,49 @@ fn require_disk_ref(
     let title = s.error_title.to_string();
     error_box(hwnd, &message, &title);
     None
+}
+
+struct PlanGroup {
+    disk_index: u32,
+    operations: Vec<PlanOperation>,
+    ids: Vec<u64>,
+}
+
+fn offline_to_plan(operation: &OfflineOperation) -> Option<PlanOperation> {
+    match operation {
+        OfflineOperation::CreatePartition { options, .. } => {
+            Some(PlanOperation::Create(options.clone()))
+        }
+        OfflineOperation::DeletePartition { partition, .. } => Some(PlanOperation::Delete {
+            partition_number: *partition,
+        }),
+        OfflineOperation::MovePartition {
+            partition,
+            delta_bytes,
+            ..
+        } => Some(PlanOperation::Move {
+            partition_number: *partition,
+            delta_bytes: *delta_bytes,
+        }),
+        OfflineOperation::EditPartition {
+            partition, update, ..
+        } => Some(PlanOperation::Edit {
+            partition_number: *partition,
+            update: update.clone(),
+        }),
+        _ => None,
+    }
+}
+
+fn write_progress(path: &Path, completed_bytes: u64, total_bytes: u64) {
+    let progress = OfflineProgress {
+        operation_id: 0,
+        completed_bytes,
+        total_bytes,
+    };
+    if let Ok(bytes) = serde_json::to_vec(&progress) {
+        let _ = std::fs::write(path, bytes);
+    }
 }
 
 impl AppState {
@@ -687,14 +730,11 @@ impl AppState {
         if !confirm(self.hwnd, &confirm_text, &title, true) {
             return;
         }
-        self.enqueue_operation(
-            OfflineOperation::Restore {
-                file,
-                dest_disk: reference,
-                dest_partition,
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::Restore {
+            file,
+            dest_disk: reference,
+            dest_partition,
+        });
     }
 
     fn action_remove_queue(&mut self, id: u64) {
@@ -710,8 +750,16 @@ impl AppState {
     }
 
     fn action_cancel_apply(&mut self) {
+        let mut requested = false;
+        if let Some(token) = &self.cancel_token {
+            token.cancel();
+            requested = true;
+        }
         if let Some(flag) = &self.cancel_flag {
             flag.store(true, Ordering::SeqCst);
+            requested = true;
+        }
+        if requested {
             self.status = self.s().status_cancelling.to_string();
             self.invalidate();
         }
@@ -912,15 +960,12 @@ impl AppState {
         let Some(new_size_bytes) = ops::parse_mib(&values[0]) else {
             return;
         };
-        self.enqueue_operation(
-            OfflineOperation::ResizePartition {
-                disk: reference,
-                partition: partition.number,
-                new_size_bytes,
-                table_only: false,
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::ResizePartition {
+            disk: reference,
+            partition: partition.number,
+            new_size_bytes,
+            table_only: false,
+        });
     }
 
     fn action_format(&mut self) {
@@ -993,18 +1038,15 @@ impl AppState {
         if !confirm(self.hwnd, &confirm_text, &title, true) {
             return;
         }
-        self.enqueue_operation(
-            OfflineOperation::FormatPartition {
-                disk: reference,
-                partition: partition.number,
-                filesystem: values[0].clone(),
-                label: values[1].trim().to_string(),
-                quick: bool_value(&values[2]),
-                force_dismount: bool_value(&values[3]),
-                close_handles: bool_value(&values[4]),
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::FormatPartition {
+            disk: reference,
+            partition: partition.number,
+            filesystem: values[0].clone(),
+            label: values[1].trim().to_string(),
+            quick: bool_value(&values[2]),
+            force_dismount: bool_value(&values[3]),
+            close_handles: bool_value(&values[4]),
+        });
     }
 
     fn action_label(&mut self) {
@@ -1033,14 +1075,11 @@ impl AppState {
         let Some(values) = self.open_dialog(spec) else {
             return;
         };
-        self.enqueue_operation(
-            OfflineOperation::SetLabel {
-                disk: reference,
-                partition: partition.number,
-                label: values[0].trim().to_string(),
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::SetLabel {
+            disk: reference,
+            partition: partition.number,
+            label: values[0].trim().to_string(),
+        });
     }
 
     fn action_letter(&mut self) {
@@ -1079,14 +1118,11 @@ impl AppState {
         let Ok(letter) = ops::parse_letter(&values[0]) else {
             return;
         };
-        self.enqueue_operation(
-            OfflineOperation::SetLetter {
-                disk: reference,
-                partition: partition.number,
-                letter,
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::SetLetter {
+            disk: reference,
+            partition: partition.number,
+            letter,
+        });
     }
 
     fn action_delete(&mut self) {
@@ -1146,13 +1182,10 @@ impl AppState {
             Scheme::Gpt => "gpt",
             _ => "mbr",
         };
-        self.enqueue_operation(
-            OfflineOperation::ConvertScheme {
-                disk: reference,
-                scheme: scheme.to_string(),
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::ConvertScheme {
+            disk: reference,
+            scheme: scheme.to_string(),
+        });
     }
 
     fn action_format_disk(&mut self, disk_index: u32, scheme: Scheme) {
@@ -1184,13 +1217,10 @@ impl AppState {
         if !confirm(self.hwnd, &confirm_text, &title, true) {
             return;
         }
-        self.enqueue_operation(
-            OfflineOperation::FormatDisk {
-                disk: reference,
-                scheme: scheme_text.to_string(),
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::FormatDisk {
+            disk: reference,
+            scheme: scheme_text.to_string(),
+        });
     }
 
     fn action_repair_boot(&mut self, disk_index: u32) {
@@ -1307,15 +1337,12 @@ impl AppState {
         if !confirm(self.hwnd, &confirm_text, &title, true) {
             return;
         }
-        self.enqueue_operation(
-            OfflineOperation::RepairBoot {
-                disk: reference,
-                windows_partition,
-                windows_dir,
-                firmware,
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::RepairBoot {
+            disk: reference,
+            windows_partition,
+            windows_dir,
+            firmware,
+        });
     }
 
     fn action_clone_disk(&mut self, disk_index: u32) {
@@ -1404,15 +1431,12 @@ impl AppState {
         if !confirm(self.hwnd, &confirm_text, &title, true) {
             return;
         }
-        self.enqueue_operation(
-            OfflineOperation::CloneDisk {
-                source_disk: reference,
-                dest_disk: dest_reference,
-                new_ids: !preserve,
-                force_new_ids: force,
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::CloneDisk {
+            source_disk: reference,
+            dest_disk: dest_reference,
+            new_ids: !preserve,
+            force_new_ids: force,
+        });
     }
 
     fn action_backup(&mut self, disk_index: u32, partition: Option<PartitionView>) {
@@ -1467,15 +1491,12 @@ impl AppState {
         };
         let file = values[0].trim().to_string();
         let compress = bool_value(&values[1]);
-        self.enqueue_operation(
-            OfflineOperation::Backup {
-                source_disk: reference,
-                partition: partition.map(|part| part.number),
-                file,
-                compress,
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::Backup {
+            source_disk: reference,
+            partition: partition.map(|part| part.number),
+            file,
+            compress,
+        });
     }
 
     fn action_move(&mut self) {
@@ -1650,16 +1671,13 @@ impl AppState {
         if !confirm(self.hwnd, &confirm_text, &title, true) {
             return;
         }
-        self.enqueue_operation(
-            OfflineOperation::ClonePartition {
-                source_disk: source_reference,
-                source_partition: partition.number,
-                dest_disk: dest_reference,
-                dest_partition,
-                name,
-            },
-            false,
-        );
+        self.start_operation(OfflineOperation::ClonePartition {
+            source_disk: source_reference,
+            source_partition: partition.number,
+            dest_disk: dest_reference,
+            dest_partition,
+            name,
+        });
     }
 
     fn action_edit(&mut self) {
@@ -1807,22 +1825,44 @@ impl AppState {
         );
     }
 
-    fn action_apply(&mut self) {
-        let pending = self.queue.pending_count();
-        if pending == 0 {
-            return;
+    fn build_plan_groups(&self) -> Result<Vec<PlanGroup>, String> {
+        let mut groups: Vec<PlanGroup> = Vec::new();
+        for entry in &self.queue.operations {
+            if !matches!(entry.state, OfflineState::Pending | OfflineState::Running) {
+                continue;
+            }
+            let Some(operation) = offline_to_plan(&entry.operation) else {
+                return Err(self.s().queue_not_transactional.to_string());
+            };
+            let Some(reference) = ops::operation_disk(&entry.operation) else {
+                return Err(self.s().queue_disk_missing.to_string());
+            };
+            let Some(disk) = self
+                .disks
+                .iter()
+                .find(|disk| disk.reference.as_ref() == Some(reference))
+            else {
+                return Err(self.s().queue_disk_missing.to_string());
+            };
+            if let Some(group) = groups
+                .iter_mut()
+                .find(|group| group.disk_index == disk.index)
+            {
+                group.operations.push(operation);
+                group.ids.push(entry.id);
+            } else {
+                groups.push(PlanGroup {
+                    disk_index: disk.index,
+                    operations: vec![operation],
+                    ids: vec![entry.id],
+                });
+            }
         }
-        let s = self.s();
-        let confirm_text = sfmt(s.confirm_apply, &[pending.to_string()]);
-        let title = s.confirm_title.to_string();
-        if !confirm(self.hwnd, &confirm_text, &title, true) {
-            return;
-        }
-        if let Err(err) = self.persist_queue() {
-            let message = sfmt(self.s().status_queue_error, &[err]);
-            self.error = Some(message);
-            self.notice = None;
-            self.invalidate();
+        Ok(groups)
+    }
+
+    fn start_operation(&mut self, operation: OfflineOperation) {
+        if self.busy {
             return;
         }
         let path = self.queue_path.clone();
@@ -1833,37 +1873,155 @@ impl AppState {
         let shared = Arc::new(Mutex::new(WorkerState {
             done: false,
             outcome: None,
-            queue_after: None,
+            completed_ids: Vec::new(),
+            direct: true,
             log: Vec::new(),
         }));
         let worker_shared = shared.clone();
         let log_path = path.with_file_name("gui.log");
+        let label = ops::operation_label(&operation, self.lang);
         std::thread::spawn(move || {
-            let options = OfflineRunOptions {
-                queue_path: path.clone(),
-                progress_path: Some(progress_path),
-                retry_failed: false,
-                dry_run: false,
-            };
-            let mut log = |message: &str| {
-                if let Ok(mut state) = worker_shared.lock() {
-                    state.log.push(message.to_string());
+            let mut last_write = std::time::Instant::now();
+            let mut last_done = 0u64;
+            let mut progress = |done: u64, total: u64| {
+                let now = std::time::Instant::now();
+                if done == total
+                    || done.saturating_sub(last_done) >= 64 * 1024 * 1024
+                    || now.duration_since(last_write) >= std::time::Duration::from_millis(250)
+                {
+                    write_progress(&progress_path, done, total);
+                    last_done = done;
+                    last_write = now;
                 }
-                append_log(&log_path, message);
             };
-            let outcome = run_offline_queue_with_cancel(&options, &mut log, &|| {
+            let outcome = execute_offline_operation(&operation, &mut progress, &|| {
                 worker_cancel.load(Ordering::SeqCst)
             })
             .map_err(|err| err.to_string());
-            let queue_after = OfflineQueue::load(&path).ok();
+            let log_line = match &outcome {
+                Ok(summary) => format!("{label}: {summary}"),
+                Err(err) => format!("{label}: {err}"),
+            };
+            append_log(&log_path, &log_line);
             if let Ok(mut state) = worker_shared.lock() {
                 state.done = true;
                 state.outcome = Some(outcome);
-                state.queue_after = queue_after;
             }
         });
         self.worker = Some(shared);
         self.cancel_flag = Some(cancel_flag);
+        self.cancel_token = None;
+        self.progress = None;
+        self.busy = true;
+        self.status = self.s().running_operation.to_string();
+        self.error = None;
+        self.notice = None;
+        self.hover = None;
+        self.relayout();
+        self.invalidate();
+        unsafe {
+            SetTimer(self.hwnd, TIMER_WORKER, 100, None);
+        }
+    }
+
+    fn action_apply(&mut self) {
+        let pending = self.queue.pending_count();
+        if pending == 0 {
+            return;
+        }
+        let groups = match self.build_plan_groups() {
+            Ok(groups) if !groups.is_empty() => groups,
+            Ok(_) => return,
+            Err(message) => {
+                self.error = Some(message);
+                self.notice = None;
+                self.status.clear();
+                self.invalidate();
+                return;
+            }
+        };
+        let s = self.s();
+        let confirm_text = sfmt(s.confirm_apply, &[pending.to_string()]);
+        let title = s.confirm_title.to_string();
+        if !confirm(self.hwnd, &confirm_text, &title, true) {
+            return;
+        }
+        let path = self.queue_path.clone();
+        let progress_path = path.with_file_name("progress.json");
+        let _ = std::fs::remove_file(&progress_path);
+        let cancel_token = CancelToken::new();
+        let worker_token = cancel_token.clone();
+        let shared = Arc::new(Mutex::new(WorkerState {
+            done: false,
+            outcome: None,
+            completed_ids: Vec::new(),
+            direct: false,
+            log: Vec::new(),
+        }));
+        let worker_shared = shared.clone();
+        let log_path = path.with_file_name("gui.log");
+        let total_ops: usize = groups.iter().map(|group| group.operations.len()).sum();
+        std::thread::spawn(move || {
+            let mut completed_ids = Vec::new();
+            let mut completed_ops = 0usize;
+            let mut outcome: Result<String, String> = Ok(String::new());
+            let mut last_write = std::time::Instant::now();
+            for group in groups {
+                let base_index = completed_ops;
+                let mut progress = |event: PlanProgress| {
+                    let (done, total) = if event.total_bytes > 0 {
+                        (event.completed_bytes, event.total_bytes)
+                    } else {
+                        let done = (base_index
+                            + event.operation_index
+                            + usize::from(event.phase == "done"))
+                            as u64;
+                        (done.min(total_ops as u64), total_ops.max(1) as u64)
+                    };
+                    let now = std::time::Instant::now();
+                    if done == total
+                        || now.duration_since(last_write) >= std::time::Duration::from_millis(100)
+                    {
+                        write_progress(&progress_path, done, total);
+                        last_write = now;
+                    }
+                };
+                match partwin_core::service::apply_physical_plan(
+                    group.disk_index,
+                    &group.operations,
+                    &mut progress,
+                    &worker_token,
+                ) {
+                    Ok(()) => {
+                        append_log(
+                            &log_path,
+                            &format!(
+                                "plan aplicado en disco {} ({} operaciones)",
+                                group.disk_index,
+                                group.operations.len()
+                            ),
+                        );
+                        completed_ops += group.operations.len();
+                        completed_ids.extend(group.ids);
+                    }
+                    Err(err) => {
+                        outcome = Err(err.to_string());
+                        break;
+                    }
+                }
+            }
+            if outcome.is_ok() {
+                outcome = Ok(format!("{completed_ops} operaciones aplicadas"));
+            }
+            if let Ok(mut state) = worker_shared.lock() {
+                state.done = true;
+                state.completed_ids = completed_ids;
+                state.outcome = Some(outcome);
+            }
+        });
+        self.worker = Some(shared);
+        self.cancel_token = Some(cancel_token);
+        self.cancel_flag = None;
         self.progress = None;
         self.busy = true;
         self.status = self.s().applying.to_string();
@@ -1881,7 +2039,7 @@ impl AppState {
         let Some(shared) = self.worker.clone() else {
             return;
         };
-        let (done, last_log, outcome, queue_after) = {
+        let (done, last_log, outcome, completed_ids, direct) = {
             let Ok(mut state) = shared.lock() else {
                 return;
             };
@@ -1890,10 +2048,17 @@ impl AppState {
                     true,
                     state.log.last().cloned(),
                     state.outcome.take(),
-                    state.queue_after.take(),
+                    std::mem::take(&mut state.completed_ids),
+                    state.direct,
                 )
             } else {
-                (false, state.log.last().cloned(), None, None)
+                (
+                    false,
+                    state.log.last().cloned(),
+                    None,
+                    Vec::new(),
+                    state.direct,
+                )
             }
         };
         if !done {
@@ -1916,87 +2081,52 @@ impl AppState {
         let cancel_requested = self
             .cancel_flag
             .take()
-            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+            .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            || self
+                .cancel_token
+                .take()
+                .is_some_and(|token| token.is_cancelled());
         self.progress = None;
         self.busy = false;
         self.worker = None;
+        let applied_count = completed_ids.len();
+        if !completed_ids.is_empty() {
+            self.queue
+                .operations
+                .retain(|entry| !completed_ids.contains(&entry.id));
+            if let Err(err) = self.persist_queue() {
+                let message = sfmt(self.s().status_queue_error, &[err]);
+                self.error = Some(message);
+            }
+        }
         let s = self.s();
         match outcome {
-            Some(Ok(report)) => {
-                if report.failed > 0 || report.pending > 0 {
-                    if let Some(queue) = queue_after {
-                        self.queue = queue;
-                    }
-                    if cancel_requested {
-                        if let Some(id) =
-                            self.queue
-                                .operations
-                                .iter()
-                                .find(|entry| {
-                                    entry.state == OfflineState::Failed
-                                        && entry.error.as_deref().is_some_and(|err| {
-                                            err.to_lowercase().contains("cancelad")
-                                        })
-                                })
-                                .map(|entry| entry.id)
-                        {
-                            let _ = self.queue.reset(Some(id));
-                            let _ = self.persist_queue();
-                        }
-                        self.notice = Some(s.status_cancelled.to_string());
-                        self.error = None;
-                        self.status.clear();
-                    } else {
-                        let detail = self
-                            .queue
-                            .operations
-                            .iter()
-                            .find(|entry| entry.state == OfflineState::Failed)
-                            .and_then(|entry| entry.error.clone())
-                            .or_else(|| {
-                                self.queue
-                                    .operations
-                                    .iter()
-                                    .find(|entry| entry.state == OfflineState::Failed)
-                                    .and_then(|entry| entry.result.clone())
-                            })
-                            .or(last_log)
-                            .unwrap_or_else(|| "error".to_string());
-                        let message = sfmt(s.status_apply_failed, &[detail]);
-                        self.error = Some(message);
-                        self.notice = None;
-                        self.status.clear();
-                    }
+            Some(Ok(_message)) => {
+                self.error = None;
+                if direct {
+                    self.notice = Some(s.operation_done.to_string());
                 } else {
-                    self.queue.operations.clear();
-                    self.queue.next_id = 1;
-                    if let Err(err) = self.persist_queue() {
-                        let message = sfmt(s.status_queue_error, &[err]);
-                        self.error = Some(message);
-                        self.notice = None;
+                    let template = if applied_count == 1 {
+                        s.status_applied_one
                     } else {
-                        self.error = None;
-                        let count = report.succeeded;
-                        let template = if count == 1 {
-                            s.status_applied_one
-                        } else {
-                            s.status_applied_many
-                        };
-                        self.notice = Some(sfmt(template, &[count.to_string()]));
-                    }
-                    self.status.clear();
+                        s.status_applied_many
+                    };
+                    self.notice = Some(sfmt(template, &[applied_count.to_string()]));
                 }
+                self.status.clear();
                 self.refresh_disks(false);
             }
             Some(Err(err)) => {
-                if let Some(queue) = queue_after {
-                    self.queue = queue;
-                }
                 if cancel_requested {
                     self.notice = Some(s.status_cancelled.to_string());
                     self.error = None;
                 } else {
-                    let message = sfmt(s.status_apply_failed, &[err]);
+                    let template = if direct {
+                        s.status_operation_failed
+                    } else {
+                        s.status_apply_failed
+                    };
+                    let message = sfmt(template, &[err]);
                     self.error = Some(message);
                     self.notice = None;
                 }
@@ -2175,5 +2305,67 @@ fn main() {
             DispatchMessageW(&msg);
         }
         drop(Box::from_raw(state));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use partwin_core::offline::OfflineDiskRef;
+
+    fn disk_ref() -> OfflineDiskRef {
+        OfflineDiskRef::Unknown {
+            index: 0,
+            size_bytes: 1024,
+        }
+    }
+
+    #[test]
+    fn offline_plan_conversion_matches_desktop_plan_ops() {
+        let create = OfflineOperation::CreatePartition {
+            disk: disk_ref(),
+            options: CreatePartitionOptions::new(4096),
+        };
+        assert!(matches!(
+            offline_to_plan(&create),
+            Some(PlanOperation::Create(_))
+        ));
+        let delete = OfflineOperation::DeletePartition {
+            disk: disk_ref(),
+            partition: 2,
+        };
+        assert!(matches!(
+            offline_to_plan(&delete),
+            Some(PlanOperation::Delete {
+                partition_number: 2
+            })
+        ));
+        let edit = OfflineOperation::EditPartition {
+            disk: disk_ref(),
+            partition: 1,
+            update: PartitionMetadataUpdate::default(),
+        };
+        assert!(matches!(
+            offline_to_plan(&edit),
+            Some(PlanOperation::Edit { .. })
+        ));
+        let move_op = OfflineOperation::MovePartition {
+            disk: disk_ref(),
+            partition: 1,
+            delta_bytes: 1024,
+        };
+        assert!(matches!(
+            offline_to_plan(&move_op),
+            Some(PlanOperation::Move {
+                delta_bytes: 1024,
+                ..
+            })
+        ));
+        let format = OfflineOperation::SetLabel {
+            disk: disk_ref(),
+            partition: 1,
+            label: "X".to_string(),
+        };
+        assert!(offline_to_plan(&format).is_none());
     }
 }
