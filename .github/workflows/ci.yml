@@ -37,3 +37,7 @@ jobs:
       - name: Desktop frontend build
         working-directory: apps/desktop
         run: npm run build
+
+      - name: Diagnose smoke
+        run: cargo run --quiet -p partwin-cli -- diagnose --json --queue "$env:TEMP\partwin-ci-missing-queue.json" | Out-Null
+        shell: pwsh

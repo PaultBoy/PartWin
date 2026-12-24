@@ -3,6 +3,7 @@ pub mod bcd;
 pub mod bitlocker;
 pub mod block;
 pub mod clone;
+pub mod diagnostics;
 pub mod disk;
 pub mod engine;
 pub mod error;

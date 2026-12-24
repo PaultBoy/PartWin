@@ -295,7 +295,8 @@ pub fn unlock_volume(volume: &str, recovery_password: &str) -> Result<()> {
         volume.clone(),
         "-RecoveryPassword".to_string(),
         secret.to_string(),
-    ])?;
+    ])
+    .map_err(|err| Error::Operation(err.to_string().replace(secret, "<oculto>")))?;
     let updated = query_volume(&volume)?;
     if updated.supported && updated.exists && updated.is_locked() {
         return Err(Error::Operation(format!(

@@ -1,5 +1,8 @@
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use clap::{Args, Parser, Subcommand};
 use serde_json::{Value, json};
@@ -21,6 +24,9 @@ use partwin_core::{
 #[derive(Parser)]
 #[command(name = "partwin", version, about = "PartWin - gestor de particiones para Windows")]
 struct Cli {
+    /// Escribe un log de ejecución (inicio, resultado y errores) en PATH
+    #[arg(long, global = true, value_name = "PATH")]
+    log_file: Option<PathBuf>,
     #[command(subcommand)]
     command: Command,
 }
@@ -68,6 +74,24 @@ enum Command {
     BitLocker(BitLockerArgs),
     /// Programa el próximo arranque en WinPE (entrada BCD WIM) o quita la entrada
     BootWinpe(BootWinpeArgs),
+    /// Genera un informe de diagnóstico de soporte (sin modificar discos)
+    Diagnose(DiagnoseArgs),
+}
+
+#[derive(Args)]
+struct DiagnoseArgs {
+    /// Escribe el informe JSON en PATH en lugar de mostrar el resumen
+    #[arg(long, value_name = "PATH")]
+    output: Option<PathBuf>,
+    /// Incluye el final de los logs conocidos en el informe
+    #[arg(long)]
+    include_logs: bool,
+    /// Imprime el informe JSON por stdout
+    #[arg(long)]
+    json: bool,
+    /// Ruta de la cola offline a inspeccionar (por defecto ProgramData\PartWin\offline\queue.json)
+    #[arg(long, value_name = "PATH")]
+    queue: Option<PathBuf>,
 }
 
 #[derive(Args)]
@@ -791,12 +815,63 @@ fn main() -> ExitCode {
         };
     }
     let cli = Cli::parse();
+    let log_file = cli.log_file.clone();
+    if let Some(path) = &log_file {
+        append_cli_log(
+            path,
+            &format!("start args=\"{}\"", redacted_cli_args()),
+        );
+    }
     match run(cli) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => {
+            if let Some(path) = &log_file {
+                append_cli_log(path, "ok");
+            }
+            ExitCode::SUCCESS
+        }
         Err(err) => {
+            if let Some(path) = &log_file {
+                append_cli_log(path, &format!("error: {err}"));
+            }
             eprintln!("Error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn redacted_cli_args() -> String {
+    let mut output = Vec::new();
+    let mut redact_next = false;
+    for arg in std::env::args().skip(1) {
+        if redact_next {
+            output.push("<oculto>".to_string());
+            redact_next = false;
+            continue;
+        }
+        if arg == "--recovery-password" {
+            output.push(arg);
+            redact_next = true;
+        } else if arg.starts_with("--recovery-password=") {
+            output.push("--recovery-password=<oculto>".to_string());
+        } else {
+            output.push(arg);
+        }
+    }
+    output.join(" ")
+}
+
+fn append_cli_log(path: &Path, message: &str) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_secs())
+        .unwrap_or(0);
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[{unix}] {message}");
     }
 }
 
@@ -822,7 +897,141 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::RepairBoot(args) => repair_boot_command(args),
         Command::BitLocker(args) => bitlocker_command(args),
         Command::BootWinpe(args) => boot_winpe_command(args),
+        Command::Diagnose(args) => diagnose_command(args),
     }
+}
+
+fn diagnose_command(args: DiagnoseArgs) -> Result<(), String> {
+    let report =
+        partwin_core::diagnostics::build_diagnostics_report(args.queue.as_deref(), args.include_logs);
+    if let Some(path) = &args.output {
+        partwin_core::diagnostics::write_diagnostics_report(&report, path)
+            .map_err(|err| err.to_string())?;
+        println!("Diagnóstico escrito en {}.", path.display());
+        return Ok(());
+    }
+    if args.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|err| err.to_string())?
+        );
+        return Ok(());
+    }
+    println!("Diagnóstico de PartWin:");
+    println!(
+        "  Versión: {} | {} {} | administrador: {}",
+        report.partwin_version,
+        report.os,
+        report.arch,
+        if report.elevated { "sí" } else { "no" }
+    );
+    println!(
+        "  Cola offline: {} ({})",
+        report.queue.path,
+        if report.queue.exists {
+            "presente"
+        } else {
+            "no existe"
+        }
+    );
+    if let Some(err) = &report.queue.error {
+        println!("    Error al leer la cola: {err}");
+    } else {
+        println!(
+            "    Operaciones: {} (pendientes {}, en ejecución {}, completadas {}, fallidas {})",
+            report.queue.total,
+            report.queue.pending,
+            report.queue.running,
+            report.queue.done,
+            report.queue.failed
+        );
+        for operation in &report.queue.operations {
+            println!(
+                "    #{} [{}] {} (intentos {}){}",
+                operation.id,
+                operation.state,
+                operation.label,
+                operation.attempts,
+                operation
+                    .error
+                    .as_ref()
+                    .map(|err| format!(" | error: {err}"))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    if let Some(err) = &report.suspended_bitlocker_error {
+        println!("  BitLocker suspendido: error al leer estado: {err}");
+    } else if report.suspended_bitlocker_volumes.is_empty() {
+        println!("  BitLocker suspendido: ninguno");
+    } else {
+        println!(
+            "  BitLocker suspendido: {}",
+            report.suspended_bitlocker_volumes.join(", ")
+        );
+    }
+    if let Some(err) = &report.pending_journal_error {
+        println!("  Journals pendientes: error al consultar: {err}");
+    } else if report.pending_journal_disks.is_empty() {
+        println!("  Journals pendientes: ninguno");
+    } else {
+        println!(
+            "  Journals pendientes en discos: {}",
+            report
+                .pending_journal_disks
+                .iter()
+                .map(u32::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if let Some(err) = &report.disks_error {
+        println!("  Discos: error al enumerar: {err}");
+    } else {
+        println!("  Discos detectados: {}", report.disks.len());
+        for disk in &report.disks {
+            println!(
+                "    Disco {} {}: {} ({} B/sector, {}), {} partición(es)",
+                disk.index,
+                disk.path,
+                format_size(disk.size_bytes),
+                disk.sector_size,
+                disk.scheme.to_uppercase(),
+                disk.partitions.len()
+            );
+        }
+    }
+    let bitlocker = &report.bitlocker_system_volume;
+    if let Some(err) = &bitlocker.error {
+        println!("  BitLocker C: error al consultar: {err}");
+    } else if !bitlocker.supported || !bitlocker.exists {
+        println!(
+            "  BitLocker C: soporte={} existe={}",
+            bitlocker.supported, bitlocker.exists
+        );
+    } else {
+        println!(
+            "  BitLocker C: {} | protección {} | {} | {:.0}%",
+            bitlocker.volume_status,
+            if bitlocker.protection { "activada" } else { "desactivada" },
+            if bitlocker.locked { "bloqueado" } else { "desbloqueado" },
+            bitlocker.encryption_percentage.unwrap_or(0.0)
+        );
+    }
+    println!(
+        "  Herramientas: manage-bde {}, bcdboot {}, powershell {} (SystemRoot {})",
+        if report.tools.manage_bde { "sí" } else { "no" },
+        if report.tools.bcdboot { "sí" } else { "no" },
+        if report.tools.powershell { "sí" } else { "no" },
+        report.tools.system_root
+    );
+    if args.include_logs {
+        println!(
+            "  Logs incluidos: {} archivo(s) (tail máx. 32 KiB por archivo)",
+            report.logs.len()
+        );
+    }
+    Ok(())
 }
 
 fn boot_winpe_command(args: BootWinpeArgs) -> Result<(), String> {

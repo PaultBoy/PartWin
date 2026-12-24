@@ -917,11 +917,62 @@ fn pick_backup_save_file() -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
+#[tauri::command]
+fn app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+#[tauri::command]
+fn export_diagnostics(path: String) -> Result<String, String> {
+    let queue_path = partwin_core::offline::default_offline_queue_path();
+    let report = partwin_core::diagnostics::build_diagnostics_report(Some(&queue_path), true);
+    partwin_core::diagnostics::write_diagnostics_report(&report, Path::new(&path))
+        .map_err(error_message)?;
+    Ok(path)
+}
+
+#[tauri::command]
+fn pick_diagnostics_save_file() -> Option<String> {
+    use windows_sys::Win32::UI::Controls::Dialogs::{
+        GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    };
+    let mut buffer = vec![0u16; 1024];
+    let default_name: Vec<u16> = "partwin-diagnostico.json"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    buffer[..default_name.len()].copy_from_slice(&default_name);
+    let filter: Vec<u16> =
+        "Diagnóstico PartWin (*.json)\0*.json\0Todos los archivos (*.*)\0*.*\0\0"
+            .encode_utf16()
+            .collect();
+    let extension: Vec<u16> = "json".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.lpstrDefExt = extension.as_ptr();
+    dialog.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST;
+    let ok = unsafe { GetSaveFileNameW(&mut dialog) };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
+            app_version,
+            export_diagnostics,
+            pick_diagnostics_save_file,
             list_disks,
             open_image,
             pick_image_file,

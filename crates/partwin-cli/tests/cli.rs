@@ -441,3 +441,47 @@ fn cli_edit_hide_show_and_label_validation() {
 
     cleanup(&path);
 }
+
+#[test]
+fn cli_diagnose_reports_json_and_writes_optional_log() {
+    let dir = std::env::temp_dir().join("partwin-tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let queue = dir.join(format!("cli-diagnose-queue-{}.json", std::process::id()));
+    let report = dir.join(format!("cli-diagnose-report-{}.json", std::process::id()));
+    let log = dir.join(format!("cli-diagnose-{}.log", std::process::id()));
+    let _ = std::fs::remove_file(&queue);
+    let _ = std::fs::remove_file(&report);
+    let _ = std::fs::remove_file(&log);
+    let queue_str = queue.to_str().unwrap();
+    let report_str = report.to_str().unwrap();
+    let log_str = log.to_str().unwrap();
+
+    let out = partwin(&["diagnose", "--json", "--queue", queue_str]);
+    assert!(out.status.success(), "diagnose failed: {}", stderr(&out));
+    let value: serde_json::Value =
+        serde_json::from_str(&stdout(&out)).expect("diagnose did not emit JSON");
+    assert_eq!(value["partwinVersion"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(value["queue"]["exists"], false);
+    assert!(value["tools"]["manageBde"].is_boolean());
+
+    let out = partwin(&[
+        "--log-file",
+        log_str,
+        "diagnose",
+        "--output",
+        report_str,
+        "--queue",
+        queue_str,
+        "--include-logs",
+    ]);
+    assert!(out.status.success(), "diagnose output failed: {}", stderr(&out));
+    let report_value: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&report).unwrap()).unwrap();
+    assert_eq!(report_value["partwinVersion"], env!("CARGO_PKG_VERSION"));
+    let log_text = std::fs::read_to_string(&log).unwrap();
+    assert!(log_text.contains("start args="), "log missing start: {log_text}");
+    assert!(log_text.contains("] ok"), "log missing ok: {log_text}");
+
+    let _ = std::fs::remove_file(&report);
+    let _ = std::fs::remove_file(&log);
+}

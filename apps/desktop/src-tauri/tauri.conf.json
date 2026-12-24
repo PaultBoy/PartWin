@@ -25,13 +25,35 @@
   },
   "bundle": {
     "active": true,
-    "targets": "all",
+    "targets": ["nsis", "msi"],
+    "publisher": "PaultBoy",
+    "homepage": "https://github.com/PaultBoy/PartWin",
+    "copyright": "Copyright © 2026 PaultBoy",
+    "license": "MIT",
+    "licenseFile": "../../../LICENSE",
+    "category": "Utility",
+    "shortDescription": "Gestor de particiones para Windows",
+    "longDescription": "PartWin es un gestor de particiones para Windows con soporte GPT/MBR, NTFS/FAT32/exFAT, redimensionado y movimiento crash-safe, conversión MBR/GPT, clonado, backup/restore, VSS en caliente, BitLocker y agente offline WinPE.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
       "icons/128x128@2x.png",
       "icons/icon.icns",
       "icons/icon.ico"
-    ]
+    ],
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com",
+      "allowDowngrades": false,
+      "nsis": {
+        "installMode": "perMachine",
+        "languages": ["Spanish", "English"],
+        "displayLanguageSelector": false,
+        "compression": "lzma"
+      },
+      "wix": {
+        "language": ["es-ES", "en-US"]
+      }
+    }
   }
 }

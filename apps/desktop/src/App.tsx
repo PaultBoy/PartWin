@@ -313,6 +313,8 @@ function App() {
   const [disks, setDisks] = useState<Disk[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [recoveryNotice, setRecoveryNotice] = useState<string | null>(null);
+  const [diagnosticNotice, setDiagnosticNotice] = useState<string | null>(null);
+  const [version, setVersion] = useState("");
   const [loading, setLoading] = useState(true);
   const [dialog, setDialog] = useState<DialogState | null>(null);
   const [dialogError, setDialogError] = useState<string | null>(null);
@@ -427,9 +429,32 @@ function App() {
     setQueue((current) => current.filter((item) => item.imagePath !== path));
   };
 
+  const exportDiagnostics = async () => {
+    if (busy || applyingPlan) {
+      return;
+    }
+    try {
+      const path = await invoke<string | null>("pick_diagnostics_save_file");
+      if (!path) {
+        return;
+      }
+      const written = await invoke<string>("export_diagnostics", { path });
+      setDiagnosticNotice(`Diagnóstico exportado en ${written}.`);
+      setError(null);
+    } catch (err) {
+      setError(String(err));
+    }
+  };
+
   useEffect(() => {
     void refresh();
   }, [refresh]);
+
+  useEffect(() => {
+    void invoke<string>("app_version")
+      .then(setVersion)
+      .catch(() => {});
+  }, []);
 
   useEffect(() => {
     let unlisten: (() => void) | undefined;
@@ -936,7 +961,10 @@ function App() {
       <header className="app-header">
         <div>
           <h1>PartWin</h1>
-          <p>Gestor de particiones para Windows</p>
+          <p>
+            Gestor de particiones para Windows
+            {version ? ` · v${version}` : ""}
+          </p>
         </div>
         <div className="button-group">
           <button
@@ -955,6 +983,13 @@ function App() {
           </button>
           <button
             type="button"
+            onClick={() => void exportDiagnostics()}
+            disabled={busy || applyingPlan}
+          >
+            Diagnóstico...
+          </button>
+          <button
+            type="button"
             onClick={() => void refresh()}
             disabled={loading || busy || applyingPlan}
           >
@@ -966,6 +1001,12 @@ function App() {
       {recoveryNotice && (
         <div className="notice" role="status">
           {recoveryNotice}
+        </div>
+      )}
+
+      {diagnosticNotice && (
+        <div className="notice" role="status">
+          {diagnosticNotice}
         </div>
       )}
 

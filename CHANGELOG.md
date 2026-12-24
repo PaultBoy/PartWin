@@ -1,0 +1,22 @@
+# Changelog
+
+Todos los cambios notables de PartWin se documentan en este archivo. El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
+
+## [0.1.0] - 2026-12-24
+
+Primera versión pública. Incluye:
+
+### Añadido
+
+- Núcleo Rust con lectura/escritura de discos físicos e imágenes, tablas GPT/MBR (incluidas particiones extendidas/lógicas MBR), journalizar de escritura y recuperación tras corte.
+- Operaciones de particiones: formatear tabla, crear/eliminar, redimensionar, mover con reubicación de datos, editar metadatos, etiqueta, letras de unidad, conversión MBR/GPT y formateo NTFS/FAT12/FAT16/FAT32/exFAT.
+- Soporte profundo de NTFS, FAT12/FAT16/FAT32 y exFAT: shrink/grow con reubicación de clusters y conversión automática entre tipos FAT.
+- Clonado de partición y de disco completo (con preservación o regeneración de identificadores), backup/restore `PWBACK02` comprimido o sin comprimir con verificación SHA-256 y planes reanudables.
+- Copias en caliente con VSS (`Win32_ShadowCopy`) para particiones y discos del sistema, con lectura sin búfer coherente y verificación de clones basada en los bytes copiados.
+- Agente offline (`partwin-agent`), cola persistente (`partwin offline`), scripts de compilación WinPE y programación del arranque WinPE (`partwin boot-winpe`), validado en VM BIOS y UEFI.
+- Reparación de BCD con `bcdboot` (`partwin repair-boot`) y gestión de BitLocker (`status`, `suspend`, `resume`, `unlock`, `lock`), incluida la suspensión real del volumen del sistema y auto-reactivación desde el agente.
+- CLI completa con `--dry-run`, `list --json`, recuperación de journals, diagnóstico exportable (`partwin diagnose`) y log opcional (`--log-file`).
+- Aplicación de escritorio Tauri 2 + React con cola de operaciones, cancelación, progreso, imágenes de disco, backup/restore y exportación de diagnóstico.
+- Empaquetado release: iconos propios, instaladores MSI y NSIS, artefactos portables, changelog y workflow de release.
+
+[0.1.0]: https://github.com/PaultBoy/PartWin/releases/tag/v0.1.0
