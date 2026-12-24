@@ -1,6 +1,6 @@
 # Guía de usuario de PartWin
 
-Versión 0.1.0. PartWin es un gestor de particiones para Windows escrito en Rust, con interfaz de escritorio (Tauri + React), interfaz gráfica nativa para WinPE (`partwin-winpe-ui`), CLI (`partwin`) y un agente offline para WinPE (`partwin-agent`).
+Versión 0.2.0. PartWin es un gestor de particiones para Windows escrito en Rust, con interfaz de escritorio (Tauri + React), interfaz gráfica nativa para WinPE (`partwin-winpe-ui`), CLI (`partwin`) y un agente offline para WinPE (`partwin-agent`).
 
 ## 1. Requisitos y advertencias de seguridad
 
@@ -20,18 +20,18 @@ Versión 0.1.0. PartWin es un gestor de particiones para Windows escrito en Rust
 
 ### Instaladores de escritorio
 
-Desde `release-artifacts/v0.1.0/`:
+Desde `release-artifacts/v0.2.0/`:
 
-- `PartWin_0.1.0_x64-setup.exe` (instalador NSIS unificado, español/inglés automático)
-- `PartWin_0.1.0_x64_WinPE.iso`: imagen WinPE autoarrancable con `partwin-winpe-ui.exe` (interfaz gráfica nativa), `partwin-agent.exe` y `partwin.exe`. Al arrancar ejecuta `wpeinit`: si no existe `ProgramData\PartWin\offline\queue.json` en ninguna unidad, inicia automáticamente la interfaz gráfica; si existe una cola offline, ejecuta el agente en modo desatendido, procesa la cola y reinicia. Se puede grabar en USB/ISO o usar como medio de arranque en una VM.
+- `PartWin_0.2.0_x64-setup.exe` (instalador NSIS unificado, español/inglés automático)
+- `PartWin_0.2.0_x64_WinPE.iso`: imagen WinPE autoarrancable con `partwin-winpe-ui.exe` (interfaz gráfica nativa), `partwin-agent.exe` y `partwin.exe`. Al arrancar ejecuta `wpeinit`: si no existe `ProgramData\PartWin\offline\queue.json` en ninguna unidad, inicia automáticamente la interfaz gráfica; si existe una cola offline, ejecuta el agente en modo desatendido, procesa la cola y reinicia. Se puede grabar en USB/ISO o usar como medio de arranque en una VM.
 
 El instalador se genera sin firma Authenticode salvo que el build de release se ejecute con un certificado (ver `docs/RELEASE.md`). Verificá los artefactos contra `SHA256SUMS.txt`.
 
 ### Portables
 
-- `partwin-cli-0.1.0-win-x64.zip`: `partwin.exe`, README, licencia y changelog.
-- `partwin-agent-0.1.0-win-x64.zip`: `partwin-agent.exe` y documentación.
-- `partwin-winpe-scripts-0.1.0.zip`: scripts `build-winpe.ps1`, `test-vm.ps1` y README de WinPE.
+- `partwin-cli-0.2.0-win-x64.zip`: `partwin.exe`, README, licencia y changelog.
+- `partwin-agent-0.2.0-win-x64.zip`: `partwin-agent.exe` y documentación.
+- `partwin-winpe-scripts-0.2.0.zip`: scripts `build-winpe.ps1`, `test-vm.ps1` y README de WinPE.
 
 ### Desde el código fuente
 

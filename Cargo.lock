@@ -2098,7 +2098,7 @@ dependencies = [
 
 [[package]]
 name = "partwin-agent"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "partwin-core",
  "serde_json",
@@ -2106,7 +2106,7 @@ dependencies = [
 
 [[package]]
 name = "partwin-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "clap",
  "partwin-core",
@@ -2115,7 +2115,7 @@ dependencies = [
 
 [[package]]
 name = "partwin-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -2128,7 +2128,7 @@ dependencies = [
 
 [[package]]
 name = "partwin-desktop"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "partwin-core",
  "serde",
@@ -2139,7 +2139,7 @@ dependencies = [
 
 [[package]]
 name = "partwin-winpe-ui"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "partwin-core",
  "serde_json",
