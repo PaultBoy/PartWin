@@ -3,6 +3,7 @@
     [switch]$SkipTests,
     [switch]$SkipDesktop,
     [switch]$SkipPortable,
+    [switch]$SkipWinpe,
     [string]$ExpectedTag = ""
 )
 
@@ -156,6 +157,30 @@ if ($cert -and -not $SkipPortable) {
     }
 }
 
+$winpeTemp = $null
+$winpeIsoPath = $null
+if (-not $SkipWinpe) {
+    Write-Step "Generando imagen WinPE autoarrancable"
+    $agentExe = Join-Path $root "target\release\partwin-agent.exe"
+    $cliExe = Join-Path $root "target\release\partwin.exe"
+    if (-not (Test-Path $agentExe) -or -not (Test-Path $cliExe)) {
+        throw "Faltan partwin-agent.exe/partwin.exe en target\release para generar la imagen WinPE"
+    }
+    $winpeTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("PartWinReleaseWinPE-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Force -Path $winpeTemp | Out-Null
+    $winpeIsoName = "PartWin_${version}_x64_WinPE.iso"
+    $isoTarget = Join-Path $winpeTemp $winpeIsoName
+    & (Join-Path $root "scripts\winpe\build-winpe.ps1") -AgentPath $agentExe -CliPath $cliExe -WorkDir (Join-Path $winpeTemp "work") -IsoPath $isoTarget -ShutdownCommand "wpeutil reboot"
+    if ($LASTEXITCODE -ne 0) {
+        throw "build-winpe.ps1 falló con código $LASTEXITCODE"
+    }
+    if (-not (Test-Path $isoTarget)) {
+        throw "No se generó la ISO WinPE en $isoTarget"
+    }
+    $winpeIsoPath = $isoTarget
+    Write-Host "ISO WinPE generada: $winpeIsoName"
+}
+
 Write-Step "Recolectando artefactos"
 $outDir = Join-Path $root "release-artifacts\v$version"
 if (Test-Path $outDir) {
@@ -214,6 +239,16 @@ if (-not $SkipPortable) {
     Compress-Archive -Path (Join-Path $stage "winpe\*") -DestinationPath (Join-Path $outDir "partwin-winpe-scripts-$version.zip") -Force
     Remove-Item $stage -Recurse -Force
     Write-Host "Portables: partwin-cli-$version-win-x64.zip, partwin-agent-$version-win-x64.zip, partwin-winpe-scripts-$version.zip"
+}
+
+if ($winpeIsoPath) {
+    $isoName = Split-Path $winpeIsoPath -Leaf
+    Copy-Item $winpeIsoPath (Join-Path $outDir $isoName) -Force
+    Write-Host "ISO WinPE: $isoName"
+    if ($winpeTemp -and (Test-Path $winpeTemp)) {
+        Remove-Item $winpeTemp -Recurse -Force -ErrorAction SilentlyContinue
+    }
+    $winpeTemp = $null
 }
 
 foreach ($doc in $docsToCopy) {

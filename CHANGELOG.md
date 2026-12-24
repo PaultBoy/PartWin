@@ -17,6 +17,6 @@ Primera versión pública. Incluye:
 - Reparación de BCD con `bcdboot` (`partwin repair-boot`) y gestión de BitLocker (`status`, `suspend`, `resume`, `unlock`, `lock`), incluida la suspensión real del volumen del sistema y auto-reactivación desde el agente.
 - CLI completa con `--dry-run`, `list --json`, recuperación de journals, diagnóstico exportable (`partwin diagnose`) y log opcional (`--log-file`).
 - Aplicación de escritorio Tauri 2 + React con cola de operaciones, cancelación, progreso, imágenes de disco, backup/restore y exportación de diagnóstico.
-- Empaquetado release: iconos propios, instaladores MSI y NSIS, artefactos portables, changelog y workflow de release.
+- Empaquetado release: iconos propios, instaladores MSI y NSIS, imagen WinPE autoarrancable (`PartWin_0.1.0_x64_WinPE.iso`), artefactos portables, changelog y workflow de release.
 
 [0.1.0]: https://github.com/PaultBoy/PartWin/releases/tag/v0.1.0

@@ -24,6 +24,7 @@ Desde `release-artifacts/v0.1.0/`:
 
 - `PartWin_0.1.0_x64-setup.exe` (NSIS)
 - `PartWin_0.1.0_x64_es-ES.msi` / `PartWin_0.1.0_x64_en-US.msi` (MSI)
+- `PartWin_0.1.0_x64_WinPE.iso`: imagen WinPE autoarrancable con `partwin-agent.exe` y `partwin.exe`; al arrancar ejecuta `wpeinit`, procesa `ProgramData\PartWin\offline\queue.json` si existe y reinicia. Se puede grabar en USB/ISO o usar como medio de arranque en una VM.
 
 Los instaladores se generan sin firma Authenticode salvo que el build de release se ejecute con un certificado (ver `docs/RELEASE.md`). Verificá los artefactos contra `SHA256SUMS.txt`.
 

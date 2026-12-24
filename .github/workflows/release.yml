@@ -29,6 +29,14 @@ jobs:
         working-directory: apps/desktop
         run: npm ci
 
+      - name: Install Windows ADK and WinPE add-on
+        shell: pwsh
+        run: |
+          choco install windows-adk -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Falló la instalación de Windows ADK" }
+          choco install windows-adk-winpe -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Falló la instalación del complemento WinPE" }
+
       - name: Build release artifacts
         shell: pwsh
         env:
@@ -66,4 +74,10 @@ jobs:
           $version = $tag.TrimStart("v")
           $dir = Join-Path "release-artifacts" "v$version"
           $files = @(Get-ChildItem $dir -File | Sort-Object Name | ForEach-Object { $_.FullName })
-          gh release create $tag @files --draft --title "PartWin $tag" --notes-file CHANGELOG.md
+          $existing = $null
+          try { $existing = gh release view $tag --json id 2>$null } catch {}
+          if ($existing) {
+            gh release upload $tag @files --clobber
+          } else {
+            gh release create $tag @files --title "PartWin $tag" --notes-file CHANGELOG.md
+          }

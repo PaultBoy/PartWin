@@ -25,6 +25,7 @@ Flags útiles:
 - `-SkipTests`: omite `cargo test` y `cargo clippy` (ideal si ya corriste el CI).
 - `-SkipDesktop`: no compila Tauri ni instaladores (solo CLI/agente).
 - `-SkipPortable`: no arma los zips portables.
+- `-SkipWinpe`: no genera la ISO WinPE autoarrancable (por defecto se genera si Windows ADK + WinPE add-on están instalados).
 - `-CertificateThumbprint <SHA1>`: firma con un certificado instalado en `Cert:\CurrentUser\My` o `Cert:\LocalMachine\My`.
 - `-ExpectedTag v0.1.0`: valida que el tag coincida con la versión actual (usado por el workflow de release).
 
@@ -36,6 +37,7 @@ En `release-artifacts/v<versión>/` (ignorado por Git):
 
 - Instalador NSIS: `PartWin_<versión>_x64-setup.exe`
 - Instaladores MSI por idioma: `PartWin_<versión>_x64_es-ES.msi`, `PartWin_<versión>_x64_en-US.msi`
+- Imagen WinPE autoarrancable: `PartWin_<versión>_x64_WinPE.iso` (incluye `partwin-agent.exe` y `partwin.exe`; `startnet.cmd` ejecuta `wpeinit`, procesa la cola offline y reinicia)
 - `partwin-cli-<versión>-win-x64.zip`
 - `partwin-agent-<versión>-win-x64.zip`
 - `partwin-winpe-scripts-<versión>.zip`
@@ -64,7 +66,7 @@ git tag v0.1.0
 git push origin v0.1.0
 ```
 
-El workflow corre en Windows, ejecuta pruebas/lint y el build con `-ExpectedTag`, sube los artefactos y crea un **draft** de GitHub Release con `CHANGELOG.md` como notas. También se puede ejecutar manualmente con `workflow_dispatch` (solo sube artefactos, sin publicar release).
+El workflow instala Windows ADK y WinPE add-on con Chocolatey, corre pruebas/lint y el build con `-ExpectedTag` (incluida la ISO WinPE), sube los artefactos y publica una GitHub Release con `CHANGELOG.md` como notas. También se puede ejecutar manualmente con `workflow_dispatch` (solo sube artefactos, sin publicar release).
 
 ## Observabilidad y diagnóstico
 

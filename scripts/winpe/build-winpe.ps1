@@ -1,5 +1,6 @@
 param(
     [string]$AgentPath = (Join-Path $PSScriptRoot "..\..\target\release\partwin-agent.exe"),
+    [string]$CliPath = (Join-Path $PSScriptRoot "..\..\target\release\partwin.exe"),
     [string]$WorkDir = (Join-Path $env:TEMP "PartWinWinPE"),
     [string]$IsoPath = (Join-Path $PSScriptRoot "..\..\partwin-winpe.iso"),
     [string]$ShutdownCommand = "wpeutil reboot"
@@ -30,6 +31,13 @@ if (-not (Test-Path $AgentPath)) {
 $agentText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($AgentPath))
 if ($agentText -match 'vcruntime140\.dll|api-ms-win-crt-') {
     throw "partwin-agent.exe depende de la CRT dinámica, que WinPE no incluye. Recompilalo con: cargo build --release -p partwin-agent (usa .cargo/config.toml con crt-static)."
+}
+$includeCli = $CliPath -and (Test-Path $CliPath)
+if ($PSBoundParameters.ContainsKey("CliPath") -and -not $includeCli) {
+    throw "No se encontró partwin.exe en $CliPath. Compilalo con: cargo build --release -p partwin-cli"
+}
+if (-not $includeCli) {
+    Write-Warning "No se encontró partwin.exe en $CliPath; la ISO incluirá solo partwin-agent.exe."
 }
 
 $adkBase = Split-Path $root -Parent
@@ -64,6 +72,10 @@ try {
     $system32 = Join-Path $mountDir "Windows\System32"
     Copy-Item $AgentPath (Join-Path $system32 "partwin-agent.exe") -Force
     Copy-Item $AgentPath (Join-Path $mountDir "partwin-agent.exe") -Force
+    if ($includeCli) {
+        Copy-Item $CliPath (Join-Path $system32 "partwin.exe") -Force
+        Copy-Item $CliPath (Join-Path $mountDir "partwin.exe") -Force
+    }
 
     $startnet = @"
 @echo off
@@ -108,6 +120,9 @@ if ($LASTEXITCODE -ne 0) {
     throw "DISM no pudo desmontar boot.wim (código $LASTEXITCODE)"
 }
 Copy-Item $AgentPath (Join-Path $mediaDir "partwin-agent.exe") -Force
+if ($includeCli) {
+    Copy-Item $CliPath (Join-Path $mediaDir "partwin.exe") -Force
+}
 
 Write-Host "Generando imagen ISO en $IsoPath..."
 # oscdimg escribe el progreso por stderr; con ErrorActionPreference=Stop
