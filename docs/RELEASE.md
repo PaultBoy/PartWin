@@ -14,7 +14,7 @@ La versión se mantiene sincronizada en:
 
 ## Build local de release
 
-Requisitos: Rust stable con MSVC, Node.js/npm, y (la primera vez) acceso a internet para que Tauri descargue NSIS y WiX. WebView2 ya suele estar instalado en Windows 10/11.
+Requisitos: Rust stable con MSVC, Node.js/npm, y (la primera vez) acceso a internet para que Tauri descargue NSIS. WebView2 ya suele estar instalado en Windows 10/11.
 
 ```powershell
 pwsh ./scripts/release.ps1
@@ -35,8 +35,7 @@ El script ejecuta por defecto las pruebas y el lint, compila `partwin.exe`, `par
 
 En `release-artifacts/v<versión>/` (ignorado por Git):
 
-- Instalador NSIS: `PartWin_<versión>_x64-setup.exe`
-- Instaladores MSI por idioma: `PartWin_<versión>_x64_es-ES.msi`, `PartWin_<versión>_x64_en-US.msi`
+- Instalador NSIS unificado: `PartWin_<versión>_x64-setup.exe` (un solo archivo para todos los idiomas; NSIS elige español o inglés según el idioma de la interfaz de Windows y la aplicación detecta el idioma del sistema al iniciar)
 - Imagen WinPE autoarrancable: `PartWin_<versión>_x64_WinPE.iso` (incluye `partwin-agent.exe` y `partwin.exe`; `startnet.cmd` ejecuta `wpeinit`, procesa la cola offline y reinicia)
 - `partwin-cli-<versión>-win-x64.zip`
 - `partwin-agent-<versión>-win-x64.zip`
@@ -44,7 +43,7 @@ En `release-artifacts/v<versión>/` (ignorado por Git):
 - `SHA256SUMS.txt` con SHA-256 en minúsculas de cada artefacto
 - `README.md`, `LICENSE`, `CHANGELOG.md`
 
-Los instaladores incluyen iconos propios generados desde `apps/desktop/src-tauri/app-icon.svg` con `npm run tauri -- icon src-tauri/app-icon.svg`; el bundle usa `publisher: PaultBoy`, licencia MIT, categoría Utility y descripciones en español.
+El instalador incluye iconos propios generados desde `apps/desktop/src-tauri/app-icon.svg` con `npm run tauri -- icon src-tauri/app-icon.svg`; el bundle usa `publisher: PaultBoy`, licencia MIT, categoría Utility y descripciones en español. El bundle se configura solo con objetivo NSIS (`bundle.targets: ["nsis"]`) para no generar instaladores MSI separados por idioma.
 
 ## Firma de código
 

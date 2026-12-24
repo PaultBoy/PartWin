@@ -25,7 +25,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["nsis", "msi"],
+    "targets": ["nsis"],
     "publisher": "PaultBoy",
     "homepage": "https://github.com/PaultBoy/PartWin",
     "copyright": "Copyright © 2026 PaultBoy",
@@ -47,12 +47,9 @@
       "allowDowngrades": false,
       "nsis": {
         "installMode": "perMachine",
-        "languages": ["Spanish", "English"],
+        "languages": ["English", "Spanish"],
         "displayLanguageSelector": false,
         "compression": "lzma"
-      },
-      "wix": {
-        "language": ["es-ES", "en-US"]
       }
     }
   }

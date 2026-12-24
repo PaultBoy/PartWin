@@ -2,6 +2,13 @@
 
 Todos los cambios notables de PartWin se documentan en este archivo. El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Cambiado
+
+- Instalador único NSIS que elige español o inglés según el idioma de Windows (se eliminan los instaladores MSI separados por idioma); la aplicación de escritorio detecta el idioma del sistema operativo al iniciar y traduce toda la interfaz automáticamente.
+- Interfaz de escritorio basada en barras proporcionales por disco con espacio libre, selección de partición y movimiento visual de particiones mediante arrastre (ajuste a 1 MiB, límites de espacio libre y cola transaccional), manteniendo los diálogos numéricos existentes.
+
 ## [0.1.0] - 2026-12-24
 
 Primera versión pública. Incluye:

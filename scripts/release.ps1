@@ -101,7 +101,7 @@ if ($CertificateThumbprint) {
 
 $signingConfigPath = $null
 if (-not $SkipDesktop) {
-    Write-Step "Compilando aplicación de escritorio (Tauri: MSI + NSIS)"
+    Write-Step "Compilando aplicación de escritorio (Tauri: instalador NSIS unificado)"
     $desktopDir = Join-Path $root "apps\desktop"
     $tauriCmd = Join-Path $desktopDir "node_modules\.bin\tauri.cmd"
     if (-not (Test-Path $tauriCmd)) {
@@ -200,14 +200,17 @@ if (-not $SkipDesktop) {
         throw "No se encontró el directorio de bundles de Tauri (target/release/bundle)"
     }
     $installers = @(Get-ChildItem $bundleDir -Recurse -File | Where-Object {
-        ($_.Extension -in @(".msi", ".exe")) -and ($_.Name -match "PartWin")
+        ($_.Extension -eq ".exe") -and ($_.Name -match "^PartWin_.*-setup\.exe$")
     })
     if ($installers.Count -eq 0) {
-        throw "No se encontraron instaladores MSI/NSIS en $bundleDir"
+        throw "No se encontró el instalador NSIS unificado de PartWin en $bundleDir"
+    }
+    if ($installers.Count -gt 1) {
+        throw "Se encontraron múltiples instaladores NSIS en $bundleDir; se esperaba uno solo"
     }
     foreach ($installer in $installers) {
         Copy-Item $installer.FullName (Join-Path $outDir $installer.Name) -Force
-        Write-Host "Instalador: $($installer.Name)"
+        Write-Host "Instalador NSIS: $($installer.Name)"
     }
 }
 

@@ -25,11 +25,33 @@ struct DiskDto {
     path: String,
     image_path: Option<String>,
     size_bytes: u64,
+    usable_start_bytes: u64,
+    usable_end_bytes: u64,
     sector_size: u32,
     scheme: &'static str,
     disk_guid: Option<String>,
     disk_signature: Option<u32>,
     partitions: Vec<PartitionDto>,
+}
+
+fn system_locale_tag() -> String {
+    use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
+    let langid = unsafe { GetUserDefaultUILanguage() };
+    // Primary language identifier (low 10 bits): 0x0A is Spanish.
+    if langid & 0x3FF == 0x0A {
+        "es".to_string()
+    } else {
+        "en".to_string()
+    }
+}
+
+fn locale_is_spanish() -> bool {
+    system_locale_tag().to_lowercase().starts_with("es")
+}
+
+#[tauri::command]
+fn system_locale() -> String {
+    system_locale_tag()
 }
 
 enum Target {
@@ -225,28 +247,57 @@ impl From<PartitionInfo> for PartitionDto {
 
 impl From<DiskInfo> for DiskDto {
     fn from(disk: DiskInfo) -> Self {
-        let (scheme, disk_guid, disk_signature, partitions) = match disk.table {
-            PartitionTable::Gpt(table) => (
-                "gpt",
-                Some(table.disk_guid),
-                None,
-                table.partitions.into_iter().map(PartitionDto::from).collect(),
-            ),
-            PartitionTable::Mbr(table) => (
-                "mbr",
-                None,
-                Some(table.disk_signature),
-                table.partitions.into_iter().map(PartitionDto::from).collect(),
-            ),
-            PartitionTable::Unknown => ("unknown", None, None, Vec::new()),
-        };
+        let DiskInfo {
+            index,
+            path,
+            size_bytes,
+            sector_size,
+            table,
+        } = disk;
+        let (scheme, disk_guid, disk_signature, partitions, usable_start_bytes, usable_end_bytes) =
+            match table {
+                PartitionTable::Gpt(table) => {
+                    let usable_start = table
+                        .first_usable_lba
+                        .saturating_mul(sector_size as u64);
+                    let usable_end = table
+                        .last_usable_lba
+                        .saturating_add(1)
+                        .saturating_mul(sector_size as u64)
+                        .min(size_bytes);
+                    (
+                        "gpt",
+                        Some(table.disk_guid),
+                        None,
+                        table.partitions.into_iter().map(PartitionDto::from).collect(),
+                        usable_start,
+                        usable_end,
+                    )
+                }
+                PartitionTable::Mbr(table) => {
+                    let usable_end = size_bytes.min(
+                        (u32::MAX as u64 + 1).saturating_mul(sector_size as u64),
+                    );
+                    (
+                        "mbr",
+                        None,
+                        Some(table.disk_signature),
+                        table.partitions.into_iter().map(PartitionDto::from).collect(),
+                        sector_size as u64,
+                        usable_end,
+                    )
+                }
+                PartitionTable::Unknown => ("unknown", None, None, Vec::new(), 0, size_bytes),
+            };
 
         Self {
-            index: disk.index,
-            path: disk.path,
+            index,
+            path,
             image_path: None,
-            size_bytes: disk.size_bytes,
-            sector_size: disk.sector_size,
+            size_bytes,
+            usable_start_bytes,
+            usable_end_bytes,
+            sector_size,
             scheme,
             disk_guid,
             disk_signature,
@@ -258,8 +309,12 @@ impl From<DiskInfo> for DiskDto {
 fn error_message(err: Error) -> String {
     match &err {
         Error::Io(io) if io.kind() == std::io::ErrorKind::PermissionDenied => {
-            "Se requieren permisos de administrador para operar sobre los discos fisicos."
-                .to_string()
+            if locale_is_spanish() {
+                "Se requieren permisos de administrador para operar sobre los discos físicos."
+                    .to_string()
+            } else {
+                "Administrator permissions are required to operate on physical disks.".to_string()
+            }
         }
         _ => err.to_string(),
     }
@@ -473,9 +528,12 @@ fn pick_image_file() -> Option<String> {
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buffer = vec![0u16; 1024];
-    let filter: Vec<u16> = "Imágenes de disco (*.img;*.vhd;*.raw;*.dd)\0*.img;*.vhd;*.raw;*.dd\0Todos los archivos (*.*)\0*.*\0\0"
-        .encode_utf16()
-        .collect();
+    let filter_text = if locale_is_spanish() {
+        "Imágenes de disco (*.img;*.vhd;*.raw;*.dd)\0*.img;*.vhd;*.raw;*.dd\0Todos los archivos (*.*)\0*.*\0\0"
+    } else {
+        "Disk images (*.img;*.vhd;*.raw;*.dd)\0*.img;*.vhd;*.raw;*.dd\0All files (*.*)\0*.*\0\0"
+    };
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     dialog.lpstrFilter = filter.as_ptr();
@@ -867,10 +925,12 @@ fn pick_backup_file() -> Option<String> {
         GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buffer = vec![0u16; 1024];
-    let filter: Vec<u16> =
+    let filter_text = if locale_is_spanish() {
         "Backups PartWin (*.pwb)\0*.pwb\0Todos los archivos (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
+    } else {
+        "PartWin backups (*.pwb)\0*.pwb\0All files (*.*)\0*.*\0\0"
+    };
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     dialog.lpstrFilter = filter.as_ptr();
@@ -894,10 +954,12 @@ fn pick_backup_save_file() -> Option<String> {
         GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buffer = vec![0u16; 1024];
-    let filter: Vec<u16> =
+    let filter_text = if locale_is_spanish() {
         "Backups PartWin (*.pwb)\0*.pwb\0Todos los archivos (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
+    } else {
+        "PartWin backups (*.pwb)\0*.pwb\0All files (*.*)\0*.*\0\0"
+    };
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let extension: Vec<u16> = "pwb".encode_utf16().chain(std::iter::once(0)).collect();
     let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -937,15 +999,23 @@ fn pick_diagnostics_save_file() -> Option<String> {
         GetSaveFileNameW, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
     };
     let mut buffer = vec![0u16; 1024];
-    let default_name: Vec<u16> = "partwin-diagnostico.json"
+    let (default_name_text, filter_text) = if locale_is_spanish() {
+        (
+            "partwin-diagnostico.json",
+            "Diagnóstico PartWin (*.json)\0*.json\0Todos los archivos (*.*)\0*.*\0\0",
+        )
+    } else {
+        (
+            "partwin-diagnostics.json",
+            "PartWin diagnostics (*.json)\0*.json\0All files (*.*)\0*.*\0\0",
+        )
+    };
+    let default_name: Vec<u16> = default_name_text
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
     buffer[..default_name.len()].copy_from_slice(&default_name);
-    let filter: Vec<u16> =
-        "Diagnóstico PartWin (*.json)\0*.json\0Todos los archivos (*.*)\0*.*\0\0"
-            .encode_utf16()
-            .collect();
+    let filter: Vec<u16> = filter_text.encode_utf16().collect();
     let extension: Vec<u16> = "json".encode_utf16().chain(std::iter::once(0)).collect();
     let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
@@ -971,6 +1041,7 @@ pub fn run() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             app_version,
+            system_locale,
             export_diagnostics,
             pick_diagnostics_save_file,
             list_disks,

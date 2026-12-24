@@ -7,7 +7,7 @@ Versión 0.1.0. PartWin es un gestor de particiones para Windows escrito en Rust
 - Windows 10/11 x64 (probado en Windows 10/11 con edición de 64 bits).
 - Para operar sobre **discos físicos** (no imágenes), formatear, cambiar letras, etiquetas montadas, BCD o BitLocker se requiere una terminal o proceso **elevado (administrador)**.
 - Las **imágenes de disco** se pueden inspeccionar y operar como archivo sin elevar privilegios.
-- Los instaladores MSI/NSIS incluyen la aplicación de escritorio. La CLI y el agente se distribuyen como archivos portables `.zip`.
+- El instalador NSIS unificado incluye la aplicación de escritorio y muestra su interfaz en español o inglés según el idioma de Windows; la aplicación detecta automáticamente el idioma del sistema operativo al iniciar. La CLI y el agente se distribuyen como archivos portables `.zip`.
 - Para el flujo de WinPE se requiere Windows ADK + WinPE add-on y ejecutar `scripts/winpe/build-winpe.ps1` para generar la ISO, `partwin-winpe.wim` y `partwin-boot.sdi`.
 
 > **Advertencia:** las operaciones destructivas (formatear, eliminar, redimensionar, mover, clonar sobre destino, restaurar backups) requieren `--yes` en la CLI o confirmación explícita en la UI. PartWin journaliza las escrituras, pero **hacé un backup verificable antes de cualquier operación arriesgada** y probá primero sobre una imagen o VHD. Verificá dos veces el número de disco: operar sobre el disco equivocado puede destruir datos.
@@ -22,11 +22,10 @@ Versión 0.1.0. PartWin es un gestor de particiones para Windows escrito en Rust
 
 Desde `release-artifacts/v0.1.0/`:
 
-- `PartWin_0.1.0_x64-setup.exe` (NSIS)
-- `PartWin_0.1.0_x64_es-ES.msi` / `PartWin_0.1.0_x64_en-US.msi` (MSI)
+- `PartWin_0.1.0_x64-setup.exe` (instalador NSIS unificado, español/inglés automático)
 - `PartWin_0.1.0_x64_WinPE.iso`: imagen WinPE autoarrancable con `partwin-agent.exe` y `partwin.exe`; al arrancar ejecuta `wpeinit`, procesa `ProgramData\PartWin\offline\queue.json` si existe y reinicia. Se puede grabar en USB/ISO o usar como medio de arranque en una VM.
 
-Los instaladores se generan sin firma Authenticode salvo que el build de release se ejecute con un certificado (ver `docs/RELEASE.md`). Verificá los artefactos contra `SHA256SUMS.txt`.
+El instalador se genera sin firma Authenticode salvo que el build de release se ejecute con un certificado (ver `docs/RELEASE.md`). Verificá los artefactos contra `SHA256SUMS.txt`.
 
 ### Portables
 
@@ -45,13 +44,16 @@ npm run tauri build
 
 ## 3. Interfaz de escritorio
 
-La ventana principal muestra los discos físicos y las imágenes abiertas con sus particiones.
+La ventana principal muestra los discos físicos y las imágenes abiertas como una barra proporcional de particiones por disco, y se traduce automáticamente al idioma del sistema operativo (español o inglés).
+
+- **Barra de particiones**: cada disco se dibuja como una barra horizontal con sus particiones en la posición y el tamaño proporcionales al disco, incluyendo el espacio libre. Hacé clic en una partición para seleccionarla y ver sus datos y acciones (clonar, backup, editar, redimensionar, mover, letra, etiqueta, formatear o eliminar).
+- **Mover visualmente**: arrastrá una partición dentro de la barra para desplazarla; el movimiento se ajusta a 1 MiB y se limita al espacio libre disponible sin solaparse con otras particiones. Al soltar, el movimiento se agrega a la cola del disco y la barra muestra la posición propuesta hasta aplicar los cambios. También podés usar las flechas izquierda/derecha con una partición enfocada o el botón **Mover** con desplazamiento numérico.
 
 - **Abrir imagen...**: abre una imagen de disco para inspeccionar y operar su tabla sin administrador.
 - **Restaurar backup...**: restaura un archivo `.pwb` sobre un disco/imagen o una partición.
 - **Diagnóstico...**: exporta un informe JSON de soporte (versión, entorno, discos, cola offline, BitLocker, journals, herramientas y logs recientes).
 - **Actualizar**: refresca discos y recupera journals pendientes, mostrando un aviso si hubo recuperaciones.
-- **Cola de operaciones**: las acciones de tabla (crear, eliminar, redimensionar, mover, editar, convertir) se pueden encolar por disco, reordenar/quitar y aplicar en conjunto con **Aplicar plan**. La barra de progreso se actualiza por chunks y **Cancelar plan** detiene la operación de forma segura entre chunks, restaurando los datos sobrescritos cuando corresponde.
+- **Cola de operaciones**: las acciones de tabla (crear, eliminar, redimensionar, mover, editar, convertir) se pueden encolar por disco, reordenar/quitar y aplicar en conjunto con **Aplicar todo**. La barra de progreso se actualiza por chunks y **Cancelar plan** detiene la operación de forma segura entre chunks, restaurando los datos sobrescritos cuando corresponde.
 - **Diálogos**: los campos de tamaño aceptan unidades (MiB/GiB), alineación, tipo GPT/MBR, nombre, atributos, visibilidad, letra, etiqueta y opciones de formateo (rápido/completo, desmontaje forzado, cierre de handles). Las operaciones destructivas siempre muestran un diálogo de confirmación.
 - Las acciones de volumen montado (formateo de sistema de archivos, etiqueta, letra) están orientadas a discos físicos; en imágenes se habilita la operación de tabla correspondiente.
 - La versión aparece junto al subtítulo de la ventana.

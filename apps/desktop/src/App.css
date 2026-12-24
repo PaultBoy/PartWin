@@ -380,3 +380,253 @@ th {
   width: 100%;
   height: 14px;
 }
+
+.close-image {
+  margin-left: 8px;
+}
+
+.disk-bar-wrap {
+  margin-top: 14px;
+}
+
+.disk-bar-track {
+  position: relative;
+  height: 66px;
+  border: 1px solid #2a323d;
+  border-radius: 10px;
+  background-color: #111419;
+  overflow: hidden;
+  user-select: none;
+}
+
+.disk-free {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 0;
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  padding: 0 8px;
+  background-image: repeating-linear-gradient(
+    135deg,
+    #14181e,
+    #14181e 6px,
+    #171c23 6px,
+    #171c23 12px
+  );
+  color: #7f8894;
+  font-size: 0.74rem;
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.nested-free {
+  z-index: 1;
+}
+
+.segment-caption {
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.partition-segment {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  z-index: 2;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 1px;
+  min-width: 2px;
+  padding: 4px 6px;
+  border: 1px solid #3a4a5c;
+  border-radius: 6px;
+  color: #eef4fb;
+  background-color: #22313f;
+  background-image: linear-gradient(180deg, #2a4052, #1c2c3a);
+  overflow: hidden;
+  text-align: left;
+  line-height: 1.2;
+  cursor: grab;
+  touch-action: none;
+  transition: filter 0.15s, box-shadow 0.15s;
+}
+
+.disk-bar-track .partition-segment:hover:not(:disabled) {
+  border-color: #9bb7ff;
+  filter: brightness(1.12);
+}
+
+.partition-segment:active {
+  cursor: grabbing;
+}
+
+.partition-segment.role-efi {
+  border-color: #3f6fc4;
+  background-color: #2b4c86;
+  background-image: linear-gradient(180deg, #3460a2, #213e6e);
+}
+
+.partition-segment.role-msr {
+  border-color: #4a525d;
+  background-color: #343b44;
+  background-image: linear-gradient(180deg, #3c444e, #2a3037);
+}
+
+.partition-segment.role-recovery {
+  border-color: #8a6a35;
+  background-color: #5d4522;
+  background-image: linear-gradient(180deg, #6d522a, #4a361b);
+}
+
+.partition-segment.role-boot {
+  border-color: #6f5bb8;
+  background-color: #40336e;
+  background-image: linear-gradient(180deg, #4a3c80, #332957);
+}
+
+.partition-segment.role-linux {
+  border-color: #3f7d5f;
+  background-color: #2c5b45;
+  background-image: linear-gradient(180deg, #357056, #234a38);
+}
+
+.partition-segment.role-hidden {
+  border-color: #565f6b;
+  background-color: #30363e;
+  background-image: repeating-linear-gradient(
+    135deg,
+    #323941,
+    #323941 6px,
+    #3e4650 6px,
+    #3e4650 12px
+  );
+}
+
+.partition-segment.role-extended {
+  border-style: dashed;
+  border-color: #4a5563;
+  background-color: rgba(27, 31, 37, 0.55);
+  background-image: none;
+  color: #8b949e;
+  cursor: pointer;
+}
+
+.partition-segment.is-extended {
+  z-index: 1;
+}
+
+.partition-segment.is-logical {
+  top: 20%;
+  bottom: 20%;
+  z-index: 3;
+  border-radius: 4px;
+  padding: 2px 6px;
+  font-size: 0.74rem;
+}
+
+.partition-segment.is-selected {
+  z-index: 4;
+  box-shadow: inset 0 0 0 2px #ffffff, 0 0 0 1px #ffffff;
+}
+
+.partition-segment.is-dragging {
+  z-index: 6;
+  cursor: grabbing;
+  box-shadow: inset 0 0 0 2px #ffffff, 0 10px 24px rgba(0, 0, 0, 0.55);
+  filter: brightness(1.18);
+}
+
+.partition-segment:disabled {
+  cursor: default;
+}
+
+.segment-index {
+  font-size: 0.7rem;
+  opacity: 0.8;
+}
+
+.segment-name {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.segment-size {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 0.74rem;
+  opacity: 0.85;
+}
+
+.drag-status {
+  margin: 8px 0 0;
+  padding: 6px 10px;
+  border: 1px solid #2f4668;
+  border-radius: 6px;
+  background-color: #172233;
+  color: #cfe0ff;
+  font-size: 0.85rem;
+}
+
+.disk-bar-hint {
+  margin: 6px 0 0;
+}
+
+.disk-bar-empty {
+  margin-top: 8px;
+}
+
+.partition-panel {
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid #262c35;
+  border-radius: 8px;
+  background-color: #15191f;
+}
+
+.partition-summary {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+
+.partition-summary h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.partition-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.badge {
+  padding: 2px 8px;
+  border: 1px solid #3a434f;
+  border-radius: 999px;
+  background-color: #222931;
+  color: #c3cad2;
+  font-size: 0.72rem;
+}
+
+.badge-boot {
+  border-color: #5b4a9e;
+  background-color: #2a2345;
+  color: #d9ccff;
+}
