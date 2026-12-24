@@ -36,7 +36,7 @@ El script ejecuta por defecto las pruebas y el lint, compila `partwin.exe`, `par
 En `release-artifacts/v<versión>/` (ignorado por Git):
 
 - Instalador NSIS unificado: `PartWin_<versión>_x64-setup.exe` (un solo archivo para todos los idiomas; NSIS elige español o inglés según el idioma de la interfaz de Windows y la aplicación detecta el idioma del sistema al iniciar)
-- Imagen WinPE autoarrancable: `PartWin_<versión>_x64_WinPE.iso` (incluye `partwin-winpe-ui.exe` con interfaz gráfica Win32 nativa, `partwin-agent.exe` y `partwin.exe`; `startnet.cmd` ejecuta `wpeinit` y, si no hay cola offline, autoarranca la GUI, o si existe la cola ejecuta el agente desatendido; al terminar reinicia)
+- Imagen WinPE autoarrancable: `PartWin_<versión>_x64_WinPE.iso` (incluye `partwin-winpe-ui.exe` con interfaz gráfica Win32 nativa y operaciones de discos físicos equivalentes a la app de escritorio, `partwin-agent.exe` y `partwin.exe`; `startnet.cmd` ejecuta `wpeinit` y, si no hay cola offline, autoarranca la GUI, o si existe la cola ejecuta el agente desatendido; al terminar reinicia)
 - `partwin-cli-<versión>-win-x64.zip`
 - `partwin-agent-<versión>-win-x64.zip`
 - `partwin-winpe-scripts-<versión>.zip`

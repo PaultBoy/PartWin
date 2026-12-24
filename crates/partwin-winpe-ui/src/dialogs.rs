@@ -4,6 +4,10 @@ use std::sync::OnceLock;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{HFONT, UpdateWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Controls::Dialogs::{
+    GetOpenFileNameW, GetSaveFileNameW, OFN_EXPLORER, OFN_FILEMUSTEXIST, OFN_OVERWRITEPROMPT,
+    OFN_PATHMUSTEXIST, OPENFILENAMEW,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CB_ADDSTRING, CB_GETCURSEL, CB_SETCURSEL, CBS_DROPDOWNLIST,
@@ -11,8 +15,8 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     GWLP_USERDATA, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IDCANCEL, IDOK,
     IsDialogMessageW, IsWindow, LoadCursorW, MB_DEFBUTTON2, MB_ICONERROR, MB_ICONWARNING, MB_OK,
     MB_YESNO, MessageBoxW, PostQuitMessage, RegisterClassExW, SW_SHOW, SendMessageW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, TranslateMessage, WM_CLOSE, WM_COMMAND,
-    WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowTextW, ShowWindow, TranslateMessage, WM_CLOSE,
+    WM_COMMAND, WM_DESTROY, WM_SETFONT, WNDCLASSEXW, WS_CAPTION, WS_CHILD, WS_EX_CLIENTEDGE,
     WS_EX_DLGMODALFRAME, WS_POPUP, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
 };
 
@@ -22,9 +26,24 @@ const STYLE_COMBO: u32 = WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST a
 const STYLE_BUTTON: u32 = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
 const STYLE_LABEL: u32 = WS_CHILD | WS_VISIBLE;
 
+#[derive(Clone)]
+pub struct ComboOption {
+    pub label: String,
+    pub value: String,
+}
+
 pub enum FieldKind {
     Text,
-    Combo(Vec<String>),
+    Combo(Vec<ComboOption>),
+    FileOpen {
+        title: String,
+        filter: String,
+    },
+    FileSave {
+        title: String,
+        filter: String,
+        default_extension: String,
+    },
 }
 
 pub struct FieldSpec {
@@ -46,7 +65,80 @@ pub struct DialogSpec {
 
 enum Created {
     Text(HWND),
-    Combo(HWND, Vec<String>),
+    Combo(HWND, Vec<ComboOption>),
+    File {
+        edit: HWND,
+        save: bool,
+        title: String,
+        filter: String,
+        default_extension: String,
+    },
+}
+
+impl Created {
+    fn value(&self) -> String {
+        match self {
+            Created::Text(edit) | Created::File { edit, .. } => control_text(*edit),
+            Created::Combo(combo, options) => {
+                let selected = unsafe { SendMessageW(*combo, CB_GETCURSEL, 0, 0) };
+                if selected >= 0 {
+                    options
+                        .get(selected as usize)
+                        .map(|option| option.value.clone())
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                }
+            }
+        }
+    }
+}
+
+fn pick_file(
+    owner: HWND,
+    save: bool,
+    title: &str,
+    filter: &str,
+    default_extension: &str,
+    initial: &str,
+) -> Option<String> {
+    let mut buffer = vec![0u16; 1024];
+    for (slot, unit) in buffer.iter_mut().zip(initial.encode_utf16()) {
+        *slot = unit;
+    }
+    let filter_wide: Vec<u16> = filter.encode_utf16().chain([0u16, 0u16]).collect();
+    let title_wide = wide(title);
+    let extension_wide = wide(default_extension);
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = owner;
+    dialog.lpstrFilter = filter_wide.as_ptr();
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.lpstrTitle = title_wide.as_ptr();
+    dialog.lpstrDefExt = extension_wide.as_ptr();
+    dialog.Flags = OFN_EXPLORER
+        | OFN_PATHMUSTEXIST
+        | if save {
+            OFN_OVERWRITEPROMPT
+        } else {
+            OFN_FILEMUSTEXIST
+        };
+    let ok = unsafe {
+        if save {
+            GetSaveFileNameW(&mut dialog)
+        } else {
+            GetOpenFileNameW(&mut dialog)
+        }
+    };
+    if ok == 0 {
+        return None;
+    }
+    let len = buffer
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(buffer.len());
+    Some(String::from_utf16_lossy(&buffer[..len]))
 }
 
 struct DialogData {
@@ -83,22 +175,40 @@ unsafe extern "system" fn dialog_proc(
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as u16;
             let data = unsafe { &mut *dialog_user_data(hwnd) };
-            if id == IDOK as u16 {
-                let mut values = Vec::with_capacity(data.controls.len());
-                for control in &data.controls {
-                    match control {
-                        Created::Text(edit) => values.push(control_text(*edit)),
-                        Created::Combo(combo, options) => {
-                            let selected = unsafe { SendMessageW(*combo, CB_GETCURSEL, 0, 0) };
-                            let value = if selected >= 0 {
-                                options.get(selected as usize).cloned().unwrap_or_default()
-                            } else {
-                                String::new()
-                            };
-                            values.push(value);
+            let browse_base = 3000u16;
+            if id >= browse_base && ((id - browse_base) as usize) < data.controls.len() {
+                let index = (id - browse_base) as usize;
+                let browse = match &data.controls[index] {
+                    Created::File {
+                        edit,
+                        save,
+                        title,
+                        filter,
+                        default_extension,
+                    } => Some((
+                        *edit,
+                        *save,
+                        title.clone(),
+                        filter.clone(),
+                        default_extension.clone(),
+                    )),
+                    _ => None,
+                };
+                if let Some((edit, save, title, filter, default_extension)) = browse {
+                    let initial = control_text(edit);
+                    if let Some(path) =
+                        pick_file(hwnd, save, &title, &filter, &default_extension, &initial)
+                    {
+                        let wide_path = wide(&path);
+                        unsafe {
+                            SetWindowTextW(edit, wide_path.as_ptr());
                         }
                     }
                 }
+                return 0;
+            }
+            if id == IDOK as u16 {
+                let values: Vec<String> = data.controls.iter().map(Created::value).collect();
                 if let Some(validate) = &data.spec.validate
                     && let Err(message) = validate(&values)
                 {
@@ -308,6 +418,77 @@ pub fn input_dialog(owner: HWND, font: HFONT, spec: DialogSpec) -> Option<Vec<St
                     }
                     Created::Text(edit)
                 }
+                FieldKind::FileOpen { .. } | FieldKind::FileSave { .. } => {
+                    let (save, title, filter, default_extension) = match &field.kind {
+                        FieldKind::FileOpen { title, filter } => {
+                            (false, title.clone(), filter.clone(), String::new())
+                        }
+                        FieldKind::FileSave {
+                            title,
+                            filter,
+                            default_extension,
+                        } => (
+                            true,
+                            title.clone(),
+                            filter.clone(),
+                            default_extension.clone(),
+                        ),
+                        _ => unreachable!(),
+                    };
+                    let default = wide(&field.default);
+                    let edit_width = client_width - 36 - 48;
+                    let edit = unsafe {
+                        CreateWindowExW(
+                            WS_EX_CLIENTEDGE,
+                            edit_class.as_ptr(),
+                            default.as_ptr(),
+                            STYLE_EDIT,
+                            18,
+                            top + 20,
+                            edit_width,
+                            24,
+                            hwnd,
+                            null_mut(),
+                            hinstance,
+                            null_mut(),
+                        )
+                    };
+                    if !edit.is_null() {
+                        unsafe {
+                            SendMessageW(edit, WM_SETFONT, font as usize, 1);
+                        }
+                        handles.push(edit);
+                    }
+                    let browse_text = wide("...");
+                    let browse = unsafe {
+                        CreateWindowExW(
+                            0,
+                            button_class.as_ptr(),
+                            browse_text.as_ptr(),
+                            STYLE_BUTTON,
+                            18 + edit_width + 6,
+                            top + 20,
+                            38,
+                            24,
+                            hwnd,
+                            (3000 + index) as _,
+                            hinstance,
+                            null_mut(),
+                        )
+                    };
+                    if !browse.is_null() {
+                        unsafe {
+                            SendMessageW(browse, WM_SETFONT, font as usize, 1);
+                        }
+                    }
+                    Created::File {
+                        edit,
+                        save,
+                        title,
+                        filter,
+                        default_extension,
+                    }
+                }
                 FieldKind::Combo(options) => {
                     let combo = unsafe {
                         CreateWindowExW(
@@ -330,14 +511,16 @@ pub fn input_dialog(owner: HWND, font: HFONT, spec: DialogSpec) -> Option<Vec<St
                             SendMessageW(combo, WM_SETFONT, font as usize, 1);
                         }
                         for option in options {
-                            let item = wide(option);
+                            let item = wide(&option.label);
                             unsafe {
                                 SendMessageW(combo, CB_ADDSTRING, 0, item.as_ptr() as isize);
                             }
                         }
                         let selected = options
                             .iter()
-                            .position(|option| option == &field.default)
+                            .position(|option| {
+                                option.value == field.default || option.label == field.default
+                            })
                             .unwrap_or(0);
                         unsafe {
                             SendMessageW(combo, CB_SETCURSEL, selected, 0);

@@ -33,6 +33,7 @@ pub struct PartitionView {
     pub type_id: String,
     pub type_name: Option<String>,
     pub name: Option<String>,
+    pub attributes: Option<u64>,
     pub active: Option<bool>,
     pub hidden: bool,
     pub is_extended: bool,
@@ -112,6 +113,7 @@ fn partition_view(partition: PartitionInfo, scheme: Scheme) -> PartitionView {
         type_id: partition.type_id,
         type_name: partition.type_name,
         name: partition.name,
+        attributes: partition.attributes,
         active: partition.active,
         hidden,
         is_extended,
@@ -306,6 +308,10 @@ pub fn operation_label(operation: &OfflineOperation, lang: Lang) -> String {
             s.op_convert,
             &[disk_ref_label(disk, lang), scheme.to_uppercase()],
         ),
+        OfflineOperation::FormatDisk { disk, scheme } => sfmt(
+            s.op_format_disk,
+            &[disk_ref_label(disk, lang), scheme.to_uppercase()],
+        ),
         OfflineOperation::EditPartition {
             disk, partition, ..
         } => sfmt(
@@ -393,6 +399,7 @@ pub fn operation_disk(operation: &OfflineOperation) -> Option<&OfflineDiskRef> {
         | OfflineOperation::SetLabel { disk, .. }
         | OfflineOperation::SetLetter { disk, .. }
         | OfflineOperation::ConvertScheme { disk, .. }
+        | OfflineOperation::FormatDisk { disk, .. }
         | OfflineOperation::CreatePartition { disk, .. }
         | OfflineOperation::DeletePartition { disk, .. }
         | OfflineOperation::RepairBoot { disk, .. } => Some(disk),
@@ -492,6 +499,67 @@ pub fn parse_mbr_type(text: &str) -> Option<u8> {
     (parsed > 0).then_some(parsed)
 }
 
+pub fn parse_u64_text(text: &str) -> Option<u64> {
+    let trimmed = text.trim();
+    if let Some(hex) = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+    {
+        u64::from_str_radix(hex, 16).ok()
+    } else {
+        trimmed.parse::<u64>().ok()
+    }
+}
+
+pub fn is_boot_disk(disk: &DiskView) -> bool {
+    disk.partitions.iter().any(|part| part.is_boot())
+}
+
+pub fn gpt_types(lang: Lang) -> Vec<(String, String)> {
+    let data_label = match lang {
+        Lang::Es => "Datos básicos (Microsoft)",
+        Lang::En => "Basic data (Microsoft)",
+    };
+    vec![
+        (
+            "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7".to_string(),
+            data_label.to_string(),
+        ),
+        (
+            "C12A7328-F81F-11D2-BA4B-00A0C93EC93B".to_string(),
+            "EFI System Partition".to_string(),
+        ),
+        (
+            "E3C9E316-0B5C-4DB8-817D-F92DF00215AE".to_string(),
+            "Microsoft Reserved".to_string(),
+        ),
+        (
+            "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC".to_string(),
+            "Windows Recovery".to_string(),
+        ),
+        (
+            "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3".to_string(),
+            "LDM Metadata".to_string(),
+        ),
+        (
+            "AF9B60A0-1431-4F62-BC68-3311714A69AD".to_string(),
+            "LDM Data".to_string(),
+        ),
+        (
+            "0FC63DAF-8483-4772-8E79-3D69D8477DE4".to_string(),
+            "Linux Filesystem".to_string(),
+        ),
+        (
+            "0657FD6D-A4AB-43C4-84E5-0933C84B4F4F".to_string(),
+            "Linux Swap".to_string(),
+        ),
+        (
+            "21686148-6449-6E6F-744E-656564454649".to_string(),
+            "BIOS Boot Partition".to_string(),
+        ),
+    ]
+}
+
 pub fn parse_letter(text: &str) -> Result<Option<String>, ()> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -533,6 +601,7 @@ mod tests {
             type_id: "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7".to_string(),
             type_name: Some("Basic data".to_string()),
             name: None,
+            attributes: None,
             active: None,
             hidden: false,
             is_extended: false,

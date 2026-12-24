@@ -11,12 +11,15 @@ use std::io::Write;
 use std::path::Path;
 use std::process::Command;
 use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use partwin_core::CreatePartitionOptions;
 use partwin_core::offline::{
-    OfflineOperation, OfflineQueue, OfflineRunOptions, OfflineState, run_offline_queue,
+    OfflineOperation, OfflineProgress, OfflineQueue, OfflineRunOptions, OfflineState,
+    run_offline_queue_with_cancel,
 };
+use partwin_core::partition::gpt;
+use partwin_core::{BackupKind, CreatePartitionOptions, PartitionMetadataUpdate, inspect_backup};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT, UpdateWindow};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -34,11 +37,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 };
 
 use crate::dialogs::{
-    DialogSpec, FieldKind, FieldSpec, Validator, confirm, error_box, input_dialog,
+    ComboOption, DialogSpec, FieldKind, FieldSpec, Validator, confirm, error_box, input_dialog,
 };
-use crate::i18n::sfmt;
+use crate::i18n::{Lang, Strings, sfmt};
 use crate::ops::{DiskView, PartitionView, Scheme, format_size};
-use crate::ui::{Action, AppState, DragState, TIMER_WORKER, WorkerState, rect_contains};
+use crate::ui::{
+    Action, AppState, DragState, TIMER_WORKER, WorkerState, is_header_action, rect_contains,
+};
 
 const MAIN_CLASS: &str = "PartWinWinPeUi";
 const WM_APP: u32 = 0x8000;
@@ -65,6 +70,77 @@ fn append_log(path: &Path, message: &str) {
         let _ = writeln!(file, "{message}");
         let _ = file.flush();
     }
+}
+
+fn bool_value(value: &str) -> bool {
+    value == "true"
+}
+
+fn yes_no(options: (&str, &str)) -> Vec<ComboOption> {
+    vec![
+        ComboOption {
+            label: options.0.to_string(),
+            value: "true".to_string(),
+        },
+        ComboOption {
+            label: options.1.to_string(),
+            value: "false".to_string(),
+        },
+    ]
+}
+
+fn alignment_options(s: &Strings) -> Vec<ComboOption> {
+    vec![
+        ComboOption {
+            label: s.alignment_1m.to_string(),
+            value: ops::MIB.to_string(),
+        },
+        ComboOption {
+            label: "4 KiB".to_string(),
+            value: "4096".to_string(),
+        },
+        ComboOption {
+            label: "512 B".to_string(),
+            value: "512".to_string(),
+        },
+    ]
+}
+
+fn gpt_options(lang: Lang) -> Vec<ComboOption> {
+    ops::gpt_types(lang)
+        .into_iter()
+        .map(|(value, label)| ComboOption { label, value })
+        .collect()
+}
+
+fn disk_options(disks: &[DiskView], lang: Lang, exclude: Option<u32>) -> Vec<ComboOption> {
+    disks
+        .iter()
+        .filter(|disk| exclude != Some(disk.index))
+        .map(|disk| ComboOption {
+            label: format!(
+                "{} · {} · {}",
+                disk.name(lang),
+                format_size(disk.size_bytes),
+                disk.scheme.label(lang)
+            ),
+            value: disk.index.to_string(),
+        })
+        .collect()
+}
+
+fn require_disk_ref(
+    hwnd: HWND,
+    disk: &DiskView,
+    s: &Strings,
+) -> Option<partwin_core::offline::OfflineDiskRef> {
+    if let Some(reference) = disk.reference.clone() {
+        return Some(reference);
+    }
+    let message = s.no_disk_ref.to_string();
+    let title = s.error_title.to_string();
+    error_box(hwnd, &message, &title);
+    None
 }
 
 impl AppState {
@@ -133,7 +209,7 @@ impl AppState {
             if !button.enabled || !rect_contains(&button.rect, x, y) {
                 return None;
             }
-            let is_header = matches!(button.action, Action::Refresh | Action::Reboot);
+            let is_header = is_header_action(button.action);
             if !is_header && !in_viewport {
                 return None;
             }
@@ -169,15 +245,16 @@ impl AppState {
             }
             return;
         }
-        let next_hover = if rect_contains(&self.layout.viewport, x, y)
-            || self.layout.buttons.iter().any(|button| {
-                matches!(button.action, Action::Refresh | Action::Reboot)
-                    && rect_contains(&button.rect, x, y)
-            }) {
-            self.button_at(x, y)
-        } else {
-            None
-        };
+        let next_hover =
+            if rect_contains(&self.layout.viewport, x, y)
+                || self.layout.buttons.iter().any(|button| {
+                    is_header_action(button.action) && rect_contains(&button.rect, x, y)
+                })
+            {
+                self.button_at(x, y)
+            } else {
+                None
+            };
         if next_hover != self.hover {
             self.hover = next_hover;
             self.invalidate();
@@ -185,11 +262,11 @@ impl AppState {
     }
 
     fn on_lbutton_down(&mut self, x: i32, y: i32) {
-        if self.busy {
-            return;
-        }
         if let Some(action) = self.button_at(x, y) {
             self.handle_action(action);
+            return;
+        }
+        if self.busy {
             return;
         }
         if !rect_contains(&self.layout.viewport, x, y) {
@@ -394,21 +471,248 @@ impl AppState {
     }
 
     fn handle_action(&mut self, action: Action) {
+        if matches!(action, Action::CancelApply) {
+            self.action_cancel_apply();
+            return;
+        }
         if self.busy {
             return;
         }
         match action {
             Action::Refresh => self.refresh_disks(true),
             Action::Reboot => self.action_reboot(),
+            Action::Diagnostics => self.action_diagnostics(),
+            Action::RestoreBackup => self.action_restore(),
             Action::Create(disk_index) => self.action_create(disk_index),
+            Action::FormatDisk { disk_index, scheme } => {
+                self.action_format_disk(disk_index, scheme);
+            }
             Action::Convert { disk_index, target } => self.action_convert(disk_index, target),
+            Action::CloneDisk(disk_index) => self.action_clone_disk(disk_index),
+            Action::BackupDisk(disk_index) => self.action_backup(disk_index, None),
             Action::Resize => self.action_resize(),
+            Action::Move => self.action_move(),
+            Action::Clone => self.action_clone_partition(),
+            Action::Backup => {
+                if let Some((disk, partition)) = self.selected_disk_partition() {
+                    self.action_backup(disk.index, Some(partition));
+                }
+            }
+            Action::Edit => self.action_edit(),
             Action::FormatFs => self.action_format(),
             Action::Label => self.action_label(),
             Action::Letter => self.action_letter(),
             Action::Delete => self.action_delete(),
             Action::ApplyQueue => self.action_apply(),
+            Action::CancelApply => {}
             Action::DiscardQueue => self.action_discard(),
+            Action::RemoveQueue(id) => self.action_remove_queue(id),
+        }
+    }
+
+    fn action_diagnostics(&mut self) {
+        let s = self.s();
+        let path_error = s.invalid_file.to_string();
+        let validate = move |values: &[String]| {
+            if values.first().is_none_or(|value| value.trim().is_empty()) {
+                return Err(path_error.clone());
+            }
+            Ok(())
+        };
+        let spec = DialogSpec {
+            title: s.diagnostics_title.to_string(),
+            fields: vec![FieldSpec {
+                label: s.backup_file.to_string(),
+                kind: FieldKind::FileSave {
+                    title: s.diagnostics_title.to_string(),
+                    filter: s.filter_json.to_string(),
+                    default_extension: "json".to_string(),
+                },
+                default: String::new(),
+            }],
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate: Some(Box::new(validate)),
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let path = values[0].trim().to_string();
+        let report =
+            partwin_core::diagnostics::build_diagnostics_report(Some(&self.queue_path), true);
+        match partwin_core::diagnostics::write_diagnostics_report(&report, Path::new(&path)) {
+            Ok(()) => {
+                let message = sfmt(self.s().diagnostics_saved, &[path]);
+                self.notice = Some(message);
+                self.error = None;
+                self.status.clear();
+            }
+            Err(err) => {
+                let message = err.to_string();
+                self.error = Some(message);
+                self.notice = None;
+            }
+        }
+        self.invalidate();
+    }
+
+    fn action_restore(&mut self) {
+        let s = self.s();
+        if self.disks.is_empty() {
+            let message = s.no_disks.to_string();
+            let title = s.error_title.to_string();
+            error_box(self.hwnd, &message, &title);
+            return;
+        }
+        let disk_options: Vec<ComboOption> = self
+            .disks
+            .iter()
+            .map(|disk| ComboOption {
+                label: format!(
+                    "{} · {} · {}",
+                    disk.name(self.lang),
+                    format_size(disk.size_bytes),
+                    disk.scheme.label(self.lang)
+                ),
+                value: disk.index.to_string(),
+            })
+            .collect();
+        let default_disk = disk_options[0].value.clone();
+        let file_error = s.invalid_file.to_string();
+        let dest_error = s.no_destination.to_string();
+        let part_error = s.invalid_dest_partition.to_string();
+        let validate = move |values: &[String]| {
+            if values.first().is_none_or(|value| value.trim().is_empty()) {
+                return Err(file_error.clone());
+            }
+            if values.get(1).is_none_or(|value| value.trim().is_empty()) {
+                return Err(dest_error.clone());
+            }
+            let partition_text = values.get(2).map(String::as_str).unwrap_or("").trim();
+            if !partition_text.is_empty()
+                && (!partition_text.chars().all(|ch| ch.is_ascii_digit())
+                    || partition_text.parse::<u32>().ok().is_none_or(|n| n == 0))
+            {
+                return Err(part_error.clone());
+            }
+            Ok(())
+        };
+        let spec = DialogSpec {
+            title: s.restore_title.to_string(),
+            fields: vec![
+                FieldSpec {
+                    label: s.restore_file.to_string(),
+                    kind: FieldKind::FileOpen {
+                        title: s.restore_title.to_string(),
+                        filter: s.filter_backups.to_string(),
+                    },
+                    default: String::new(),
+                },
+                FieldSpec {
+                    label: s.destination_disk.to_string(),
+                    kind: FieldKind::Combo(disk_options.clone()),
+                    default: default_disk,
+                },
+                FieldSpec {
+                    label: s.dest_partition_optional.to_string(),
+                    kind: FieldKind::Text,
+                    default: String::new(),
+                },
+            ],
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate: Some(Box::new(validate)),
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let file = values[0].trim().to_string();
+        let info = match inspect_backup(Path::new(&file)) {
+            Ok(info) => info,
+            Err(err) => {
+                let message = err.to_string();
+                let title = s.error_title.to_string();
+                error_box(self.hwnd, &message, &title);
+                return;
+            }
+        };
+        let Some(disk) = self
+            .disks
+            .iter()
+            .find(|disk| disk.index.to_string() == values[1])
+            .cloned()
+        else {
+            let message = s.no_destination.to_string();
+            let title = s.error_title.to_string();
+            error_box(self.hwnd, &message, &title);
+            return;
+        };
+        let Some(reference) = disk.reference.clone() else {
+            let message = s.no_disk_ref.to_string();
+            let title = s.error_title.to_string();
+            error_box(self.hwnd, &message, &title);
+            return;
+        };
+        let dest_partition = if info.kind == BackupKind::Disk {
+            None
+        } else {
+            let text = values[2].trim();
+            if text.is_empty() {
+                None
+            } else {
+                text.parse::<u32>().ok().filter(|number| *number > 0)
+            }
+        };
+        let kind_text = if info.kind == BackupKind::Disk {
+            s.restore_content_disk.to_string()
+        } else {
+            sfmt(
+                s.restore_content_partition,
+                &[info.source_partition.to_string()],
+            )
+        };
+        let dest_text = format!(
+            "{} ({})",
+            disk.name(self.lang),
+            format_size(disk.size_bytes)
+        );
+        let confirm_text = sfmt(
+            s.confirm_restore,
+            &[kind_text, format_size(info.payload_bytes), dest_text],
+        );
+        let title = s.confirm_title.to_string();
+        if !confirm(self.hwnd, &confirm_text, &title, true) {
+            return;
+        }
+        self.enqueue_operation(
+            OfflineOperation::Restore {
+                file,
+                dest_disk: reference,
+                dest_partition,
+            },
+            false,
+        );
+    }
+
+    fn action_remove_queue(&mut self, id: u64) {
+        if self.queue.remove(id).is_err() {
+            return;
+        }
+        if let Err(err) = self.persist_queue() {
+            let message = sfmt(self.s().status_queue_error, &[err]);
+            self.error = Some(message);
+        }
+        self.relayout();
+        self.invalidate();
+    }
+
+    fn action_cancel_apply(&mut self) {
+        if let Some(flag) = &self.cancel_flag {
+            flag.store(true, Ordering::SeqCst);
+            self.status = self.s().status_cancelling.to_string();
+            self.invalidate();
         }
     }
 
@@ -450,13 +754,12 @@ impl AppState {
         else {
             return;
         };
-        let Some(reference) = disk.reference.clone() else {
-            let message = self.s().no_disk_ref.to_string();
-            let title = self.s().error_title.to_string();
-            error_box(self.hwnd, &message, &title);
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
             return;
         };
-        let s = self.s();
+        let align_options = alignment_options(s);
+        let default_alignment = ops::MIB.to_string();
         let (fields, validate): (Vec<FieldSpec>, Option<Validator>) = if disk.scheme == Scheme::Mbr
         {
             let size_error = s.invalid_size.to_string();
@@ -482,10 +785,22 @@ impl AppState {
                         kind: FieldKind::Text,
                         default: "0x07".to_string(),
                     },
+                    FieldSpec {
+                        label: s.logical_partition.to_string(),
+                        kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                        default: "false".to_string(),
+                    },
+                    FieldSpec {
+                        label: s.alignment.to_string(),
+                        kind: FieldKind::Combo(align_options),
+                        default: default_alignment,
+                    },
                 ],
                 Some(Box::new(validate) as Validator),
             )
         } else {
+            let gpt = gpt_options(self.lang);
+            let default_gpt = gpt[0].value.clone();
             let size_error = s.invalid_size.to_string();
             let validate = move |values: &[String]| {
                 if ops::parse_mib(values.first().map(String::as_str).unwrap_or("")).is_none() {
@@ -505,6 +820,16 @@ impl AppState {
                         kind: FieldKind::Text,
                         default: String::new(),
                     },
+                    FieldSpec {
+                        label: s.gpt_type.to_string(),
+                        kind: FieldKind::Combo(gpt),
+                        default: default_gpt,
+                    },
+                    FieldSpec {
+                        label: s.alignment.to_string(),
+                        kind: FieldKind::Combo(align_options),
+                        default: default_alignment,
+                    },
                 ],
                 Some(Box::new(validate) as Validator),
             )
@@ -523,16 +848,22 @@ impl AppState {
         let Some(size_bytes) = ops::parse_mib(&values[0]) else {
             return;
         };
-        let mut options = CreatePartitionOptions::new(size_bytes);
+        let alignment = ops::parse_u64_text(&values[3]).unwrap_or(ops::MIB);
+        let mut options = CreatePartitionOptions::new(size_bytes).with_alignment(alignment);
         if disk.scheme == Scheme::Mbr {
             let Some(mbr_type) = ops::parse_mbr_type(&values[1]) else {
                 return;
             };
-            options = options.with_mbr_type(mbr_type);
+            options = options
+                .with_mbr_type(mbr_type)
+                .with_logical(bool_value(&values[2]));
         } else {
             let name = values[1].trim();
             if !name.is_empty() {
                 options = options.with_name(name);
+            }
+            if let Some(guid) = gpt::parse_guid(&values[2]) {
+                options = options.with_gpt_type_guid(guid);
             }
         }
         self.enqueue_operation(
@@ -595,29 +926,51 @@ impl AppState {
         let Some((disk, partition)) = self.selected_disk_partition() else {
             return;
         };
-        let Some(reference) = disk.reference.clone() else {
-            let message = self.s().no_disk_ref.to_string();
-            let title = self.s().error_title.to_string();
-            error_box(self.hwnd, &message, &title);
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
             return;
         };
-        let s = self.s();
+        let fs_options = vec![
+            ComboOption {
+                label: "NTFS".to_string(),
+                value: "ntfs".to_string(),
+            },
+            ComboOption {
+                label: "FAT32".to_string(),
+                value: "fat32".to_string(),
+            },
+            ComboOption {
+                label: "exFAT".to_string(),
+                value: "exfat".to_string(),
+            },
+        ];
         let spec = DialogSpec {
             title: sfmt(s.format_title, &[partition.number.to_string()]),
             fields: vec![
                 FieldSpec {
                     label: s.filesystem.to_string(),
-                    kind: FieldKind::Combo(vec![
-                        "NTFS".to_string(),
-                        "FAT32".to_string(),
-                        "exFAT".to_string(),
-                    ]),
-                    default: "NTFS".to_string(),
+                    kind: FieldKind::Combo(fs_options),
+                    default: "ntfs".to_string(),
                 },
                 FieldSpec {
                     label: s.volume_label.to_string(),
                     kind: FieldKind::Text,
                     default: String::new(),
+                },
+                FieldSpec {
+                    label: s.quick_format.to_string(),
+                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                    default: "true".to_string(),
+                },
+                FieldSpec {
+                    label: s.force_dismount.to_string(),
+                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                    default: "false".to_string(),
+                },
+                FieldSpec {
+                    label: s.close_handles.to_string(),
+                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                    default: "false".to_string(),
                 },
             ],
             ok: s.ok.to_string(),
@@ -643,11 +996,11 @@ impl AppState {
             OfflineOperation::FormatPartition {
                 disk: reference,
                 partition: partition.number,
-                filesystem: values[0].to_lowercase(),
+                filesystem: values[0].clone(),
                 label: values[1].trim().to_string(),
-                quick: true,
-                force_dismount: true,
-                close_handles: false,
+                quick: bool_value(&values[2]),
+                force_dismount: bool_value(&values[3]),
+                close_handles: bool_value(&values[4]),
             },
             false,
         );
@@ -801,6 +1154,533 @@ impl AppState {
         );
     }
 
+    fn action_format_disk(&mut self, disk_index: u32, scheme: Scheme) {
+        let Some(disk) = self
+            .disks
+            .iter()
+            .find(|disk| disk.index == disk_index)
+            .cloned()
+        else {
+            return;
+        };
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
+            return;
+        };
+        let scheme_text = match scheme {
+            Scheme::Gpt => "gpt",
+            _ => "mbr",
+        };
+        let target_label = match scheme {
+            Scheme::Gpt => "GPT",
+            _ => "MBR",
+        };
+        let confirm_text = sfmt(
+            s.confirm_format_disk,
+            &[disk.index.to_string(), target_label.to_string()],
+        );
+        let title = s.confirm_title.to_string();
+        if !confirm(self.hwnd, &confirm_text, &title, true) {
+            return;
+        }
+        self.enqueue_operation(
+            OfflineOperation::FormatDisk {
+                disk: reference,
+                scheme: scheme_text.to_string(),
+            },
+            false,
+        );
+    }
+
+    fn action_clone_disk(&mut self, disk_index: u32) {
+        let Some(disk) = self
+            .disks
+            .iter()
+            .find(|disk| disk.index == disk_index)
+            .cloned()
+        else {
+            return;
+        };
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
+            return;
+        };
+        let destinations = disk_options(&self.disks, self.lang, Some(disk.index));
+        if destinations.is_empty() {
+            let message = s.no_destination.to_string();
+            let title = s.error_title.to_string();
+            error_box(self.hwnd, &message, &title);
+            return;
+        }
+        let default_dest = destinations[0].value.clone();
+        let boot_disk = ops::is_boot_disk(&disk);
+        let default_preserve = if boot_disk { "true" } else { "false" }.to_string();
+        let dest_error = s.no_destination.to_string();
+        let boot_error = s.boot_clone_error.to_string();
+        let validate = move |values: &[String]| {
+            if values.first().is_none_or(|value| value.is_empty()) {
+                return Err(dest_error.clone());
+            }
+            let preserve = bool_value(values.get(1).map(String::as_str).unwrap_or(""));
+            let force = bool_value(values.get(2).map(String::as_str).unwrap_or(""));
+            if boot_disk && !preserve && !force {
+                return Err(boot_error.clone());
+            }
+            Ok(())
+        };
+        let spec = DialogSpec {
+            title: sfmt(s.clone_disk_title, &[disk.index.to_string()]),
+            fields: vec![
+                FieldSpec {
+                    label: s.destination_disk.to_string(),
+                    kind: FieldKind::Combo(destinations),
+                    default: default_dest,
+                },
+                FieldSpec {
+                    label: s.preserve_ids.to_string(),
+                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                    default: default_preserve,
+                },
+                FieldSpec {
+                    label: s.force_new_ids.to_string(),
+                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                    default: "false".to_string(),
+                },
+            ],
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate: Some(Box::new(validate)),
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let Some(dest) = self
+            .disks
+            .iter()
+            .find(|candidate| candidate.index.to_string() == values[0])
+            .cloned()
+        else {
+            return;
+        };
+        let Some(dest_reference) = require_disk_ref(self.hwnd, &dest, s) else {
+            return;
+        };
+        let preserve = bool_value(&values[1]);
+        let force = bool_value(&values[2]);
+        let source_desc = format!(
+            "{} ({})",
+            disk.name(self.lang),
+            format_size(disk.size_bytes)
+        );
+        let confirm_text = sfmt(s.confirm_clone_disk, &[source_desc]);
+        let title = s.confirm_title.to_string();
+        if !confirm(self.hwnd, &confirm_text, &title, true) {
+            return;
+        }
+        self.enqueue_operation(
+            OfflineOperation::CloneDisk {
+                source_disk: reference,
+                dest_disk: dest_reference,
+                new_ids: !preserve,
+                force_new_ids: force,
+            },
+            false,
+        );
+    }
+
+    fn action_backup(&mut self, disk_index: u32, partition: Option<PartitionView>) {
+        let Some(disk) = self
+            .disks
+            .iter()
+            .find(|disk| disk.index == disk_index)
+            .cloned()
+        else {
+            return;
+        };
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
+            return;
+        };
+        let title = match &partition {
+            Some(part) => sfmt(s.backup_partition_title, &[part.number.to_string()]),
+            None => sfmt(s.backup_disk_title, &[disk.index.to_string()]),
+        };
+        let file_error = s.invalid_file.to_string();
+        let validate = move |values: &[String]| {
+            if values.first().is_none_or(|value| value.trim().is_empty()) {
+                return Err(file_error.clone());
+            }
+            Ok(())
+        };
+        let spec = DialogSpec {
+            title,
+            fields: vec![
+                FieldSpec {
+                    label: s.backup_file.to_string(),
+                    kind: FieldKind::FileSave {
+                        title: s.backup_file.to_string(),
+                        filter: s.filter_backups.to_string(),
+                        default_extension: "pwb".to_string(),
+                    },
+                    default: String::new(),
+                },
+                FieldSpec {
+                    label: s.compress_chunks.to_string(),
+                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                    default: "true".to_string(),
+                },
+            ],
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate: Some(Box::new(validate)),
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let file = values[0].trim().to_string();
+        let compress = bool_value(&values[1]);
+        self.enqueue_operation(
+            OfflineOperation::Backup {
+                source_disk: reference,
+                partition: partition.map(|part| part.number),
+                file,
+                compress,
+            },
+            false,
+        );
+    }
+
+    fn action_move(&mut self) {
+        let Some((disk, partition)) = self.selected_disk_partition() else {
+            return;
+        };
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
+            return;
+        };
+        let size_error = s.invalid_size.to_string();
+        let validate = move |values: &[String]| match ops::parse_mib(
+            values.first().map(String::as_str).unwrap_or(""),
+        ) {
+            Some(bytes) if bytes <= i64::MAX as u64 => Ok(()),
+            _ => Err(size_error.clone()),
+        };
+        let direction_options = vec![
+            ComboOption {
+                label: s.direction_forward.to_string(),
+                value: "forward".to_string(),
+            },
+            ComboOption {
+                label: s.direction_backward.to_string(),
+                value: "backward".to_string(),
+            },
+        ];
+        let spec = DialogSpec {
+            title: sfmt(s.move_title, &[partition.number.to_string()]),
+            fields: vec![
+                FieldSpec {
+                    label: s.move_offset.to_string(),
+                    kind: FieldKind::Text,
+                    default: "1024".to_string(),
+                },
+                FieldSpec {
+                    label: s.direction.to_string(),
+                    kind: FieldKind::Combo(direction_options),
+                    default: "forward".to_string(),
+                },
+            ],
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate: Some(Box::new(validate)),
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let Some(bytes) = ops::parse_mib(&values[0]) else {
+            return;
+        };
+        let delta = if values[1] == "backward" {
+            -(bytes as i64)
+        } else {
+            bytes as i64
+        };
+        self.enqueue_operation(
+            OfflineOperation::MovePartition {
+                disk: reference,
+                partition: partition.number,
+                delta_bytes: delta,
+            },
+            true,
+        );
+    }
+
+    fn action_clone_partition(&mut self) {
+        let Some((disk, partition)) = self.selected_disk_partition() else {
+            return;
+        };
+        if partition.is_extended {
+            return;
+        }
+        let s = self.s();
+        let Some(source_reference) = require_disk_ref(self.hwnd, &disk, s) else {
+            return;
+        };
+        let destinations = disk_options(&self.disks, self.lang, Some(disk.index));
+        if destinations.is_empty() {
+            let message = s.no_destination.to_string();
+            let title = s.error_title.to_string();
+            error_box(self.hwnd, &message, &title);
+            return;
+        }
+        let default_dest = destinations[0].value.clone();
+        let dest_error = s.no_destination.to_string();
+        let part_error = s.invalid_dest_partition.to_string();
+        let validate = move |values: &[String]| {
+            if values.first().is_none_or(|value| value.is_empty()) {
+                return Err(dest_error.clone());
+            }
+            let partition_text = values.get(1).map(String::as_str).unwrap_or("").trim();
+            if !partition_text.is_empty()
+                && partition_text
+                    .parse::<u32>()
+                    .ok()
+                    .is_none_or(|number| number == 0)
+            {
+                return Err(part_error.clone());
+            }
+            Ok(())
+        };
+        let spec = DialogSpec {
+            title: sfmt(s.clone_title, &[partition.number.to_string()]),
+            fields: vec![
+                FieldSpec {
+                    label: s.destination_disk.to_string(),
+                    kind: FieldKind::Combo(destinations),
+                    default: default_dest,
+                },
+                FieldSpec {
+                    label: s.dest_partition_optional.to_string(),
+                    kind: FieldKind::Text,
+                    default: String::new(),
+                },
+                FieldSpec {
+                    label: s.clone_partition_name.to_string(),
+                    kind: FieldKind::Text,
+                    default: String::new(),
+                },
+            ],
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate: Some(Box::new(validate)),
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let Some(dest) = self
+            .disks
+            .iter()
+            .find(|candidate| candidate.index.to_string() == values[0])
+            .cloned()
+        else {
+            return;
+        };
+        let Some(dest_reference) = require_disk_ref(self.hwnd, &dest, s) else {
+            return;
+        };
+        let dest_partition = {
+            let text = values[1].trim();
+            if text.is_empty() {
+                None
+            } else {
+                text.parse::<u32>().ok().filter(|number| *number > 0)
+            }
+        };
+        let name = {
+            let text = values[2].trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(text.to_string())
+            }
+        };
+        let dest_desc = format!(
+            "{} ({})",
+            dest.name(self.lang),
+            format_size(dest.size_bytes)
+        );
+        let confirm_text = sfmt(
+            s.confirm_clone_partition,
+            &[
+                partition.number.to_string(),
+                format_size(partition.size_bytes),
+                dest_desc,
+            ],
+        );
+        let title = s.confirm_title.to_string();
+        if !confirm(self.hwnd, &confirm_text, &title, true) {
+            return;
+        }
+        self.enqueue_operation(
+            OfflineOperation::ClonePartition {
+                source_disk: source_reference,
+                source_partition: partition.number,
+                dest_disk: dest_reference,
+                dest_partition,
+                name,
+            },
+            false,
+        );
+    }
+
+    fn action_edit(&mut self) {
+        let Some((disk, partition)) = self.selected_disk_partition() else {
+            return;
+        };
+        let s = self.s();
+        let Some(reference) = require_disk_ref(self.hwnd, &disk, s) else {
+            return;
+        };
+        let (fields, validate, is_gpt): (Vec<FieldSpec>, Option<Validator>, bool) = match disk
+            .scheme
+        {
+            Scheme::Gpt => {
+                let gpt = gpt_options(self.lang);
+                let default_gpt = if gpt.iter().any(|option| option.value == partition.type_id) {
+                    partition.type_id.clone()
+                } else {
+                    gpt[0].value.clone()
+                };
+                let attr_error = s.invalid_attributes.to_string();
+                let validate = move |values: &[String]| {
+                    if ops::parse_u64_text(values.get(2).map(String::as_str).unwrap_or(""))
+                        .is_none()
+                    {
+                        return Err(attr_error.clone());
+                    }
+                    Ok(())
+                };
+                (
+                    vec![
+                        FieldSpec {
+                            label: s.edit_name.to_string(),
+                            kind: FieldKind::Text,
+                            default: partition.name.clone().unwrap_or_default(),
+                        },
+                        FieldSpec {
+                            label: s.gpt_type.to_string(),
+                            kind: FieldKind::Combo(gpt),
+                            default: default_gpt,
+                        },
+                        FieldSpec {
+                            label: s.edit_attributes.to_string(),
+                            kind: FieldKind::Text,
+                            default: format!("0x{:X}", partition.attributes.unwrap_or(0)),
+                        },
+                        FieldSpec {
+                            label: s.edit_hidden.to_string(),
+                            kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                            default: if partition.hidden { "true" } else { "false" }.to_string(),
+                        },
+                    ],
+                    Some(Box::new(validate) as Validator),
+                    true,
+                )
+            }
+            Scheme::Mbr => {
+                let type_error = s.invalid_mbr_type.to_string();
+                let validate = move |values: &[String]| {
+                    if ops::parse_mbr_type(values.first().map(String::as_str).unwrap_or(""))
+                        .is_none()
+                    {
+                        return Err(type_error.clone());
+                    }
+                    Ok(())
+                };
+                let mut fields = vec![FieldSpec {
+                    label: s.edit_mbr_type.to_string(),
+                    kind: FieldKind::Text,
+                    default: partition.type_id.clone(),
+                }];
+                if partition.number <= 4 {
+                    fields.push(FieldSpec {
+                        label: s.edit_active.to_string(),
+                        kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                        default: if partition.active == Some(true) {
+                            "true"
+                        } else {
+                            "false"
+                        }
+                        .to_string(),
+                    });
+                }
+                fields.push(FieldSpec {
+                    label: s.edit_hidden.to_string(),
+                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                    default: if partition.hidden { "true" } else { "false" }.to_string(),
+                });
+                (fields, Some(Box::new(validate) as Validator), false)
+            }
+            Scheme::Unknown => return,
+        };
+        let spec = DialogSpec {
+            title: sfmt(s.edit_title, &[partition.number.to_string()]),
+            fields,
+            ok: s.ok.to_string(),
+            cancel: s.cancel.to_string(),
+            error_title: s.error_title.to_string(),
+            validate,
+        };
+        let Some(values) = self.open_dialog(spec) else {
+            return;
+        };
+        let update = if is_gpt {
+            let Some(guid) = gpt::parse_guid(&values[1]) else {
+                return;
+            };
+            let Some(attributes) = ops::parse_u64_text(&values[2]) else {
+                return;
+            };
+            PartitionMetadataUpdate {
+                name: Some(values[0].trim().to_string()),
+                gpt_type_guid: Some(guid),
+                attributes: Some(attributes),
+                mbr_type: None,
+                active: None,
+                hidden: Some(bool_value(&values[3])),
+            }
+        } else {
+            let Some(mbr_type) = ops::parse_mbr_type(&values[0]) else {
+                return;
+            };
+            let primary = partition.number <= 4;
+            let (active, hidden_index) = if primary {
+                (Some(bool_value(&values[1])), 2)
+            } else {
+                (None, 1)
+            };
+            PartitionMetadataUpdate {
+                name: None,
+                gpt_type_guid: None,
+                attributes: None,
+                mbr_type: Some(mbr_type),
+                active,
+                hidden: Some(bool_value(&values[hidden_index])),
+            }
+        };
+        self.enqueue_operation(
+            OfflineOperation::EditPartition {
+                disk: reference,
+                partition: partition.number,
+                update,
+            },
+            false,
+        );
+    }
+
     fn action_apply(&mut self) {
         let pending = self.queue.pending_count();
         if pending == 0 {
@@ -820,6 +1700,10 @@ impl AppState {
             return;
         }
         let path = self.queue_path.clone();
+        let progress_path = path.with_file_name("progress.json");
+        let _ = std::fs::remove_file(&progress_path);
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel_flag.clone();
         let shared = Arc::new(Mutex::new(WorkerState {
             done: false,
             outcome: None,
@@ -831,7 +1715,7 @@ impl AppState {
         std::thread::spawn(move || {
             let options = OfflineRunOptions {
                 queue_path: path.clone(),
-                progress_path: Some(path.with_file_name("progress.json")),
+                progress_path: Some(progress_path),
                 retry_failed: false,
                 dry_run: false,
             };
@@ -841,7 +1725,10 @@ impl AppState {
                 }
                 append_log(&log_path, message);
             };
-            let outcome = run_offline_queue(&options, &mut log).map_err(|err| err.to_string());
+            let outcome = run_offline_queue_with_cancel(&options, &mut log, &|| {
+                worker_cancel.load(Ordering::SeqCst)
+            })
+            .map_err(|err| err.to_string());
             let queue_after = OfflineQueue::load(&path).ok();
             if let Ok(mut state) = worker_shared.lock() {
                 state.done = true;
@@ -850,6 +1737,8 @@ impl AppState {
             }
         });
         self.worker = Some(shared);
+        self.cancel_flag = Some(cancel_flag);
+        self.progress = None;
         self.busy = true;
         self.status = self.s().applying.to_string();
         self.error = None;
@@ -882,17 +1771,27 @@ impl AppState {
             }
         };
         if !done {
+            let progress_path = self.queue_path.with_file_name("progress.json");
+            self.progress = std::fs::read(&progress_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<OfflineProgress>(&bytes).ok());
             if let Some(last) = last_log
                 && self.status != last
             {
                 self.status = last;
-                self.invalidate();
             }
+            self.invalidate();
             return;
         }
         unsafe {
             KillTimer(self.hwnd, TIMER_WORKER);
         }
+        let _ = std::fs::remove_file(self.queue_path.with_file_name("progress.json"));
+        let cancel_requested = self
+            .cancel_flag
+            .take()
+            .is_some_and(|flag| flag.load(Ordering::SeqCst));
+        self.progress = None;
         self.busy = false;
         self.worker = None;
         let s = self.s();
@@ -902,25 +1801,46 @@ impl AppState {
                     if let Some(queue) = queue_after {
                         self.queue = queue;
                     }
-                    let detail = self
-                        .queue
-                        .operations
-                        .iter()
-                        .find(|entry| entry.state == OfflineState::Failed)
-                        .and_then(|entry| entry.error.clone())
-                        .or_else(|| {
+                    if cancel_requested {
+                        if let Some(id) =
                             self.queue
                                 .operations
                                 .iter()
-                                .find(|entry| entry.state == OfflineState::Failed)
-                                .and_then(|entry| entry.result.clone())
-                        })
-                        .or(last_log)
-                        .unwrap_or_else(|| "error".to_string());
-                    let message = sfmt(s.status_apply_failed, &[detail]);
-                    self.error = Some(message);
-                    self.notice = None;
-                    self.status.clear();
+                                .find(|entry| {
+                                    entry.state == OfflineState::Failed
+                                        && entry.error.as_deref().is_some_and(|err| {
+                                            err.to_lowercase().contains("cancelad")
+                                        })
+                                })
+                                .map(|entry| entry.id)
+                        {
+                            let _ = self.queue.reset(Some(id));
+                            let _ = self.persist_queue();
+                        }
+                        self.notice = Some(s.status_cancelled.to_string());
+                        self.error = None;
+                        self.status.clear();
+                    } else {
+                        let detail = self
+                            .queue
+                            .operations
+                            .iter()
+                            .find(|entry| entry.state == OfflineState::Failed)
+                            .and_then(|entry| entry.error.clone())
+                            .or_else(|| {
+                                self.queue
+                                    .operations
+                                    .iter()
+                                    .find(|entry| entry.state == OfflineState::Failed)
+                                    .and_then(|entry| entry.result.clone())
+                            })
+                            .or(last_log)
+                            .unwrap_or_else(|| "error".to_string());
+                        let message = sfmt(s.status_apply_failed, &[detail]);
+                        self.error = Some(message);
+                        self.notice = None;
+                        self.status.clear();
+                    }
                 } else {
                     self.queue.operations.clear();
                     self.queue.next_id = 1;
@@ -946,9 +1866,14 @@ impl AppState {
                 if let Some(queue) = queue_after {
                     self.queue = queue;
                 }
-                let message = sfmt(s.status_apply_failed, &[err]);
-                self.error = Some(message);
-                self.notice = None;
+                if cancel_requested {
+                    self.notice = Some(s.status_cancelled.to_string());
+                    self.error = None;
+                } else {
+                    let message = sfmt(s.status_apply_failed, &[err]);
+                    self.error = Some(message);
+                    self.notice = None;
+                }
                 self.status.clear();
                 self.refresh_disks(false);
             }
@@ -999,7 +1924,7 @@ unsafe extern "system" fn wnd_proc(
             if !info.is_null() {
                 unsafe {
                     (*info).ptMinTrackSize.x = 900;
-                    (*info).ptMinTrackSize.y = 620;
+                    (*info).ptMinTrackSize.y = 560;
                 }
             }
             0
@@ -1104,8 +2029,8 @@ fn main() {
             WS_OVERLAPPEDWINDOW | WS_VSCROLL,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1220,
-            900,
+            1000,
+            720,
             null_mut(),
             null_mut(),
             hinstance,

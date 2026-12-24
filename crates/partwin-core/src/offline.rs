@@ -180,6 +180,10 @@ pub enum OfflineOperation {
         disk: OfflineDiskRef,
         scheme: String,
     },
+    FormatDisk {
+        disk: OfflineDiskRef,
+        scheme: String,
+    },
     CreatePartition {
         disk: OfflineDiskRef,
         options: CreatePartitionOptions,
@@ -277,6 +281,11 @@ impl OfflineOperation {
             ),
             OfflineOperation::ConvertScheme { disk, scheme } => format!(
                 "convertir {} a {}",
+                disk.describe(),
+                scheme.to_uppercase()
+            ),
+            OfflineOperation::FormatDisk { disk, scheme } => format!(
+                "formatear {} como {}",
                 disk.describe(),
                 scheme.to_uppercase()
             ),
@@ -465,6 +474,14 @@ fn execute_operation(
             Ok(format!(
                 "disco convertido de {} a {} ({} particiones)",
                 outcome.from, outcome.to, outcome.partitions
+            ))
+        }
+        OfflineOperation::FormatDisk { disk, scheme } => {
+            let index = resolve_disk_ref(disk)?;
+            service::format_physical_disk(index, scheme)?;
+            Ok(format!(
+                "disco formateado como {}",
+                scheme.to_uppercase()
             ))
         }
         OfflineOperation::CreatePartition { disk, options } => {
@@ -884,6 +901,16 @@ pub fn run_offline_queue(
     options: &OfflineRunOptions,
     log: &mut dyn FnMut(&str),
 ) -> Result<OfflineRunReport> {
+    run_offline_queue_with_cancel(options, log, &|| false)
+}
+
+/// Like [`run_offline_queue`], with a cancellation callback checked between
+/// operations and passed to operations that support cancellation (copy/move).
+pub fn run_offline_queue_with_cancel(
+    options: &OfflineRunOptions,
+    log: &mut dyn FnMut(&str),
+    cancel: &dyn Fn() -> bool,
+) -> Result<OfflineRunReport> {
     let mut queue = OfflineQueue::load(&options.queue_path)?;
     if options.dry_run {
         for entry in &queue.operations {
@@ -917,6 +944,10 @@ pub fn run_offline_queue(
         .collect();
     let mut report = OfflineRunReport::default();
     for id in ids {
+        if cancel() {
+            log("cancelado por el usuario; las operaciones pendientes se conservan");
+            break;
+        }
         let Some(index) = queue.operations.iter().position(|entry| entry.id == id) else {
             continue;
         };
@@ -953,8 +984,7 @@ pub fn run_offline_queue(
                 }
             }
         };
-        let cancel = || false;
-        let outcome = execute_operation(&operation, &mut progress, &cancel);
+        let outcome = execute_operation(&operation, &mut progress, cancel);
         let entry = &mut queue.operations[index];
         match outcome {
             Ok(summary) => {
@@ -1020,6 +1050,22 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let loaded = OfflineQueue::load(&path).unwrap();
         assert_eq!(loaded.operations.len(), 1);
+        assert_eq!(loaded.operations[0].state, OfflineState::Pending);
+    }
+
+    #[test]
+    fn cancel_before_operation_keeps_pending() {
+        let path = temp_path("cancel");
+        let mut queue = OfflineQueue::default();
+        queue.enqueue(sample_operation());
+        queue.save_atomic(&path).unwrap();
+        let options = OfflineRunOptions::new(path.clone());
+        let mut log = |_message: &str| {};
+        let report =
+            run_offline_queue_with_cancel(&options, &mut log, &|| true).unwrap();
+        assert_eq!(report.processed, 0);
+        assert_eq!(report.pending, 1);
+        let loaded = OfflineQueue::load(&path).unwrap();
         assert_eq!(loaded.operations[0].state, OfflineState::Pending);
     }
 

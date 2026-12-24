@@ -1,7 +1,10 @@
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
-use partwin_core::offline::{OfflineQueue, OfflineRunReport, OfflineState, find_agent_queue_path};
+use partwin_core::offline::{
+    OfflineProgress, OfflineQueue, OfflineRunReport, OfflineState, find_agent_queue_path,
+};
 use windows_sys::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
     BitBlt, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, HDC, IntersectClipRect, InvalidateRect, RestoreDC,
@@ -29,15 +32,33 @@ pub struct WorkerState {
 pub enum Action {
     Refresh,
     Reboot,
+    Diagnostics,
+    RestoreBackup,
     Create(u32),
+    FormatDisk { disk_index: u32, scheme: Scheme },
     Convert { disk_index: u32, target: Scheme },
+    CloneDisk(u32),
+    BackupDisk(u32),
     Resize,
+    Move,
+    Clone,
+    Backup,
+    Edit,
     FormatFs,
     Label,
     Letter,
     Delete,
     ApplyQueue,
+    CancelApply,
     DiscardQueue,
+    RemoveQueue(u64),
+}
+
+pub fn is_header_action(action: Action) -> bool {
+    matches!(
+        action,
+        Action::Refresh | Action::Reboot | Action::Diagnostics | Action::RestoreBackup
+    )
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +167,8 @@ pub struct AppState {
     pub error: Option<String>,
     pub notice: Option<String>,
     pub hover: Option<Action>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+    pub progress: Option<OfflineProgress>,
 }
 
 impl AppState {
@@ -163,8 +186,8 @@ impl AppState {
             layout: LayoutState::empty(),
             scroll: 0,
             max_scroll: 0,
-            client_width: 1200,
-            client_height: 900,
+            client_width: 1000,
+            client_height: 700,
             drag: None,
             busy: false,
             worker: None,
@@ -172,6 +195,8 @@ impl AppState {
             error: None,
             notice: None,
             hover: None,
+            cancel_flag: None,
+            progress: None,
         }
     }
 
@@ -287,39 +312,39 @@ impl AppState {
     }
 
     fn compute_layout(&self) -> LayoutState {
-        let s = self.s();
+        let _ = self.s();
         let width = self.client_width;
         let height = self.client_height;
         let mut buttons: Vec<ButtonHit> = Vec::new();
         let mut segments: Vec<SegmentHit> = Vec::new();
 
-        let reboot_width = 108;
+        let reboot_width = 104;
         let refresh_width = 104;
-        let gap = 8;
+        let diagnostics_width = 126;
+        let restore_width = 152;
+        let gap = 6;
         let reboot_left = width - 24 - reboot_width;
         let refresh_left = reboot_left - gap - refresh_width;
-        buttons.push(ButtonHit {
-            rect: RECT {
-                left: refresh_left,
-                top: 16,
-                right: refresh_left + refresh_width,
-                bottom: 48,
-            },
-            action: Action::Refresh,
-            enabled: !self.busy,
-            kind: ButtonKind::Normal,
-        });
-        buttons.push(ButtonHit {
-            rect: RECT {
-                left: reboot_left,
-                top: 16,
-                right: reboot_left + reboot_width,
-                bottom: 48,
-            },
-            action: Action::Reboot,
-            enabled: !self.busy,
-            kind: ButtonKind::Normal,
-        });
+        let diagnostics_left = refresh_left - gap - diagnostics_width;
+        let restore_left = diagnostics_left - gap - restore_width;
+        for (left, button_width, action) in [
+            (restore_left, restore_width, Action::RestoreBackup),
+            (diagnostics_left, diagnostics_width, Action::Diagnostics),
+            (refresh_left, refresh_width, Action::Refresh),
+            (reboot_left, reboot_width, Action::Reboot),
+        ] {
+            buttons.push(ButtonHit {
+                rect: RECT {
+                    left,
+                    top: 16,
+                    right: left + button_width,
+                    bottom: 48,
+                },
+                action,
+                enabled: !self.busy,
+                kind: ButtonKind::Normal,
+            });
+        }
 
         let status_rect = RECT {
             left: 24,
@@ -358,40 +383,75 @@ impl AppState {
                 };
 
                 let actions_top = panel_top + 58;
-                let create_rect = RECT {
-                    left: panel_left + 16,
-                    top: actions_top,
-                    right: panel_left + 16 + 158,
-                    bottom: actions_top + 28,
-                };
-                buttons.push(ButtonHit {
-                    rect: create_rect,
-                    action: Action::Create(disk.index),
-                    enabled: !self.busy && disk.reference.is_some(),
-                    kind: ButtonKind::Primary,
-                });
+                let has_ref = disk.reference.is_some() && !self.busy;
+                let mut action_x = panel_left + 16;
+                let mut add_disk_button =
+                    |width: i32, action: Action, enabled: bool, kind: ButtonKind| {
+                        buttons.push(ButtonHit {
+                            rect: RECT {
+                                left: action_x,
+                                top: actions_top,
+                                right: action_x + width,
+                                bottom: actions_top + 28,
+                            },
+                            action,
+                            enabled,
+                            kind,
+                        });
+                        action_x += width + 6;
+                    };
+                add_disk_button(
+                    124,
+                    Action::Create(disk.index),
+                    has_ref,
+                    ButtonKind::Primary,
+                );
+                add_disk_button(
+                    108,
+                    Action::FormatDisk {
+                        disk_index: disk.index,
+                        scheme: Scheme::Gpt,
+                    },
+                    has_ref,
+                    ButtonKind::Normal,
+                );
+                add_disk_button(
+                    108,
+                    Action::FormatDisk {
+                        disk_index: disk.index,
+                        scheme: Scheme::Mbr,
+                    },
+                    has_ref,
+                    ButtonKind::Normal,
+                );
                 if disk.scheme != Scheme::Unknown {
                     let target = if disk.scheme == Scheme::Gpt {
                         Scheme::Mbr
                     } else {
                         Scheme::Gpt
                     };
-                    let convert_rect = RECT {
-                        left: create_rect.right + 8,
-                        top: actions_top,
-                        right: create_rect.right + 8 + 172,
-                        bottom: actions_top + 28,
-                    };
-                    buttons.push(ButtonHit {
-                        rect: convert_rect,
-                        action: Action::Convert {
+                    add_disk_button(
+                        138,
+                        Action::Convert {
                             disk_index: disk.index,
                             target,
                         },
-                        enabled: !self.busy && disk.reference.is_some(),
-                        kind: ButtonKind::Normal,
-                    });
+                        has_ref,
+                        ButtonKind::Normal,
+                    );
                 }
+                add_disk_button(
+                    108,
+                    Action::CloneDisk(disk.index),
+                    has_ref,
+                    ButtonKind::Normal,
+                );
+                add_disk_button(
+                    114,
+                    Action::BackupDisk(disk.index),
+                    has_ref,
+                    ButtonKind::Normal,
+                );
 
                 let bar = RECT {
                     left: panel_left + 16,
@@ -426,37 +486,21 @@ impl AppState {
                                 enabled,
                                 kind,
                             });
-                            x += width + 8;
+                            x += width + 6;
                         };
-                    let has_ref = disk.reference.is_some() && !self.busy;
                     let extended = selected_number
                         .and_then(|number| disk.partition(number))
                         .is_some_and(|part| part.is_extended);
-                    add_partition_button(
-                        118,
-                        Action::Resize,
-                        has_ref && !extended,
-                        ButtonKind::Normal,
-                    );
-                    add_partition_button(
-                        100,
-                        Action::FormatFs,
-                        has_ref && !extended,
-                        ButtonKind::Danger,
-                    );
-                    add_partition_button(
-                        92,
-                        Action::Label,
-                        has_ref && !extended,
-                        ButtonKind::Normal,
-                    );
-                    add_partition_button(
-                        88,
-                        Action::Letter,
-                        has_ref && !extended,
-                        ButtonKind::Normal,
-                    );
-                    add_partition_button(96, Action::Delete, has_ref, ButtonKind::Danger);
+                    let can_partition = has_ref && !extended;
+                    add_partition_button(64, Action::Clone, can_partition, ButtonKind::Normal);
+                    add_partition_button(72, Action::Backup, can_partition, ButtonKind::Normal);
+                    add_partition_button(56, Action::Edit, can_partition, ButtonKind::Normal);
+                    add_partition_button(108, Action::Resize, can_partition, ButtonKind::Normal);
+                    add_partition_button(60, Action::Move, can_partition, ButtonKind::Normal);
+                    add_partition_button(56, Action::Letter, can_partition, ButtonKind::Normal);
+                    add_partition_button(62, Action::Label, can_partition, ButtonKind::Normal);
+                    add_partition_button(86, Action::FormatFs, can_partition, ButtonKind::Danger);
+                    add_partition_button(76, Action::Delete, has_ref, ButtonKind::Danger);
                 }
 
                 disks_geom.push(DiskGeom {
@@ -499,11 +543,13 @@ impl AppState {
         };
 
         let apply_width = 154;
+        let cancel_width = 96;
         let discard_width = 138;
         let button_y = queue_top + 10;
         let apply_right = queue_right - 14;
         let apply_left = apply_right - apply_width;
-        let discard_left = apply_left - 8 - discard_width;
+        let cancel_left = apply_left - gap - cancel_width;
+        let discard_left = cancel_left - gap - discard_width;
         let pending = self.queue.pending_count();
         buttons.push(ButtonHit {
             rect: RECT {
@@ -518,6 +564,17 @@ impl AppState {
         });
         buttons.push(ButtonHit {
             rect: RECT {
+                left: cancel_left,
+                top: button_y,
+                right: cancel_left + cancel_width,
+                bottom: button_y + 28,
+            },
+            action: Action::CancelApply,
+            enabled: self.busy,
+            kind: ButtonKind::Normal,
+        });
+        buttons.push(ButtonHit {
+            rect: RECT {
                 left: apply_left,
                 top: button_y,
                 right: apply_right,
@@ -527,9 +584,23 @@ impl AppState {
             enabled: !self.busy && pending > 0,
             kind: ButtonKind::Primary,
         });
+        let mut entry_y = entries_y;
+        for (entry, entry_height) in self.queue.operations.iter().zip(entry_heights.iter()) {
+            buttons.push(ButtonHit {
+                rect: RECT {
+                    left: queue_right - 14 - 62,
+                    top: entry_y,
+                    right: queue_right - 14,
+                    bottom: entry_y + 20,
+                },
+                action: Action::RemoveQueue(entry.id),
+                enabled: !self.busy,
+                kind: ButtonKind::Normal,
+            });
+            entry_y += *entry_height;
+        }
 
         let content_height = (queue_bottom - viewport.top + self.scroll).max(0);
-        let _ = s;
         LayoutState {
             viewport,
             content_height,
@@ -548,18 +619,32 @@ impl AppState {
         match action {
             Action::Refresh => s.refresh.to_string(),
             Action::Reboot => s.reboot.to_string(),
+            Action::Diagnostics => s.diagnostics.to_string(),
+            Action::RestoreBackup => s.restore_backup.to_string(),
             Action::Create(_) => s.create_partition.to_string(),
+            Action::FormatDisk { scheme, .. } => match scheme {
+                Scheme::Gpt => s.format_gpt.to_string(),
+                _ => s.format_mbr.to_string(),
+            },
             Action::Convert { target, .. } => match target {
                 Scheme::Gpt => s.convert_to_gpt.to_string(),
                 _ => s.convert_to_mbr.to_string(),
             },
+            Action::CloneDisk(_) => s.clone_disk.to_string(),
+            Action::BackupDisk(_) => s.backup_disk.to_string(),
             Action::Resize => s.resize.to_string(),
+            Action::Move => s.move_action.to_string(),
+            Action::Clone => s.clone.to_string(),
+            Action::Backup => s.backup.to_string(),
+            Action::Edit => s.edit.to_string(),
             Action::FormatFs => s.format.to_string(),
             Action::Label => s.label.to_string(),
             Action::Letter => s.letter.to_string(),
             Action::Delete => s.delete.to_string(),
             Action::ApplyQueue => s.apply_changes.to_string(),
+            Action::CancelApply => s.cancel.to_string(),
             Action::DiscardQueue => s.discard_queue.to_string(),
+            Action::RemoveQueue(_) => s.remove.to_string(),
         }
     }
 
@@ -621,10 +706,11 @@ impl AppState {
         draw::fill_rect(mem, &client, draw::BG);
 
         let s = self.s();
+        let heading_right = (width - 548).max(320);
         let title_rect = RECT {
             left: 24,
             top: 8,
-            right: width - 240,
+            right: heading_right,
             bottom: 42,
         };
         draw::draw_text_line(
@@ -638,14 +724,15 @@ impl AppState {
         let subtitle_rect = RECT {
             left: 24,
             top: 41,
-            right: width - 240,
+            right: heading_right,
             bottom: 60,
         };
+        let subtitle = format!("{} · v{}", s.subtitle, env!("CARGO_PKG_VERSION"));
         draw::draw_text_line(
             mem,
             fonts.small,
             &subtitle_rect,
-            s.subtitle,
+            &subtitle,
             draw::MUTED,
             text_left_color(&subtitle_rect),
         );
@@ -663,12 +750,38 @@ impl AppState {
             (draw::PANEL, draw::PANEL_BORDER, draw::MUTED)
         };
         draw::round_rect(mem, &self.layout.status_rect, 10, status_bg, status_border);
-        let status_inner = RECT {
+        let mut status_inner = RECT {
             left: self.layout.status_rect.left + 12,
             top: self.layout.status_rect.top + 2,
             right: self.layout.status_rect.right - 12,
             bottom: self.layout.status_rect.bottom - 2,
         };
+        if self.busy
+            && let Some(progress) = &self.progress
+            && progress.total_bytes > 0
+        {
+            let bar_rect = RECT {
+                left: self.layout.status_rect.right - 242,
+                top: self.layout.status_rect.top + 11,
+                right: self.layout.status_rect.right - 12,
+                bottom: self.layout.status_rect.top + 23,
+            };
+            status_inner.right = bar_rect.left - 10;
+            draw::round_rect(mem, &bar_rect, 6, draw::FIELD_BG, draw::PANEL_BORDER);
+            let ratio = (progress.completed_bytes.min(progress.total_bytes) as f64
+                / progress.total_bytes as f64)
+                .clamp(0.0, 1.0);
+            let fill_width = ((bar_rect.right - bar_rect.left - 2) as f64 * ratio).round() as i32;
+            if fill_width > 0 {
+                let fill_rect = RECT {
+                    left: bar_rect.left + 1,
+                    top: bar_rect.top + 1,
+                    right: bar_rect.left + 1 + fill_width,
+                    bottom: bar_rect.bottom - 1,
+                };
+                draw::round_rect(mem, &fill_rect, 5, draw::PRIMARY_BG, draw::PRIMARY_BORDER);
+            }
+        }
         draw::draw_text_line(
             mem,
             fonts.body,
@@ -1022,7 +1135,7 @@ impl AppState {
         let queue_title_rect = RECT {
             left: self.layout.queue_panel.left + 14,
             top: self.layout.queue_panel.top + 10,
-            right: self.layout.queue_panel.right - 330,
+            right: self.layout.queue_panel.right - 420,
             bottom: self.layout.queue_panel.top + 34,
         };
         let queue_title = sfmt(s.queue_title, &[self.queue.operations.len().to_string()]);
@@ -1039,7 +1152,7 @@ impl AppState {
             let empty_rect = RECT {
                 left: self.layout.queue_panel.left + 14,
                 top: entry_y,
-                right: self.layout.queue_panel.right - 14,
+                right: self.layout.queue_panel.right - 86,
                 bottom: entry_y + 20,
             };
             draw::draw_text_line(
@@ -1070,7 +1183,7 @@ impl AppState {
             let line_rect = RECT {
                 left: self.layout.queue_panel.left + 14,
                 top: entry_y,
-                right: self.layout.queue_panel.right - 14,
+                right: self.layout.queue_panel.right - 86,
                 bottom: entry_y + 20,
             };
             draw::draw_text_line(
@@ -1090,7 +1203,7 @@ impl AppState {
                 let detail_rect = RECT {
                     left: self.layout.queue_panel.left + 26,
                     top: entry_y + 20,
-                    right: self.layout.queue_panel.right - 14,
+                    right: self.layout.queue_panel.right - 86,
                     bottom: entry_y + 36,
                 };
                 draw::draw_text_line(
@@ -1134,7 +1247,7 @@ impl AppState {
 
     fn paint_buttons(&self, hdc: HDC, fonts: &Fonts, header: bool) {
         for button in &self.layout.buttons {
-            let is_header = matches!(button.action, Action::Refresh | Action::Reboot);
+            let is_header = is_header_action(button.action);
             if is_header != header {
                 continue;
             }
