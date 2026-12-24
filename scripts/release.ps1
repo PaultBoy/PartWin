@@ -86,8 +86,8 @@ if (-not $SkipTests) {
 }
 
 if (-not $SkipPortable) {
-    Write-Step "Compilando CLI y agente (release)"
-    Invoke-External "cargo build release CLI/agente" { cargo build --release -p partwin-cli -p partwin-agent }
+    Write-Step "Compilando CLI, agente y UI WinPE (release)"
+    Invoke-External "cargo build release CLI/agente/UI WinPE" { cargo build --release -p partwin-cli -p partwin-agent -p partwin-winpe-ui }
 }
 
 $cert = $null
@@ -163,14 +163,15 @@ if (-not $SkipWinpe) {
     Write-Step "Generando imagen WinPE autoarrancable"
     $agentExe = Join-Path $root "target\release\partwin-agent.exe"
     $cliExe = Join-Path $root "target\release\partwin.exe"
-    if (-not (Test-Path $agentExe) -or -not (Test-Path $cliExe)) {
-        throw "Faltan partwin-agent.exe/partwin.exe en target\release para generar la imagen WinPE"
+    $uiExe = Join-Path $root "target\release\partwin-winpe-ui.exe"
+    if (-not (Test-Path $agentExe) -or -not (Test-Path $cliExe) -or -not (Test-Path $uiExe)) {
+        throw "Faltan partwin-agent.exe/partwin.exe/partwin-winpe-ui.exe en target\release para generar la imagen WinPE"
     }
     $winpeTemp = Join-Path ([System.IO.Path]::GetTempPath()) ("PartWinReleaseWinPE-" + [guid]::NewGuid().ToString("N"))
     New-Item -ItemType Directory -Force -Path $winpeTemp | Out-Null
     $winpeIsoName = "PartWin_${version}_x64_WinPE.iso"
     $isoTarget = Join-Path $winpeTemp $winpeIsoName
-    & (Join-Path $root "scripts\winpe\build-winpe.ps1") -AgentPath $agentExe -CliPath $cliExe -WorkDir (Join-Path $winpeTemp "work") -IsoPath $isoTarget -ShutdownCommand "wpeutil reboot"
+    & (Join-Path $root "scripts\winpe\build-winpe.ps1") -AgentPath $agentExe -CliPath $cliExe -UiPath $uiExe -WorkDir (Join-Path $winpeTemp "work") -IsoPath $isoTarget -ShutdownCommand "wpeutil reboot"
     if ($LASTEXITCODE -ne 0) {
         throw "build-winpe.ps1 falló con código $LASTEXITCODE"
     }

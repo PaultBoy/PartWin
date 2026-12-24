@@ -650,7 +650,8 @@ impl OfflineQueue {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
             Err(err) => return Err(err.into()),
         };
-        let queue: Self = serde_json::from_slice(&bytes)
+        let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+        let queue: Self = serde_json::from_slice(bytes)
             .map_err(|err| Error::Operation(format!("cola offline inválida: {err}")))?;
         if queue.version != 1 {
             return Err(Error::Operation(format!(
@@ -1007,6 +1008,19 @@ mod tests {
             partition: 1,
             label: "Datos".into(),
         }
+    }
+
+    #[test]
+    fn queue_load_accepts_utf8_bom() {
+        let path = temp_path("bom");
+        let mut queue = OfflineQueue::default();
+        queue.enqueue(sample_operation());
+        let mut bytes = vec![0xEF, 0xBB, 0xBF];
+        bytes.extend_from_slice(&serde_json::to_vec(&queue).unwrap());
+        std::fs::write(&path, bytes).unwrap();
+        let loaded = OfflineQueue::load(&path).unwrap();
+        assert_eq!(loaded.operations.len(), 1);
+        assert_eq!(loaded.operations[0].state, OfflineState::Pending);
     }
 
     #[test]

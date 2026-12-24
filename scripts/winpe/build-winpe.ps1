@@ -1,6 +1,7 @@
 param(
     [string]$AgentPath = (Join-Path $PSScriptRoot "..\..\target\release\partwin-agent.exe"),
     [string]$CliPath = (Join-Path $PSScriptRoot "..\..\target\release\partwin.exe"),
+    [string]$UiPath = (Join-Path $PSScriptRoot "..\..\target\release\partwin-winpe-ui.exe"),
     [string]$WorkDir = (Join-Path $env:TEMP "PartWinWinPE"),
     [string]$IsoPath = (Join-Path $PSScriptRoot "..\..\partwin-winpe.iso"),
     [string]$ShutdownCommand = "wpeutil reboot"
@@ -39,6 +40,18 @@ if ($PSBoundParameters.ContainsKey("CliPath") -and -not $includeCli) {
 if (-not $includeCli) {
     Write-Warning "No se encontró partwin.exe en $CliPath; la ISO incluirá solo partwin-agent.exe."
 }
+$includeUi = $UiPath -and (Test-Path $UiPath)
+if ($PSBoundParameters.ContainsKey("UiPath") -and -not $includeUi) {
+    throw "No se encontró partwin-winpe-ui.exe en $UiPath. Compilalo con: cargo build --release -p partwin-winpe-ui"
+}
+if ($includeUi) {
+    $uiText = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes($UiPath))
+    if ($uiText -match 'vcruntime140\.dll|api-ms-win-crt-') {
+        throw "partwin-winpe-ui.exe depende de la CRT dinámica, que WinPE no incluye. Recompilalo con: cargo build --release -p partwin-winpe-ui (usa .cargo/config.toml con crt-static)."
+    }
+} else {
+    Write-Warning "No se encontró partwin-winpe-ui.exe en $UiPath; la ISO arrancará sin interfaz gráfica (solo agente/CLI)."
+}
 
 $adkBase = Split-Path $root -Parent
 $env:WinPERoot = $root
@@ -76,6 +89,10 @@ try {
         Copy-Item $CliPath (Join-Path $system32 "partwin.exe") -Force
         Copy-Item $CliPath (Join-Path $mountDir "partwin.exe") -Force
     }
+    if ($includeUi) {
+        Copy-Item $UiPath (Join-Path $system32 "partwin-winpe-ui.exe") -Force
+        Copy-Item $UiPath (Join-Path $mountDir "partwin-winpe-ui.exe") -Force
+    }
 
     $startnet = @"
 @echo off
@@ -98,7 +115,12 @@ diskpart /s X:\partwin-wait.txt >nul 2>&1
 goto retry
 :notfound
 echo No se encontró ProgramData\PartWin\offline\queue.json en ninguna unidad.
-echo Ejecutá partwin offline add-... desde Windows antes de arrancar WinPE.
+if exist "%SystemRoot%\System32\partwin-winpe-ui.exe" (
+  echo Iniciando la interfaz gráfica de PartWin...
+  "%SystemRoot%\System32\partwin-winpe-ui.exe"
+) else (
+  echo Ejecutá partwin offline add-... desde Windows antes de arrancar WinPE.
+)
 goto done
 :found
 echo Ejecutando cola offline: %QUEUE%
@@ -122,6 +144,9 @@ if ($LASTEXITCODE -ne 0) {
 Copy-Item $AgentPath (Join-Path $mediaDir "partwin-agent.exe") -Force
 if ($includeCli) {
     Copy-Item $CliPath (Join-Path $mediaDir "partwin.exe") -Force
+}
+if ($includeUi) {
+    Copy-Item $UiPath (Join-Path $mediaDir "partwin-winpe-ui.exe") -Force
 }
 
 Write-Host "Generando imagen ISO en $IsoPath..."

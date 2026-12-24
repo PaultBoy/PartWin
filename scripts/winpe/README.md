@@ -1,25 +1,41 @@
-# PartWin WinPE (P6)
+# PartWin WinPE
 
-Guía para ejecutar `partwin-agent` desde Windows PE y aplicar operaciones encoladas sobre el disco del sistema.
+Guía para usar PartWin desde Windows PE: interfaz gráfica autoarrancable para administrar particiones y `partwin-agent` para aplicar operaciones encoladas desde Windows.
 
 ## Requisitos
 
 - Windows ADK + complemento **Windows PE** para la versión de Windows (incluye `copype.cmd` y `MakeWinPEMedia.cmd`).
-- `cargo build --release -p partwin-agent`. El repositorio configura CRT estática para `x86_64-pc-windows-msvc` en `.cargo/config.toml`, de modo que `partwin-agent.exe` no requiere `vcruntime140.dll` ni las API sets UCRT (ausentes en WinPE). `build-winpe.ps1` rechaza un agente con CRT dinámica. Restart Manager (`rstrtmgr.dll`, también ausente en WinPE) se carga dinámicamente solo si se usa `--close-handles`.
+- `cargo build --release -p partwin-agent -p partwin-cli -p partwin-winpe-ui`. El repositorio configura CRT estática para `x86_64-pc-windows-msvc` en `.cargo/config.toml`, de modo que los ejecutables no requieren `vcruntime140.dll` ni las API sets UCRT (ausentes en WinPE). `build-winpe.ps1` rechaza binarios con CRT dinámica. La interfaz gráfica es una aplicación Win32 nativa (GDI/user32), sin WebView2 ni .NET. Restart Manager (`rstrtmgr.dll`, también ausente en WinPE) se carga dinámicamente solo si se usa `--close-handles`.
 
 ## Construir la imagen WinPE
 
 ```powershell
-cargo build --release -p partwin-agent
+cargo build --release -p partwin-agent -p partwin-cli -p partwin-winpe-ui
 powershell -ExecutionPolicy Bypass -File scripts\winpe\build-winpe.ps1
 ```
 
 El script:
 
 1. Copia los archivos base de WinPE (`copype amd64`).
-2. Copia `partwin-agent.exe` y (si existe `-CliPath`, por defecto `target\release\partwin.exe`) `partwin.exe` a `Windows\System32` y a la raíz del medio.
-3. Genera `startnet.cmd`: ejecuta `wpeinit`, busca `ProgramData\PartWin\offline\queue.json` en las unidades disponibles (con reintentos y `diskpart rescan` mientras WinPE termina de montar los volúmenes), ejecuta el agente con log en `ProgramData\PartWin\offline\agent.log` y salida de consola en `agent-console.log`, y reinicia/shutdown según `-ShutdownCommand` (por defecto `wpeutil reboot`).
+2. Copia `partwin-agent.exe`, `partwin.exe` y `partwin-winpe-ui.exe` a `Windows\System32` y a la raíz del medio (las rutas se pueden cambiar con `-AgentPath`, `-CliPath` y `-UiPath`; si falta la UI se emite una advertencia y la ISO arranca sin interfaz gráfica).
+3. Genera `startnet.cmd`: ejecuta `wpeinit` y busca `ProgramData\PartWin\offline\queue.json` en las unidades disponibles (con reintentos y `diskpart rescan` mientras WinPE termina de montar los volúmenes).
+   - Si encuentra una cola offline, ejecuta `partwin-agent.exe` como antes (modo desatendido) y reinicia/apaga al terminar.
+   - Si no hay cola offline, inicia automáticamente `partwin-winpe-ui.exe` (interfaz gráfica). Al cerrarla o reiniciar desde la UI, `startnet.cmd` reinicia/apaga según `-ShutdownCommand` (por defecto `wpeutil reboot`).
 4. Genera la ISO `partwin-winpe.iso` (configurable con `-IsoPath`) y copia `partwin-winpe.wim` y `partwin-boot.sdi` junto a la ISO para programar el arranque.
+
+## Interfaz gráfica en WinPE
+
+La ISO incluye `partwin-winpe-ui.exe`, una interfaz Win32 nativa con el mismo diseño de barras por disco que la aplicación de escritorio:
+
+- Muestra cada disco físico como una barra proporcional con particiones, espacio libre, colores por tipo y particiones MBR extendidas/lógicas.
+- Detecta el idioma de Windows PE y muestra la interfaz en español o inglés.
+- Hacé clic en una partición para seleccionarla y ver sus datos; **arrastrala** para moverla visualmente (ajuste a 1 MiB, respetando espacio libre y límites del disco) o usá las acciones del panel: **Redimensionar**, **Formatear**, **Etiqueta**, **Letra** y **Eliminar**.
+- Acciones por disco: **Crear partición** (tamaño en MiB; nombre para GPT o tipo MBR) y **Convertir a MBR/GPT**.
+- Los cambios se agregan a una cola visible; **Aplicar cambios** los ejecuta en orden con confirmación y **Descartar cola** los elimina. Si una operación falla, la cola se detiene y se muestra el error.
+- La cola de la sesión se guarda en `X:\PartWin\offline\queue.json` (o en la cola existente si se lanzó manualmente con una) y las operaciones se ejecutan con el mismo motor `run_offline_queue` del agente, con log en `gui.log`.
+- **Actualizar** vuelve a leer los discos (F5) y **Reiniciar** reinicia el equipo con confirmación. Al cerrar la ventana con cambios pendientes se pide confirmación.
+
+La interfaz opera sobre discos físicos (no imágenes) y no duplica todas las acciones de la app de escritorio (por ejemplo, clonado/backup/restore siguen disponibles desde la CLI o la cola offline creada en Windows). Si preferís el flujo desatendido, encolá las operaciones con `partwin offline add-...` antes de arrancar: la presencia de `queue.json` hace que WinPE ejecute el agente automáticamente sin abrir la GUI.
 
 ## Programar el próximo arranque en WinPE
 
@@ -59,10 +75,10 @@ La cola se guarda en `%ProgramData%\PartWin\offline\queue.json`. Cada operación
 
 ## Arrancar en WinPE y volver a Windows
 
-1. Arrancar la máquina/VM desde la ISO/USB de WinPE.
-2. `startnet.cmd` ejecuta `partwin-agent`, que procesa la cola y escribe progreso en `ProgramData\PartWin\offline\progress.json` y log en `agent.log`.
-3. El agente reinicia al terminar (configurable al construir la ISO).
-4. De vuelta en Windows, revisar `partwin offline list` para ver el resultado de cada operación.
+- **Sin cola offline**: `startnet.cmd` inicia `partwin-winpe-ui.exe`; administrá las particiones desde la interfaz gráfica, aplicá los cambios y reiniciá desde la UI o cerrá la ventana para que WinPE reinicie.
+- **Con cola offline** (`partwin offline add-...` desde Windows): `startnet.cmd` ejecuta `partwin-agent`, que procesa la cola y escribe progreso en `ProgramData\PartWin\offline\progress.json` y log en `agent.log`, sin abrir la interfaz gráfica.
+- El agente o la interfaz reinician al terminar (configurable al construir la ISO con `-ShutdownCommand`).
+- De vuelta en Windows, revisar `partwin offline list` para ver el resultado de cada operación encolada.
 
 ## BitLocker antes de reiniciar a WinPE
 
@@ -89,7 +105,8 @@ partwin bitlocker lock --volume D: --force-dismount --yes
 
 ## Limitaciones actuales de esta entrega
 
-- La ISO/USB WinPE requiere el ADK instalado en la máquina que la construye. La release publicada incluye `PartWin_<versión>_x64_WinPE.iso` ya compilada (autoarrancable, con `partwin-agent.exe` y `partwin.exe`); el script `build-winpe.ps1` sigue siendo necesario para generar WIM/SDI para `partwin boot-winpe` o reconstruir la imagen.
-- `test-vm.ps1` usa una VM Gen1 (BIOS) porque el arranque UEFI Gen2 de la ISO WinPE no fue confiable en el entorno de prueba; el agente en sí es independiente del firmware.
+- La ISO/USB WinPE requiere el ADK instalado en la máquina que la construye. La release publicada incluye `PartWin_<versión>_x64_WinPE.iso` ya compilada (autoarrancable, con `partwin-winpe-ui.exe`, `partwin-agent.exe` y `partwin.exe`); el script `build-winpe.ps1` sigue siendo necesario para generar WIM/SDI para `partwin boot-winpe` o reconstruir la imagen.
+- La GUI WinPE es Win32 nativa y no requiere WebView2, pero no incluye todas las funciones de la app de escritorio (clonado, backup/restore, edición avanzada y reparación de BCD siguen en la CLI/cola offline). Si hay `ProgramData\PartWin\offline\queue.json` en alguna unidad, WinPE ejecuta el agente desatendido en lugar de abrir la GUI.
+- `test-vm.ps1` usa una VM Gen1 (BIOS) porque el arranque UEFI Gen2 de la ISO WinPE no fue confiable en el entorno de prueba; el agente y la GUI son independientes del firmware. La ruta con cola offline se validó de punta a punta con la ISO que incluye la GUI; además se verificó en Hyper-V que, sin cola offline, la ISO autoarranca la interfaz gráfica y permanece en ejecución en lugar de apagar la VM.
 - La prueba automatizada `test-vm.ps1` cubre la ejecución real del agente en WinPE y el formateo offline de un VHD. Además se validó aparte el arranque real de clones con `clone-disk --force-new-ids`, BCD borrado y regenerado con `partwin repair-boot`: BIOS Gen1 con VHD MBR y UEFI Gen2 con VHD GPT/ESP (imagen Windows 11 Recovery PE), un escritorio gráfico Mini Windows 10 (WinXShell) desde el clon GPT/UEFI reparado, y `partwin repair-boot` ejecutado dentro de WinPE con su propio `bcdboot`. También se validó un Windows 10 Enterprise Evaluation estándar (instalación offline + unattend con OOBE y auto-logon) clonado con IDs nuevos, BCD borrado y regenerado con `repair-boot --firmware uefi`, arrancando hasta el escritorio en VM Gen2. La programación automática del próximo arranque en WinPE (`partwin boot-winpe`) quedó validada en VM UEFI Gen2 y BIOS Gen1, incluyendo el retorno automático a Windows y la limpieza con `--remove`.
 - El backup/clonado en caliente con VSS cubre particiones/volúmenes; para consistencia estricta del disco completo se recomienda el agente offline en WinPE (los snapshots VSS por volumen no son atómicos entre sí).

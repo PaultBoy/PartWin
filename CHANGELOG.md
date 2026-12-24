@@ -8,6 +8,7 @@ Todos los cambios notables de PartWin se documentan en este archivo. El formato 
 
 - Instalador único NSIS que elige español o inglés según el idioma de Windows (se eliminan los instaladores MSI separados por idioma); la aplicación de escritorio detecta el idioma del sistema operativo al iniciar y traduce toda la interfaz automáticamente.
 - Interfaz de escritorio basada en barras proporcionales por disco con espacio libre, selección de partición y movimiento visual de particiones mediante arrastre (ajuste a 1 MiB, límites de espacio libre y cola transaccional), manteniendo los diálogos numéricos existentes.
+- Interfaz gráfica nativa Win32 para WinPE (`partwin-winpe-ui.exe`) incluida en la ISO y autoarrancable cuando no hay cola offline: barras por disco, selección y arrastre visual de particiones, creación/eliminación/redimensionado/formateo/etiqueta/letra/conversión, cola de cambios con confirmaciones y aplicación en segundo plano, UI en español/inglés según WinPE. Si existe `ProgramData\PartWin\offline\queue.json`, WinPE mantiene el flujo desatendido con `partwin-agent`.
 
 ## [0.1.0] - 2026-12-24
 

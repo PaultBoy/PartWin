@@ -29,14 +29,14 @@ Flags útiles:
 - `-CertificateThumbprint <SHA1>`: firma con un certificado instalado en `Cert:\CurrentUser\My` o `Cert:\LocalMachine\My`.
 - `-ExpectedTag v0.1.0`: valida que el tag coincida con la versión actual (usado por el workflow de release).
 
-El script ejecuta por defecto las pruebas y el lint, compila `partwin.exe`, `partwin-agent.exe` y la app Tauri con `npm run tauri build`, recolecta los artefactos y genera `SHA256SUMS.txt`.
+El script ejecuta por defecto las pruebas y el lint, compila `partwin.exe`, `partwin-agent.exe`, `partwin-winpe-ui.exe` y la app Tauri con `npm run tauri build`, recolecta los artefactos y genera `SHA256SUMS.txt`.
 
 ### Artefactos generados
 
 En `release-artifacts/v<versión>/` (ignorado por Git):
 
 - Instalador NSIS unificado: `PartWin_<versión>_x64-setup.exe` (un solo archivo para todos los idiomas; NSIS elige español o inglés según el idioma de la interfaz de Windows y la aplicación detecta el idioma del sistema al iniciar)
-- Imagen WinPE autoarrancable: `PartWin_<versión>_x64_WinPE.iso` (incluye `partwin-agent.exe` y `partwin.exe`; `startnet.cmd` ejecuta `wpeinit`, procesa la cola offline y reinicia)
+- Imagen WinPE autoarrancable: `PartWin_<versión>_x64_WinPE.iso` (incluye `partwin-winpe-ui.exe` con interfaz gráfica Win32 nativa, `partwin-agent.exe` y `partwin.exe`; `startnet.cmd` ejecuta `wpeinit` y, si no hay cola offline, autoarranca la GUI, o si existe la cola ejecuta el agente desatendido; al terminar reinicia)
 - `partwin-cli-<versión>-win-x64.zip`
 - `partwin-agent-<versión>-win-x64.zip`
 - `partwin-winpe-scripts-<versión>.zip`

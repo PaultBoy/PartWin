@@ -24,8 +24,8 @@ jobs:
       - name: Rust tests
         run: cargo test
 
-      - name: Rust clippy (core + CLI)
-        run: cargo clippy -p partwin-core -p partwin-cli --all-targets -- -D warnings
+      - name: Rust clippy (core + CLI + WinPE UI)
+        run: cargo clippy -p partwin-core -p partwin-cli -p partwin-winpe-ui --all-targets -- -D warnings
 
       - name: Rust clippy (desktop backend)
         run: cargo clippy -p partwin-desktop -- -D warnings

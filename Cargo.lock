@@ -2138,6 +2138,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "partwin-winpe-ui"
+version = "0.1.0"
+dependencies = [
+ "partwin-core",
+ "windows-sys 0.101.0",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
