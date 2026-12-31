@@ -2,7 +2,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use partwin_core::plan::{self, CancelToken, PlanOperation, PlanProgress};
-use partwin_core::{BlockDevice, CreatePartitionOptions, DiskEngine, ImageDevice, WriteSession};
+use partwin_core::{
+    BlockDevice, CreatePartitionOptions, DiskEngine, ImageDevice, Journal, WriteSession,
+};
 use partwin_core::partition::table::TableModel;
 
 const SECTOR: u32 = 512;
@@ -103,6 +105,7 @@ fn cleanup(image: &Path, journal: &Path) {
     let _ = std::fs::remove_file(journal.with_extension("move"));
     let _ = std::fs::remove_file(journal.with_extension("movechunk"));
     let _ = std::fs::remove_file(journal.with_extension("undo"));
+    let _ = std::fs::remove_file(journal.with_extension("rollback"));
 }
 
 #[test]
@@ -222,6 +225,210 @@ fn plan_cancel_during_move_reports_progress_and_restores_original_data() {
     assert_pattern(&mut dev, start_lba, start_lba, sectors);
     assert!(!journal.with_extension("undo").exists());
     assert!(!journal.with_extension("move").exists());
+
+    drop(dev);
+    cleanup(&image, &journal);
+}
+
+#[test]
+fn plan_executes_chained_moves_in_order_and_preserves_data() {
+    let (image, journal) = test_paths("plan-multi-move");
+    let mut dev = new_mbr_image(&image);
+    let first = create_partition(&mut dev, &journal, 4 * MIB);
+    let second = create_partition(&mut dev, &journal, 4 * MIB);
+    let partitions = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    let first_offset = partitions
+        .iter()
+        .find(|partition| partition.number == first)
+        .unwrap()
+        .offset_bytes;
+    let second_offset = partitions
+        .iter()
+        .find(|partition| partition.number == second)
+        .unwrap()
+        .offset_bytes;
+    assert_eq!(second_offset, first_offset + 4 * MIB);
+    let sectors = (4 * MIB) / SECTOR as u64;
+    let first_lba = first_offset / SECTOR as u64;
+    let second_lba = second_offset / SECTOR as u64;
+    write_pattern(&mut dev, first_lba, sectors);
+    write_pattern(&mut dev, second_lba, sectors);
+
+    let token = CancelToken::new();
+    let mut progress = |_p: PlanProgress| {};
+    let ops = [
+        PlanOperation::Move {
+            partition_number: second,
+            delta_bytes: MIB as i64,
+        },
+        PlanOperation::Move {
+            partition_number: first,
+            delta_bytes: MIB as i64,
+        },
+    ];
+    plan::execute_plan(&mut dev, &journal, &ops, &mut progress, &token).unwrap();
+
+    let after = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    assert_eq!(
+        after
+            .iter()
+            .find(|partition| partition.number == first)
+            .unwrap()
+            .offset_bytes,
+        first_offset + MIB
+    );
+    assert_eq!(
+        after
+            .iter()
+            .find(|partition| partition.number == second)
+            .unwrap()
+            .offset_bytes,
+        second_offset + MIB
+    );
+    assert_pattern(
+        &mut dev,
+        first_lba + MIB / SECTOR as u64,
+        first_lba,
+        sectors,
+    );
+    assert_pattern(
+        &mut dev,
+        second_lba + MIB / SECTOR as u64,
+        second_lba,
+        sectors,
+    );
+    assert!(!journal.exists());
+    assert!(!journal.with_extension("undo").exists());
+    assert!(!journal.with_extension("move").exists());
+    assert!(!journal.with_extension("movechunk").exists());
+
+    drop(dev);
+    cleanup(&image, &journal);
+}
+
+#[test]
+fn plan_rolls_back_chained_moves_and_restores_overwritten_data() {
+    let (image, journal) = test_paths("plan-multi-move-rollback");
+    let mut dev = new_mbr_image(&image);
+    let first = create_partition(&mut dev, &journal, 4 * MIB);
+    let second = create_partition(&mut dev, &journal, 4 * MIB);
+    let partitions = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    let first_offset = partitions
+        .iter()
+        .find(|partition| partition.number == first)
+        .unwrap()
+        .offset_bytes;
+    let second_offset = partitions
+        .iter()
+        .find(|partition| partition.number == second)
+        .unwrap()
+        .offset_bytes;
+    let sectors = (4 * MIB) / SECTOR as u64;
+    let first_lba = first_offset / SECTOR as u64;
+    let second_lba = second_offset / SECTOR as u64;
+    write_pattern(&mut dev, first_lba, sectors);
+    write_pattern(&mut dev, second_lba, sectors);
+
+    let token = CancelToken::new();
+    let mut progress = |_p: PlanProgress| {};
+    let ops = [
+        PlanOperation::Move {
+            partition_number: second,
+            delta_bytes: MIB as i64,
+        },
+        PlanOperation::Move {
+            partition_number: first,
+            delta_bytes: MIB as i64,
+        },
+        PlanOperation::Delete {
+            partition_number: 9,
+        },
+    ];
+    let err = plan::execute_plan(&mut dev, &journal, &ops, &mut progress, &token).unwrap_err();
+    assert!(err.to_string().contains("no existe"), "unexpected error: {err}");
+
+    let after = TableModel::read_from(&mut dev).unwrap().partitions(SECTOR);
+    assert_eq!(
+        after
+            .iter()
+            .find(|partition| partition.number == first)
+            .unwrap()
+            .offset_bytes,
+        first_offset
+    );
+    assert_eq!(
+        after
+            .iter()
+            .find(|partition| partition.number == second)
+            .unwrap()
+            .offset_bytes,
+        second_offset
+    );
+    assert_pattern(&mut dev, first_lba, first_lba, sectors);
+    assert_pattern(&mut dev, second_lba, second_lba, sectors);
+    assert!(!journal.exists());
+    assert!(!journal.with_extension("undo").exists());
+    assert!(!journal.with_extension("move").exists());
+    assert!(!journal.with_extension("rollback").exists());
+
+    drop(dev);
+    cleanup(&image, &journal);
+}
+
+#[test]
+fn plan_recovery_rolls_back_uncommitted_undo_and_discards_committed_undo() {
+    let (image, journal) = test_paths("plan-recovery");
+    let mut dev = new_mbr_image(&image);
+    let sector = SECTOR as usize;
+    let mut original_table = vec![0u8; sector];
+    dev.read_at(0, &mut original_table).unwrap();
+    let mut modified_table = original_table.clone();
+    modified_table[0] ^= 0xFF;
+    let data_offset = 2 * MIB;
+    let mut original_data = vec![0u8; sector];
+    for (index, byte) in original_data.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(13) ^ 0xA5;
+    }
+    let mut modified_data = original_data.clone();
+    modified_data[0] ^= 0xFF;
+
+    {
+        let mut table_journal = Journal::create(Some(journal.clone())).unwrap();
+        table_journal.record(0, &original_table).unwrap();
+    }
+    dev.write_at(0, &modified_table).unwrap();
+    dev.flush().unwrap();
+    {
+        let mut undo = Journal::create(Some(plan::undo_journal_path(&journal))).unwrap();
+        undo.record(data_offset, &original_data).unwrap();
+    }
+    dev.write_at(data_offset, &modified_data).unwrap();
+    dev.flush().unwrap();
+    std::fs::write(journal.with_extension("move"), b"dummy").unwrap();
+
+    let (records, moved) = plan::recover_table_and_move(&mut dev, &journal).unwrap();
+    assert_eq!((records, moved), (2, false));
+    let mut actual_table = vec![0u8; sector];
+    dev.read_at(0, &mut actual_table).unwrap();
+    assert_eq!(actual_table, original_table);
+    let mut actual_data = vec![0u8; sector];
+    dev.read_at(data_offset, &mut actual_data).unwrap();
+    assert_eq!(actual_data, original_data);
+    assert!(!journal.exists());
+    assert!(!plan::undo_journal_path(&journal).exists());
+    assert!(!journal.with_extension("move").exists());
+
+    {
+        let mut undo = Journal::create(Some(plan::undo_journal_path(&journal))).unwrap();
+        undo.record(data_offset, &original_data).unwrap();
+    }
+    dev.write_at(data_offset, &modified_data).unwrap();
+    dev.flush().unwrap();
+    let (records, moved) = plan::recover_table_and_move(&mut dev, &journal).unwrap();
+    assert_eq!((records, moved), (0, false));
+    dev.read_at(data_offset, &mut actual_data).unwrap();
+    assert_eq!(actual_data, modified_data);
+    assert!(!plan::undo_journal_path(&journal).exists());
 
     drop(dev);
     cleanup(&image, &journal);

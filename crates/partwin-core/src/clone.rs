@@ -8,11 +8,10 @@ use sha2::{Digest, Sha256};
 use crate::block::{BlockDevice, ImageDevice};
 use crate::engine::{
     CreatePartitionOptions, DiskEngine, PlannedPartitionPlacement, plan_partition_placement,
-    recover_move_plan,
 };
 use crate::error::{Error, Result};
 use crate::image::{IMAGE_SECTOR_SIZE, journal_path as image_journal_path};
-use crate::journal::{default_journal_path, recover_journal};
+use crate::journal::default_journal_path;
 use crate::partition::gpt::GptEntry;
 use crate::partition::mbr::{self, MbrEntry};
 use crate::partition::table::{
@@ -1233,8 +1232,7 @@ pub fn clone_partition_between_locations(
         CloneLocation::Image(path) => {
             let mut dest = ImageDevice::open(path, IMAGE_SECTOR_SIZE)?;
             let journal = image_journal_path(path);
-            recover_journal(&mut dest, &journal)?;
-            recover_move_plan(&mut dest, &journal)?;
+            let _ = crate::plan::recover_table_and_move(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
             let mut source =
                 open_partition_source_for_clone(source_location, source_partition_number, None)?;
@@ -1253,8 +1251,7 @@ pub fn clone_partition_between_locations(
         CloneLocation::Physical(disk_index) => {
             let mut dest = PhysicalDiskDevice::open(*disk_index)?;
             let journal = default_journal_path(*disk_index);
-            recover_journal(&mut dest, &journal)?;
-            recover_move_plan(&mut dest, &journal)?;
+            let _ = crate::plan::recover_table_and_move(&mut dest, &journal)?;
             recover_clone_plan_for_disk(&mut dest, &journal, *disk_index)?;
             let unlocked_disk =
                 locations_equal(source_location, dest_location).then_some(*disk_index);
@@ -2013,8 +2010,7 @@ pub fn clone_disk_between_locations(
         CloneLocation::Image(path) => {
             let mut dest = ImageDevice::open(path, IMAGE_SECTOR_SIZE)?;
             let journal = image_journal_path(path);
-            recover_journal(&mut dest, &journal)?;
-            recover_move_plan(&mut dest, &journal)?;
+            let _ = crate::plan::recover_table_and_move(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
             recover_disk_clone_plan(&mut dest, &journal)?;
             let mut source = open_disk_source_for_clone(source_location)?;
@@ -2032,8 +2028,7 @@ pub fn clone_disk_between_locations(
         CloneLocation::Physical(disk_index) => {
             let mut dest = PhysicalDiskDevice::open(*disk_index)?;
             let journal = default_journal_path(*disk_index);
-            recover_journal(&mut dest, &journal)?;
-            recover_move_plan(&mut dest, &journal)?;
+            let _ = crate::plan::recover_table_and_move(&mut dest, &journal)?;
             recover_clone_plan(&mut dest, &journal)?;
             recover_disk_clone_plan(&mut dest, &journal)?;
             let mut source = open_disk_source_for_clone(source_location)?;

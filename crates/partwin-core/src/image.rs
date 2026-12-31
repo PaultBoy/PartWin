@@ -5,11 +5,10 @@ use crate::disk::DiskInfo;
 use crate::engine::{CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate};
 use crate::error::{Error, Result};
 use crate::fs::{self, FilesystemKind};
-use crate::journal::{WriteSession, recover_journal};
+use crate::journal::WriteSession;
 use crate::partition::convert::{self, ConversionOutcome};
 use crate::partition::table::TableModel;
 use crate::plan::{self, CancelToken, PlanOperation, PlanProgress};
-use crate::recover_move_plan;
 
 pub const IMAGE_SECTOR_SIZE: u32 = 512;
 
@@ -23,8 +22,7 @@ pub fn journal_path(path: &Path) -> PathBuf {
 fn open_and_recover(path: &Path) -> Result<(ImageDevice, PathBuf)> {
     let mut device = ImageDevice::open(path, IMAGE_SECTOR_SIZE)?;
     let journal = journal_path(path);
-    recover_journal(&mut device, &journal)?;
-    recover_move_plan(&mut device, &journal)?;
+    let _ = plan::recover_table_and_move(&mut device, &journal)?;
     crate::clone::recover_clone_plan(&mut device, &journal)?;
     crate::clone::recover_disk_clone_plan(&mut device, &journal)?;
     crate::backup::recover_restore_plan(&mut device, &journal)?;

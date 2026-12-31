@@ -228,6 +228,7 @@ pub fn pending_journal_paths() -> Result<Vec<(u32, PathBuf)>> {
         if !matches!(
             extension,
             Some("journal")
+                | Some("undo")
                 | Some("move")
                 | Some("copy")
                 | Some("diskclone")

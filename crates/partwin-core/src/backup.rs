@@ -10,10 +10,10 @@ use sha2::{Digest, Sha256};
 
 use crate::block::{BlockDevice, ImageDevice};
 use crate::clone::{self, CloneLocation, write_file_atomic};
-use crate::engine::{DiskEngine, recover_move_plan};
+use crate::engine::DiskEngine;
 use crate::error::{Error, Result};
 use crate::image::{IMAGE_SECTOR_SIZE, journal_path as image_journal_path};
-use crate::journal::{default_journal_path, recover_journal};
+use crate::journal::default_journal_path;
 use crate::partition::mbr;
 use crate::partition::table::TableModel;
 use crate::physical::PhysicalDiskDevice;
@@ -1457,8 +1457,7 @@ pub fn restore_backup_between_locations(
         CloneLocation::Image(path) => {
             let mut dest = ImageDevice::open(path, IMAGE_SECTOR_SIZE)?;
             let journal = image_journal_path(path);
-            recover_journal(&mut dest, &journal)?;
-            recover_move_plan(&mut dest, &journal)?;
+            let _ = crate::plan::recover_table_and_move(&mut dest, &journal)?;
             clone::recover_clone_plan(&mut dest, &journal)?;
             clone::recover_disk_clone_plan(&mut dest, &journal)?;
             recover_restore_plan(&mut dest, &journal)?;
@@ -1467,8 +1466,7 @@ pub fn restore_backup_between_locations(
         CloneLocation::Physical(disk_index) => {
             let mut dest = PhysicalDiskDevice::open(*disk_index)?;
             let journal = default_journal_path(*disk_index);
-            recover_journal(&mut dest, &journal)?;
-            recover_move_plan(&mut dest, &journal)?;
+            let _ = crate::plan::recover_table_and_move(&mut dest, &journal)?;
             clone::recover_clone_plan_for_disk(&mut dest, &journal, *disk_index)?;
             clone::recover_disk_clone_plan(&mut dest, &journal)?;
             recover_restore_plan(&mut dest, &journal)?;

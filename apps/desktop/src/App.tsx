@@ -11,7 +11,7 @@ import {
   type MessageKey,
   type Translate,
 } from "./i18n";
-import type { Disk, Partition } from "./types";
+import type { Disk, Partition, PendingMove } from "./types";
 
 export type { Disk, Partition } from "./types";
 
@@ -134,6 +134,24 @@ function diskLabelOf(disk: Disk, t: Translate): string {
   return disk.imagePath
     ? t("target.ofImage", { path: disk.imagePath })
     : t("target.ofDisk", { index: disk.index });
+}
+
+function offsetAfterQueuedMoves(
+  queue: QueuedOperation[],
+  targetKey: string,
+  partitionNumber: number,
+  originalOffset: number,
+): number {
+  let offset = originalOffset;
+  for (const item of queue) {
+    if (item.targetKey !== targetKey) {
+      continue;
+    }
+    if (item.operation.kind === "move" && item.operation.partitionNumber === partitionNumber) {
+      offset = Math.max(0, offset + item.operation.deltaBytes);
+    }
+  }
+  return offset;
 }
 
 let queueIdCounter = 0;
@@ -601,14 +619,7 @@ function App() {
     queueIdCounter += 1;
     const targetKey = diskKey(disk);
     setQueue((current) => [
-      ...current.filter(
-        (item) =>
-          !(
-            operation.kind === "move" &&
-            item.targetKey === targetKey &&
-            item.operation.kind === "move"
-          ),
-      ),
+      ...current,
       {
         id: queueIdCounter,
         targetKey,
@@ -1133,14 +1144,16 @@ function App() {
           const targetKey = diskKey(disk);
           const diskQueue = queue.filter((item) => item.targetKey === targetKey);
           const hasQueue = diskQueue.length > 0;
-          const moveItem = diskQueue.find((item) => item.operation.kind === "move");
-          const pendingMove =
-            moveItem && moveItem.operation.kind === "move"
-              ? {
-                  partitionNumber: moveItem.operation.partitionNumber,
-                  deltaBytes: moveItem.operation.deltaBytes,
-                }
-              : null;
+          const pendingMoves: PendingMove[] = diskQueue.flatMap((item) =>
+            item.operation.kind === "move"
+              ? [
+                  {
+                    partitionNumber: item.operation.partitionNumber,
+                    deltaBytes: item.operation.deltaBytes,
+                  },
+                ]
+              : [],
+          );
           const selectedPartition =
             selection && selection.targetKey === targetKey
               ? disk.partitions.find((partition) => partition.number === selection.partitionNumber) ??
@@ -1303,7 +1316,7 @@ function App() {
             <DiskBar
               disk={disk}
               selectedNumber={selectedPartition ? selectedPartition.number : null}
-              pendingMove={pendingMove}
+              pendingMoves={pendingMoves}
               disabled={busy || applyingPlan}
               t={t}
               onSelect={(partitionNumber) =>
@@ -2148,7 +2161,14 @@ function App() {
                     </select>
                     <p className="hint">
                       {t("move.hint", {
-                        offset: formatSize(dialog.partition.offsetBytes),
+                        offset: formatSize(
+                          offsetAfterQueuedMoves(
+                            queue,
+                            diskKey(dialog.disk),
+                            dialog.partition.number,
+                            dialog.partition.offsetBytes,
+                          ),
+                        ),
                       })}
                     </p>
                   </div>

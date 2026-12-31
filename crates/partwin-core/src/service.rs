@@ -1,12 +1,10 @@
 use std::time::{Duration, Instant};
 
 use crate::block::BlockDevice;
-use crate::engine::{
-    CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate, recover_move_plan,
-};
+use crate::engine::{CreatePartitionOptions, DiskEngine, PartitionMetadataUpdate};
 use crate::error::{Error, Result};
 use crate::fs::{self, FilesystemKind};
-use crate::journal::{WriteSession, default_journal_path, pending_journal_paths, recover_journal};
+use crate::journal::{WriteSession, default_journal_path, pending_journal_paths};
 use crate::partition::convert::{self, ConversionOutcome};
 use crate::partition::table::TableModel;
 use crate::physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
@@ -14,8 +12,7 @@ use crate::physical::{PhysicalDiskDevice, VolumeInfo, volumes_on_disk};
 fn open_writable(disk_index: u32) -> Result<(PhysicalDiskDevice, std::path::PathBuf)> {
     let journal_path = default_journal_path(disk_index);
     let mut device = PhysicalDiskDevice::open(disk_index)?;
-    recover_journal(&mut device, &journal_path)?;
-    recover_move_plan(&mut device, &journal_path)?;
+    let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
     crate::clone::recover_clone_plan_for_disk(&mut device, &journal_path, disk_index)?;
     crate::clone::recover_disk_clone_plan(&mut device, &journal_path)?;
     crate::backup::recover_restore_plan(&mut device, &journal_path)?;
@@ -84,8 +81,22 @@ fn collect_plan_move_letters(
         let table = TableModel::read_from(&mut reader)?;
         (table.partitions(sector_size), volumes_on_disk(disk_index)?)
     };
-    let mut result = Vec::new();
+    let mut deltas: Vec<(u32, i128)> = Vec::new();
     for (partition_number, delta_bytes) in moves {
+        if delta_bytes == 0 {
+            continue;
+        }
+        if let Some((_, total)) = deltas
+            .iter_mut()
+            .find(|(number, _)| *number == partition_number)
+        {
+            *total += delta_bytes as i128;
+        } else {
+            deltas.push((partition_number, delta_bytes as i128));
+        }
+    }
+    let mut result = Vec::new();
+    for (partition_number, delta_bytes) in deltas {
         if delta_bytes == 0 {
             continue;
         }
@@ -104,8 +115,7 @@ fn collect_plan_move_letters(
         let Ok(Some(letter)) = crate::fs::volume::current_drive_letter(&volume.path) else {
             continue;
         };
-        let Ok(new_offset) = u64::try_from(partition.offset_bytes as i128 + delta_bytes as i128)
-        else {
+        let Ok(new_offset) = u64::try_from(partition.offset_bytes as i128 + delta_bytes) else {
             continue;
         };
         result.push((new_offset, letter));
@@ -644,7 +654,7 @@ fn resize_fat_partition(
         // the partition table yet. Finish only the partition table step.
         let mut device = PhysicalDiskDevice::open(disk_index)?;
         let journal_path = default_journal_path(disk_index);
-        recover_journal(&mut device, &journal_path)?;
+        let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
         let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes)
             .map_err(|_| Error::Operation("el tamaño de la partición es demasiado grande".into()))?;
         let windows_partition_number = device
@@ -694,7 +704,7 @@ fn resize_fat_partition(
 
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     let journal_path = default_journal_path(disk_index);
-    recover_journal(&mut device, &journal_path)?;
+    let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
     let mut relocated = false;
     if removed_clusters > 0
         && let Some(plan) = fs::fat_relocate::plan_shrink_relocation(
@@ -1198,7 +1208,7 @@ fn resize_exfat_partition(
 
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     let journal_path = default_journal_path(disk_index);
-    recover_journal(&mut device, &journal_path)?;
+    let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
     let mut originals: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut patches: Vec<(u64, Vec<u8>)> = Vec::new();
 
@@ -1309,7 +1319,7 @@ fn shrink_convert_fat_partition(
     let _ = boot_sector;
     let mut device = PhysicalDiskDevice::open(disk_index)?;
     let journal_path = default_journal_path(disk_index);
-    recover_journal(&mut device, &journal_path)?;
+    let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
     let fresh_bytes = read_device_bytes(&mut device, partition_offset_bytes, 512)?;
     let fresh_boot = fs::fat::parse_boot_sector(&fresh_bytes)?;
     if fresh_boot.fat_type != boot.fat_type || fresh_boot.total_sectors() != boot.total_sectors() {
@@ -1595,7 +1605,7 @@ fn grow_fat_partition(
     let metadata_result = (|| -> Result<()> {
         let mut device = PhysicalDiskDevice::open(disk_index)?;
         let journal_path = default_journal_path(disk_index);
-        recover_journal(&mut device, &journal_path)?;
+        let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
         if needs_extension {
             return extend_fat_tables_and_shift_data(
                 &mut device,
@@ -2118,7 +2128,7 @@ fn grow_convert_fat_partition(
     let metadata_result = (|| -> Result<()> {
         let mut device = PhysicalDiskDevice::open(disk_index)?;
         let journal_path = default_journal_path(disk_index);
-        recover_journal(&mut device, &journal_path)?;
+        let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
         fs::fat_convert::execute_conversion(
             &mut device,
             &journal_path,
@@ -2926,8 +2936,7 @@ fn grow_exfat_partition(
     let metadata_result = (|| -> Result<()> {
         let mut device = PhysicalDiskDevice::open(disk_index)?;
         let journal_path = default_journal_path(disk_index);
-        recover_journal(&mut device, &journal_path)?;
-        recover_move_plan(&mut device, &journal_path)?;
+        let _ = crate::plan::recover_table_and_move(&mut device, &journal_path)?;
         recover_grow_plan(&mut device, &journal_path)?;
         if needs_extension {
             return extend_exfat_volume(
@@ -3063,8 +3072,8 @@ pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
     for (disk_index, path) in pending {
         let outcome = (|| -> Result<usize> {
             let mut device = PhysicalDiskDevice::open(disk_index)?;
-            let records = recover_journal(&mut device, &path)?;
-            let moved = recover_move_plan(&mut device, &path)?;
+            let (records, moved) =
+                crate::plan::recover_table_and_move(&mut device, &path)?;
             let grew = recover_grow_plan(&mut device, &path)?;
             let relocated = fs::fat_relocate::recover_fat_relocation_plan(&mut device, &path)?;
             Ok(records + usize::from(moved) + usize::from(grew) + usize::from(relocated))
@@ -3089,15 +3098,19 @@ pub fn recover_pending_journals() -> Result<Vec<JournalRecovery>> {
 pub fn recover_disk_journal(disk_index: u32) -> Result<usize> {
     let path = default_journal_path(disk_index);
     let (move_path, _) = crate::move_plan::move_paths(&path);
+    let undo_path = crate::plan::undo_journal_path(&path);
     let (grow_path, _) = crate::grow_plan::plan_paths(&path);
     let relocation_path = fs::fat_relocate::plan_path(&path);
-    if !path.exists() && !move_path.exists() && !grow_path.exists() && !relocation_path.exists()
+    if !path.exists()
+        && !undo_path.exists()
+        && !move_path.exists()
+        && !grow_path.exists()
+        && !relocation_path.exists()
     {
         return Ok(0);
     }
     let mut device = PhysicalDiskDevice::open(disk_index)?;
-    let restored = recover_journal(&mut device, &path)?;
-    let moved = recover_move_plan(&mut device, &path)?;
+    let (restored, moved) = crate::plan::recover_table_and_move(&mut device, &path)?;
     let grew = recover_grow_plan(&mut device, &path)?;
     let relocated = fs::fat_relocate::recover_fat_relocation_plan(&mut device, &path)?;
     device.release_volume_locks();

@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -92,15 +92,6 @@ pub fn apply_operations(
     progress: &mut dyn FnMut(PlanProgress),
     cancel: &CancelToken,
 ) -> Result<()> {
-    let move_count = operations
-        .iter()
-        .filter(|operation| matches!(operation, PlanOperation::Move { .. }))
-        .count();
-    if move_count > 1 {
-        return Err(Error::Operation(
-            "un plan puede incluir como máximo un movimiento de partición".into(),
-        ));
-    }
     let operation_count = operations.len();
     let is_cancelled = || cancel.is_cancelled();
     for (operation_index, operation) in operations.iter().enumerate() {
@@ -170,6 +161,64 @@ pub fn apply_operations(
     Ok(())
 }
 
+/// Path of the undo journal used to restore bytes overwritten by plan moves.
+pub fn undo_journal_path(journal_path: &Path) -> PathBuf {
+    journal_path.with_extension("undo")
+}
+
+fn rollback_marker_path(journal_path: &Path) -> PathBuf {
+    journal_path.with_extension("rollback")
+}
+
+fn mark_rollback(journal_path: &Path) -> Result<()> {
+    use std::io::Write;
+    let path = rollback_marker_path(journal_path);
+    let mut file = std::fs::File::create(&path)?;
+    file.write_all(b"rollback")?;
+    file.sync_all()?;
+    Ok(())
+}
+
+/// Recovers a pending table/move journal pair for `journal_path`.
+///
+/// When an undo journal from an interrupted transactional plan exists, the
+/// plan is rolled back completely (table and overwritten move destinations)
+/// if its table journal or rollback marker is still pending; if the table
+/// journal is already gone without a rollback marker, the plan is treated as
+/// committed and the stale undo journal is discarded. Without an undo journal
+/// this preserves the single-move redo behavior of non-plan operations.
+pub fn recover_table_and_move(
+    device: &mut dyn BlockDevice,
+    journal_path: &Path,
+) -> Result<(usize, bool)> {
+    let undo_path = undo_journal_path(journal_path);
+    let marker_path = rollback_marker_path(journal_path);
+    let table_pending = journal_path.exists();
+    let undo_pending = undo_path.exists();
+    let rollback_pending = marker_path.exists();
+    if undo_pending {
+        let restored = if table_pending || rollback_pending {
+            let table_records = if table_pending {
+                crate::journal::recover_journal(device, journal_path)?
+            } else {
+                0
+            };
+            let undo_records = crate::journal::recover_journal(device, &undo_path)?;
+            table_records + undo_records
+        } else {
+            let _ = std::fs::remove_file(&undo_path);
+            0
+        };
+        let _ = std::fs::remove_file(&marker_path);
+        crate::move_plan::remove_move_files(journal_path);
+        return Ok((restored, false));
+    }
+    let _ = std::fs::remove_file(&marker_path);
+    let records = crate::journal::recover_journal(device, journal_path)?;
+    let moved = crate::engine::recover_move_plan(device, journal_path)?;
+    Ok((records, moved))
+}
+
 /// Runs a transactional plan over `device`: the partition table changes are
 /// journaled and committed only if every operation succeeds. Any error or
 /// cancellation rolls the table back and restores the bytes overwritten by a
@@ -181,8 +230,10 @@ pub fn execute_plan(
     progress: &mut dyn FnMut(PlanProgress),
     cancel: &CancelToken,
 ) -> Result<()> {
-    let undo_path = journal_path.with_extension("undo");
+    let undo_path = undo_journal_path(journal_path);
+    let marker_path = rollback_marker_path(journal_path);
     let _ = std::fs::remove_file(&undo_path);
+    let _ = std::fs::remove_file(&marker_path);
     let mut undo = Journal::create(Some(undo_path))?;
 
     let outcome = {
@@ -190,8 +241,14 @@ pub fn execute_plan(
         match apply_operations(&mut engine, &mut undo, operations, progress, cancel) {
             Ok(()) => engine.commit(),
             Err(err) => {
+                let marker_err = mark_rollback(journal_path).err();
                 drop(engine);
-                Err(err)
+                match marker_err {
+                    Some(marker_err) => Err(Error::Operation(format!(
+                        "{err}; además no se pudo escribir el marcador de reversión: {marker_err}"
+                    ))),
+                    None => Err(err),
+                }
             }
         }
     };
@@ -206,6 +263,7 @@ pub fn execute_plan(
             match undo.rollback(device) {
                 Ok(()) => {
                     let _ = undo.commit();
+                    let _ = std::fs::remove_file(&marker_path);
                     Err(err)
                 }
                 Err(undo_err) => Err(Error::Operation(format!(

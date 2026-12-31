@@ -140,7 +140,6 @@ pub struct DragState {
     pub partition_number: u32,
     pub start_x: i32,
     pub origin_offset: u64,
-    pub original_offset: u64,
     pub disk_size_bytes: u64,
     pub min_delta: i64,
     pub max_delta: i64,
@@ -234,32 +233,36 @@ impl AppState {
     }
 
     pub fn displayed_partitions(&self, disk: &DiskView) -> Vec<PartitionView> {
-        let mut parts = disk.partitions.clone();
-        if let Some(reference) = &disk.reference {
-            for entry in &self.queue.operations {
-                if !matches!(entry.state, OfflineState::Pending | OfflineState::Running) {
-                    continue;
-                }
-                if let partwin_core::offline::OfflineOperation::MovePartition {
-                    disk: op_disk,
-                    partition,
-                    delta_bytes,
-                } = &entry.operation
-                    && op_disk == reference
-                {
-                    if let Some(drag) = &self.drag
-                        && drag.disk_index == disk.index
-                        && drag.partition_number == *partition
-                    {
-                        continue;
+        let pending: Vec<(u32, i64)> = if let Some(reference) = &disk.reference {
+            self.queue
+                .operations
+                .iter()
+                .filter_map(|entry| {
+                    if !matches!(entry.state, OfflineState::Pending | OfflineState::Running) {
+                        return None;
                     }
-                    if let Some(part) = parts.iter_mut().find(|part| part.number == *partition) {
-                        let shifted = part.offset_bytes as i128 + *delta_bytes as i128;
-                        part.offset_bytes = shifted.clamp(0, disk.size_bytes as i128) as u64;
+                    match &entry.operation {
+                        partwin_core::offline::OfflineOperation::MovePartition {
+                            disk: op_disk,
+                            partition,
+                            delta_bytes,
+                        } if op_disk == reference => {
+                            if let Some(drag) = &self.drag
+                                && drag.disk_index == disk.index
+                                && drag.partition_number == *partition
+                            {
+                                return None;
+                            }
+                            Some((*partition, *delta_bytes))
+                        }
+                        _ => None,
                     }
-                }
-            }
-        }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let mut parts = ops::apply_pending_moves(disk, &pending);
         if let Some(drag) = &self.drag
             && drag.disk_index == disk.index
             && let Some(part) = parts

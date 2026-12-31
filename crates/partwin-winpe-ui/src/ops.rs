@@ -410,6 +410,25 @@ pub fn operation_disk(operation: &OfflineOperation) -> Option<&OfflineDiskRef> {
     }
 }
 
+/// Applies queued move deltas in queue order to a copy of the disk partitions.
+pub fn apply_pending_moves(disk: &DiskView, pending: &[(u32, i64)]) -> Vec<PartitionView> {
+    let mut parts = disk.partitions.clone();
+    for (partition_number, delta_bytes) in pending {
+        if *delta_bytes == 0 {
+            continue;
+        }
+        if let Some(part) = parts
+            .iter_mut()
+            .find(|part| part.number == *partition_number)
+        {
+            let shifted = part.offset_bytes as i128 + *delta_bytes as i128;
+            part.offset_bytes = shifted.clamp(0, disk.size_bytes as i128) as u64;
+        }
+    }
+    parts.sort_by_key(|part| part.offset_bytes);
+    parts
+}
+
 pub fn move_bounds(
     disk: &DiskView,
     partition: &PartitionView,
@@ -635,5 +654,57 @@ mod tests {
         let (min_delta, max_delta) = move_bounds(&disk, &parts[1], 200 * mib, &parts);
         assert_eq!(min_delta, -(100 * mib as i64));
         assert_eq!(max_delta, (799 * mib - 100 * mib) as i64);
+    }
+
+    #[test]
+    fn queued_moves_are_applied_in_order_and_free_space_is_reusable() {
+        let mib = MIB;
+        let disk = DiskView {
+            index: 0,
+            path: "test".to_string(),
+            size_bytes: 1000 * mib,
+            usable_start_bytes: mib,
+            usable_end_bytes: 999 * mib,
+            sector_size: 512,
+            scheme: Scheme::Gpt,
+            disk_guid: None,
+            disk_signature: None,
+            partitions: vec![
+                partition(1, mib, 4 * mib),
+                partition(2, 5 * mib, 4 * mib),
+            ],
+            reference: Some(OfflineDiskRef::Unknown {
+                index: 0,
+                size_bytes: 1000 * mib,
+            }),
+        };
+
+        let after_first = apply_pending_moves(&disk, &[(2, 2 * mib as i64)]);
+        let first = after_first
+            .iter()
+            .find(|part| part.number == 1)
+            .unwrap();
+        assert_eq!(first.offset_bytes, mib);
+        let (_, max_delta) = move_bounds(&disk, first, first.offset_bytes, &after_first);
+        assert!(max_delta >= 2 * mib as i64);
+
+        let after_both =
+            apply_pending_moves(&disk, &[(2, 2 * mib as i64), (1, 2 * mib as i64)]);
+        assert_eq!(
+            after_both
+                .iter()
+                .find(|part| part.number == 1)
+                .unwrap()
+                .offset_bytes,
+            3 * mib
+        );
+        assert_eq!(
+            after_both
+                .iter()
+                .find(|part| part.number == 2)
+                .unwrap()
+                .offset_bytes,
+            7 * mib
+        );
     }
 }

@@ -20,7 +20,6 @@ type DragState = {
   pointerId: number;
   startX: number;
   originOffset: number;
-  originalOffset: number;
   minDelta: number;
   maxDelta: number;
   trackWidth: number;
@@ -30,7 +29,7 @@ type DragState = {
 type DiskBarProps = {
   disk: Disk;
   selectedNumber: number | null;
-  pendingMove: PendingMove | null;
+  pendingMoves: PendingMove[];
   disabled: boolean;
   t: Translate;
   onSelect: (partitionNumber: number) => void;
@@ -280,7 +279,7 @@ function moveBounds(
 export function DiskBar({
   disk,
   selectedNumber,
-  pendingMove,
+  pendingMoves,
   disabled,
   t,
   onSelect,
@@ -289,25 +288,21 @@ export function DiskBar({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const [drag, setDrag] = useState<DragState | null>(null);
 
-  const displayed = useMemo(
-    () =>
-      disk.partitions
-        .map((partition) => {
-          if (
-            pendingMove &&
-            pendingMove.partitionNumber === partition.number &&
-            pendingMove.deltaBytes !== 0
-          ) {
-            return {
-              ...partition,
-              offsetBytes: partition.offsetBytes + pendingMove.deltaBytes,
-            };
-          }
-          return partition;
-        })
-        .sort((a, b) => a.offsetBytes - b.offsetBytes),
-    [disk.partitions, pendingMove],
-  );
+  const displayed = useMemo(() => {
+    const partitions = disk.partitions.map((partition) => ({ ...partition }));
+    for (const move of pendingMoves) {
+      if (move.deltaBytes === 0) {
+        continue;
+      }
+      const target = partitions.find(
+        (partition) => partition.number === move.partitionNumber,
+      );
+      if (target) {
+        target.offsetBytes = Math.max(0, target.offsetBytes + move.deltaBytes);
+      }
+    }
+    return partitions.sort((a, b) => a.offsetBytes - b.offsetBytes);
+  }, [disk.partitions, pendingMoves]);
 
   const effectivePartitions = useMemo(() => {
     if (!drag) {
@@ -365,15 +360,11 @@ export function DiskBar({
     }
     event.preventDefault();
     event.currentTarget.setPointerCapture(event.pointerId);
-    const original = disk.partitions.find(
-      (candidate) => candidate.number === partition.number,
-    );
     setDrag({
       number: partition.number,
       pointerId: event.pointerId,
       startX: event.clientX,
       originOffset: currentOffset,
-      originalOffset: original?.offsetBytes ?? partition.offsetBytes,
       minDelta,
       maxDelta,
       trackWidth,
@@ -400,10 +391,7 @@ export function DiskBar({
     const finished = drag;
     setDrag(null);
     if (commit && finished.deltaBytes !== 0) {
-      const totalDelta = finished.originOffset + finished.deltaBytes - finished.originalOffset;
-      if (totalDelta !== 0) {
-        onMove(finished.number, totalDelta);
-      }
+      onMove(finished.number, finished.deltaBytes);
     }
   };
 
@@ -491,12 +479,6 @@ export function DiskBar({
           if (disabled || extended || (event.key !== "ArrowLeft" && event.key !== "ArrowRight")) {
             return;
           }
-          const original = disk.partitions.find(
-            (candidate) => candidate.number === partition.number,
-          );
-          if (!original) {
-            return;
-          }
           const direction = event.key === "ArrowLeft" ? -1 : 1;
           const logicalPartition = isLogicalPartition(disk, partition);
           const bounds = moveBounds(
@@ -512,7 +494,7 @@ export function DiskBar({
             bounds.maxOffset,
           );
           if (nextOffset !== partition.offsetBytes) {
-            onMove(partition.number, nextOffset - original.offsetBytes);
+            onMove(partition.number, nextOffset - partition.offsetBytes);
           }
           onSelect(partition.number);
           event.preventDefault();

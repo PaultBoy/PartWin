@@ -335,13 +335,6 @@ impl AppState {
             else {
                 return;
             };
-            let Some(original) = disk
-                .partitions
-                .iter()
-                .find(|part| part.number == segment.partition_number)
-            else {
-                return;
-            };
             let offset = part.offset_bytes;
             let (min_delta, max_delta) = ops::move_bounds(&disk, part, offset, &displayed);
             if min_delta <= max_delta && !(min_delta >= 0 && max_delta <= 0) {
@@ -351,7 +344,6 @@ impl AppState {
                     partition_number: segment.partition_number,
                     start_x: x,
                     origin_offset: offset,
-                    original_offset: original.offset_bytes,
                     disk_size_bytes: disk.size_bytes,
                     min_delta,
                     max_delta,
@@ -375,28 +367,20 @@ impl AppState {
             ReleaseCapture();
         }
         if drag.delta_bytes != 0 {
-            let total = drag.origin_offset as i128 + drag.delta_bytes as i128
-                - drag.original_offset as i128;
-            if total != 0 {
-                let Some(disk) = self.disks.iter().find(|disk| disk.index == drag.disk_index)
-                else {
-                    return;
-                };
-                let Some(reference) = disk.reference.clone() else {
-                    let message = self.s().no_disk_ref.to_string();
-                    let title = self.s().error_title.to_string();
-                    error_box(self.hwnd, &message, &title);
-                    return;
-                };
-                self.enqueue_operation(
-                    OfflineOperation::MovePartition {
-                        disk: reference,
-                        partition: drag.partition_number,
-                        delta_bytes: total.clamp(i64::MIN as i128, i64::MAX as i128) as i64,
-                    },
-                    true,
-                );
-            }
+            let Some(disk) = self.disks.iter().find(|disk| disk.index == drag.disk_index) else {
+                return;
+            };
+            let Some(reference) = disk.reference.clone() else {
+                let message = self.s().no_disk_ref.to_string();
+                let title = self.s().error_title.to_string();
+                error_box(self.hwnd, &message, &title);
+                return;
+            };
+            self.enqueue_operation(OfflineOperation::MovePartition {
+                disk: reference,
+                partition: drag.partition_number,
+                delta_bytes: drag.delta_bytes,
+            });
         }
         self.relayout();
         self.invalidate();
@@ -489,17 +473,7 @@ impl AppState {
         }
     }
 
-    fn enqueue_operation(&mut self, operation: OfflineOperation, replace_move: bool) {
-        if replace_move && let Some(reference) = ops::operation_disk(&operation).cloned() {
-            self.queue.operations.retain(|entry| {
-                let pending = matches!(entry.state, OfflineState::Pending | OfflineState::Running);
-                let is_move = matches!(
-                    &entry.operation,
-                    OfflineOperation::MovePartition { disk, .. } if disk == &reference
-                );
-                !(pending && is_move)
-            });
-        }
+    fn enqueue_operation(&mut self, operation: OfflineOperation) {
         self.queue.enqueue(operation);
         self.notice = Some(self.s().status_queued.to_string());
         self.error = None;
@@ -920,7 +894,6 @@ impl AppState {
                 disk: reference,
                 options,
             },
-            false,
         );
     }
 
@@ -1146,7 +1119,6 @@ impl AppState {
                 disk: reference,
                 partition: partition.number,
             },
-            false,
         );
         self.selected = None;
         self.relayout();
@@ -1560,7 +1532,6 @@ impl AppState {
                 partition: partition.number,
                 delta_bytes: delta,
             },
-            true,
         );
     }
 
@@ -1821,7 +1792,6 @@ impl AppState {
                 partition: partition.number,
                 update,
             },
-            false,
         );
     }
 

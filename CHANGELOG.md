@@ -2,6 +2,12 @@
 
 Todos los cambios notables de PartWin se documentan en este archivo. El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Corregido
+
+- Los movimientos de particiones ahora se agregan en orden a la cola (en la app de escritorio y en la GUI WinPE) en lugar de reemplazar el movimiento anterior, permitiendo que un movimiento posterior ocupe el espacio libre liberado por uno anterior; los planes transaccionales ejecutan y revierten correctamente múltiples movimientos encadenados.
+
 ## [0.2.0] - 2026-12-24
 
 ### Cambiado
