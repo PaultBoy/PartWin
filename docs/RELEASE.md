@@ -27,7 +27,7 @@ Flags útiles:
 - `-SkipPortable`: no arma los zips portables.
 - `-SkipWinpe`: no genera la ISO WinPE autoarrancable (por defecto se genera si Windows ADK + WinPE add-on están instalados).
 - `-CertificateThumbprint <SHA1>`: firma con un certificado instalado en `Cert:\CurrentUser\My` o `Cert:\LocalMachine\My`.
-- `-ExpectedTag v0.2.0`: valida que el tag coincida con la versión actual (usado por el workflow de release).
+- `-ExpectedTag v0.2.1`: valida que el tag coincida con la versión actual (usado por el workflow de release).
 
 El script ejecuta por defecto las pruebas y el lint, compila `partwin.exe`, `partwin-agent.exe`, `partwin-winpe-ui.exe` y la app Tauri con `npm run tauri build`, recolecta los artefactos y genera `SHA256SUMS.txt`.
 
@@ -61,8 +61,8 @@ En GitHub Actions, el workflow `.github/workflows/release.yml` importa automáti
 Si no existen los secretos, el workflow genera una release sin firma. Para publicar una release desde un tag:
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.2.1
+git push origin v0.2.1
 ```
 
 El workflow instala Windows ADK y WinPE add-on con Chocolatey, corre pruebas/lint y el build con `-ExpectedTag` (incluida la ISO WinPE), sube los artefactos y publica una GitHub Release con `CHANGELOG.md` como notas. También se puede ejecutar manualmente con `workflow_dispatch` (solo sube artefactos, sin publicar release).
