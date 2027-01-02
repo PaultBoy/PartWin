@@ -2,7 +2,7 @@
 
 Todos los cambios notables de PartWin se documentan en este archivo. El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
-## [Unreleased]
+## [0.3.0] - 2027-01-02
 
 ### Agregado
 
@@ -45,6 +45,7 @@ Primera versión pública. Incluye:
 - Aplicación de escritorio Tauri 2 + React con cola de operaciones, cancelación, progreso, imágenes de disco, backup/restore y exportación de diagnóstico.
 - Empaquetado release: iconos propios, instaladores MSI y NSIS, imagen WinPE autoarrancable (`PartWin_0.1.0_x64_WinPE.iso`), artefactos portables, changelog y workflow de release.
 
+[0.3.0]: https://github.com/PaultBoy/PartWin/releases/tag/v0.3.0
 [0.2.1]: https://github.com/PaultBoy/PartWin/releases/tag/v0.2.1
 [0.2.0]: https://github.com/PaultBoy/PartWin/releases/tag/v0.2.0
 [0.1.0]: https://github.com/PaultBoy/PartWin/releases/tag/v0.1.0
