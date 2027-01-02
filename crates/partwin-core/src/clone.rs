@@ -12,7 +12,7 @@ use crate::engine::{
 };
 use crate::error::{Error, Result};
 use crate::image::{IMAGE_SECTOR_SIZE, journal_path as image_journal_path};
-use crate::journal::default_journal_path;
+use crate::journal::{WriteSession, default_journal_path};
 use crate::partition::gpt::GptEntry;
 use crate::partition::mbr::{self, MbrEntry};
 use crate::partition::table::{
@@ -1449,6 +1449,266 @@ struct DiskCloneSegment {
     copy_size: u64,
 }
 
+/// Virtual view of a cloned partition during a filesystem shrink: bytes below
+/// the target size are read from the destination prefix (already copied),
+/// bytes beyond it are read from the source partition, and writes are limited
+/// to the destination target size.
+struct CloneShrinkDevice<'a> {
+    source: &'a mut dyn BlockDevice,
+    dest: &'a mut dyn BlockDevice,
+    source_offset: u64,
+    dest_offset: u64,
+    source_size: u64,
+    dest_size: u64,
+    sector_size: u32,
+}
+
+impl BlockDevice for CloneShrinkDevice<'_> {
+    fn sector_size(&self) -> u32 {
+        self.sector_size
+    }
+
+    fn size_bytes(&self) -> u64 {
+        self.source_size
+    }
+
+    fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.source_size)
+        {
+            return Err(Error::Operation("clone shrink read out of bounds".into()));
+        }
+        if offset < self.dest_size {
+            let prefix_len = buf.len().min((self.dest_size - offset) as usize);
+            self.dest.read_at(
+                self.dest_offset + offset,
+                &mut buf[..prefix_len],
+            )?;
+            if prefix_len < buf.len() {
+                let tail_offset = self.dest_size;
+                self.source.read_at(
+                    self.source_offset + tail_offset,
+                    &mut buf[prefix_len..],
+                )?;
+            }
+        } else {
+            self.source
+                .read_at(self.source_offset + offset, buf)?;
+        }
+        Ok(())
+    }
+
+    fn write_at(&mut self, offset: u64, buf: &[u8]) -> Result<()> {
+        if offset
+            .checked_add(buf.len() as u64)
+            .is_none_or(|end| end > self.dest_size)
+        {
+            return Err(Error::Operation(
+                "clone shrink attempted to write beyond the target partition".into(),
+            ));
+        }
+        self.dest.write_at(self.dest_offset + offset, buf)
+    }
+
+    fn flush(&mut self) -> Result<()> {
+        self.dest.flush()
+    }
+}
+
+fn clone_fs_journal_path(journal_path: &Path) -> PathBuf {
+    let name = journal_path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("clone");
+    journal_path.with_file_name(format!("{name}.clonefs.journal"))
+}
+
+fn cleanup_clone_fs_temp(journal_path: &Path) {
+    let _ = std::fs::remove_file(journal_path);
+    crate::grow_plan::remove_plan_files(journal_path);
+    let _ = std::fs::remove_file(crate::fs::fat_relocate::plan_path(journal_path));
+}
+
+fn patch_cloned_boot_sectors(
+    dest: &mut dyn BlockDevice,
+    segment: &DiskCloneSegment,
+    partition_size_bytes: u64,
+    journal_path: &Path,
+) -> Result<()> {
+    let sector_size = dest.sector_size();
+    let mut session = WriteSession::begin(dest, Some(journal_path.to_path_buf()))?;
+    crate::engine::patch_moved_filesystem_boot_sectors(
+        &mut session,
+        sector_size,
+        segment.dest_offset,
+        partition_size_bytes,
+        segment.dest_offset / u64::from(sector_size),
+    )?;
+    session.commit()
+}
+
+fn resize_cloned_segment_filesystem(
+    source: &mut dyn BlockDevice,
+    dest: &mut dyn BlockDevice,
+    segment: &DiskCloneSegment,
+    journal_path: &Path,
+) -> Result<()> {
+    let sector_size = source.sector_size();
+    let mut boot = vec![0u8; sector_size as usize];
+    source.read_at(segment.source_offset, &mut boot)?;
+    let boot512 = &boot[..512.min(boot.len())];
+    let kind = crate::fs::detect(boot512);
+    let moved = segment.dest_offset != segment.source_offset;
+    let resized = segment.dest_size != segment.source_size;
+
+    if !resized {
+        if moved {
+            let temp = clone_fs_journal_path(journal_path);
+            cleanup_clone_fs_temp(&temp);
+            let result = patch_cloned_boot_sectors(
+                dest,
+                segment,
+                segment.dest_size,
+                &temp,
+            );
+            cleanup_clone_fs_temp(&temp);
+            result?;
+        }
+        return Ok(());
+    }
+
+    let temp = clone_fs_journal_path(journal_path);
+    cleanup_clone_fs_temp(&temp);
+    let result = (|| -> Result<()> {
+        if segment.dest_size > segment.source_size {
+            match kind {
+                crate::fs::FilesystemKind::Fat => {
+                    crate::service::grow_fat_filesystem_on_device(
+                        dest,
+                        segment.dest_offset,
+                        segment.dest_size,
+                        boot512,
+                        &temp,
+                    )?;
+                    if moved {
+                        patch_cloned_boot_sectors(
+                            dest,
+                            segment,
+                            segment.dest_size,
+                            &temp,
+                        )?;
+                    }
+                }
+                crate::fs::FilesystemKind::ExFat => {
+                    crate::service::grow_exfat_filesystem_on_device(
+                        dest,
+                        segment.dest_offset,
+                        segment.dest_size,
+                        boot512,
+                        &temp,
+                    )?;
+                    if moved {
+                        patch_cloned_boot_sectors(
+                            dest,
+                            segment,
+                            segment.dest_size,
+                            &temp,
+                        )?;
+                    }
+                }
+                crate::fs::FilesystemKind::Ntfs => {
+                    // Keep hidden sectors correct at the copied location; the
+                    // NTFS volume itself is extended after the table commit
+                    // when the destination is a physical disk.
+                    if moved {
+                        patch_cloned_boot_sectors(
+                            dest,
+                            segment,
+                            segment.source_size,
+                            &temp,
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(());
+        }
+
+        match kind {
+            crate::fs::FilesystemKind::Fat => {
+                {
+                    let mut view = CloneShrinkDevice {
+                        source,
+                        dest,
+                        source_offset: segment.source_offset,
+                        dest_offset: segment.dest_offset,
+                        source_size: segment.source_size,
+                        dest_size: segment.dest_size,
+                        sector_size,
+                    };
+                    crate::service::shrink_fat_filesystem_on_device(
+                        &mut view,
+                        0,
+                        segment.dest_size,
+                        boot512,
+                        &temp,
+                    )?;
+                }
+                if moved {
+                    patch_cloned_boot_sectors(
+                        dest,
+                        segment,
+                        segment.dest_size,
+                        &temp,
+                    )?;
+                }
+            }
+            crate::fs::FilesystemKind::ExFat => {
+                {
+                    let mut view = CloneShrinkDevice {
+                        source,
+                        dest,
+                        source_offset: segment.source_offset,
+                        dest_offset: segment.dest_offset,
+                        source_size: segment.source_size,
+                        dest_size: segment.dest_size,
+                        sector_size,
+                    };
+                    crate::service::shrink_exfat_filesystem_on_device(
+                        &mut view,
+                        0,
+                        segment.dest_size,
+                        boot512,
+                        &temp,
+                    )?;
+                }
+                if moved {
+                    patch_cloned_boot_sectors(
+                        dest,
+                        segment,
+                        segment.dest_size,
+                        &temp,
+                    )?;
+                }
+            }
+            crate::fs::FilesystemKind::Ntfs
+            | crate::fs::FilesystemKind::BitLocker
+            | crate::fs::FilesystemKind::Refs
+            | crate::fs::FilesystemKind::Ext => {
+                return Err(Error::Unsupported(format!(
+                    "no se puede reducir automáticamente el sistema de archivos {} durante el clonado; reduce la partición desde Windows antes de clonar",
+                    kind.label()
+                )));
+            }
+            crate::fs::FilesystemKind::Raw | crate::fs::FilesystemKind::Unknown => {}
+        }
+        Ok(())
+    })();
+    cleanup_clone_fs_temp(&temp);
+    result
+}
+
 #[derive(Debug, Clone)]
 struct DiskClonePlan {
     source: CloneLocation,
@@ -2392,8 +2652,9 @@ fn clone_disk_on_devices(
     resize: &CloneDiskResizeOptions,
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
-) -> Result<CloneDiskReport> {
+) -> Result<(CloneDiskReport, Vec<CloneDiskPartitionLayout>)> {
     let blueprint = plan_disk_clone_blueprint(source, dest, new_ids, resize)?;
+    let layout = blueprint.layout.clone();
     if new_ids && !force_new_ids && blueprint.boot_partitions {
         return Err(Error::Operation(
             "el disco origen contiene una partición de arranque (ESP o activa); usa --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD"
@@ -2441,6 +2702,7 @@ fn clone_disk_on_devices(
                 cancel,
                 &mut hasher,
             )?;
+            resize_cloned_segment_filesystem(source, dest, &segment, journal_path)?;
             base += segment.copy_size;
             manifest.next_partition = (index + 1) as u32;
             manifest.save_atomic(&plan_path)?;
@@ -2461,11 +2723,14 @@ fn clone_disk_on_devices(
     match outcome {
         Ok(hash) => {
             let _ = std::fs::remove_file(&plan_path);
-            Ok(CloneDiskReport {
-                partitions_copied: partition_count,
-                bytes_copied: total_bytes,
-                sha256: hash,
-            })
+            Ok((
+                CloneDiskReport {
+                    partitions_copied: partition_count,
+                    bytes_copied: total_bytes,
+                    sha256: hash,
+                },
+                layout,
+            ))
         }
         Err(err) => {
             let _ = std::fs::remove_file(&plan_path);
@@ -2549,6 +2814,7 @@ pub fn clone_disk_between_locations_with_options(
                 progress,
                 cancel,
             )
+            .map(|(report, _)| report)
         }
         CloneLocation::Physical(disk_index) => {
             let mut dest = PhysicalDiskDevice::open(*disk_index)?;
@@ -2557,7 +2823,7 @@ pub fn clone_disk_between_locations_with_options(
             recover_clone_plan(&mut dest, &journal)?;
             recover_disk_clone_plan(&mut dest, &journal)?;
             let mut source = open_disk_source_for_clone(source_location)?;
-            let report = clone_disk_on_devices(
+            let (report, layout) = clone_disk_on_devices(
                 &mut *source,
                 &mut dest,
                 &journal,
@@ -2570,9 +2836,78 @@ pub fn clone_disk_between_locations_with_options(
             )?;
             dest.release_volume_locks();
             dest.update_properties()?;
+            drop(dest);
+            extend_cloned_ntfs_volumes(*disk_index, &layout)?;
             Ok(report)
         }
     }
+}
+
+/// Extends cloned NTFS volumes whose destination partition was grown. This
+/// runs after the destination partition table is committed and Windows has
+/// been notified about the new layout.
+fn extend_cloned_ntfs_volumes(
+    disk_index: u32,
+    layout: &[CloneDiskPartitionLayout],
+) -> Result<()> {
+    let resized: Vec<&CloneDiskPartitionLayout> = layout
+        .iter()
+        .filter(|partition| partition.target_size_bytes > partition.source_size_bytes)
+        .collect();
+    if resized.is_empty() {
+        return Ok(());
+    }
+    // Let Windows process the disk change and expose the new volumes.
+    let mut attempts = 0u32;
+    let mut volumes = Vec::new();
+    while attempts < 50 {
+        volumes = crate::physical::volumes_on_disk(disk_index)?;
+        if resized
+            .iter()
+            .all(|partition| {
+                volumes
+                    .iter()
+                    .any(|volume| volume.starting_offset == partition.target_offset_bytes as i64)
+            })
+        {
+            break;
+        }
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    for partition in resized {
+        let mut boot = vec![0u8; 512];
+        {
+            let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
+            let sector_size = reader.sector_size() as u64;
+            let mut buffer = vec![0u8; sector_size as usize];
+            reader.read_at(partition.target_offset_bytes, &mut buffer)?;
+            boot.copy_from_slice(&buffer[..512]);
+        }
+        let Ok(primary) = crate::fs::ntfs::parse_boot_sector(&boot) else {
+            continue;
+        };
+        let Some(volume) = volumes
+            .iter()
+            .find(|volume| volume.starting_offset == partition.target_offset_bytes as i64)
+        else {
+            return Err(Error::Operation(format!(
+                "la partición {} se amplió pero Windows no expuso su volumen NTFS para extender el sistema de archivos; ejecuta Redimensionar con el mismo tamaño para reintentar",
+                partition.partition_number
+            )));
+        };
+        let bytes_per_sector = primary.bytes_per_sector as u64;
+        let new_total_sectors = partition.target_size_bytes / bytes_per_sector;
+        if new_total_sectors > primary.total_sectors {
+            crate::fs::volume::extend_volume(&volume.path, new_total_sectors).map_err(|err| {
+                Error::Operation(format!(
+                    "la partición {} se amplió pero no se pudo extender el sistema de archivos NTFS: {err}; ejecuta Redimensionar con el mismo tamaño para reintentar",
+                    partition.partition_number
+                ))
+            })?;
+        }
+    }
+    Ok(())
 }
 
 /// Previews a whole-disk clone without modifying either device.
@@ -2655,6 +2990,7 @@ pub fn recover_disk_clone_plan(dest: &mut dyn BlockDevice, journal_path: &Path) 
             &cancel,
             &mut hasher,
         )?;
+        resize_cloned_segment_filesystem(&mut *source, dest, &segment, journal_path)?;
         manifest.next_partition = (index + 1) as u32;
         manifest.save_atomic(&plan_path)?;
     }
@@ -3252,6 +3588,196 @@ mod tests {
         let mut copied_d = vec![0u8; d_data.len()];
         dest.read_at(parts[2].offset_bytes, &mut copied_d).unwrap();
         assert_eq!(copied_d, d_data);
+
+        let _ = std::fs::remove_file(image_journal_path(&source_path));
+        let _ = std::fs::remove_file(image_journal_path(&dest_path));
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&dest_path);
+    }
+
+    fn synthetic_fat16_boot(total_sectors: u16, fat_size: u16) -> [u8; 512] {
+        let mut sector = [0u8; 512];
+        sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+        sector[3..11].copy_from_slice(b"MSDOS5.0");
+        sector[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+        sector[0x0D] = 1;
+        sector[0x0E..0x10].copy_from_slice(&1u16.to_le_bytes());
+        sector[0x10] = 2;
+        sector[0x11..0x13].copy_from_slice(&512u16.to_le_bytes());
+        sector[0x13..0x15].copy_from_slice(&total_sectors.to_le_bytes());
+        sector[0x15] = 0xF8;
+        sector[0x16..0x18].copy_from_slice(&fat_size.to_le_bytes());
+        sector[0x27..0x2B].copy_from_slice(&0x89AB_CDEFu32.to_le_bytes());
+        sector[0x36..0x3E].copy_from_slice(b"FAT16   ");
+        sector[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sector
+    }
+
+    fn write_fat16_partition(
+        device: &mut ImageDevice,
+        partition_offset: u64,
+        total_sectors: u16,
+        fat_size: u16,
+    ) {
+        let bps = 512u64;
+        device
+            .write_at(partition_offset, &synthetic_fat16_boot(total_sectors, fat_size))
+            .unwrap();
+        let mut fat = vec![0u8; fat_size as usize * bps as usize];
+        fat[0..2].copy_from_slice(&0xFFF8u16.to_le_bytes());
+        fat[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        device
+            .write_at(partition_offset + bps, &fat)
+            .unwrap();
+        device
+            .write_at(
+                partition_offset + (1 + fat_size as u64) * bps,
+                &fat,
+            )
+            .unwrap();
+    }
+
+    #[test]
+    fn clone_disk_grows_fat16_filesystem_on_larger_destination() {
+        let mib = 1024 * 1024u64;
+        let source_path = temp_path("diskcln-fatgrow-src");
+        let dest_path = temp_path("diskcln-fatgrow-dst");
+        let offsets = create_gpt_partitions_with_types(
+            &source_path,
+            8 * mib,
+            &[(4 * mib, None, "FAT")],
+        );
+        let partition_offset = offsets[0];
+        let boot_bytes = synthetic_fat16_boot(8192, 32);
+        let boot = crate::fs::fat::parse_boot_sector(&boot_bytes).unwrap();
+        let root_and_data_sectors =
+            boot.root_dir_sectors() as u64 + boot.cluster_count().unwrap() as u64;
+        let region: Vec<u8> = (0..root_and_data_sectors as usize * 512)
+            .map(|index| ((index * 17 + 5) % 251) as u8)
+            .collect();
+        {
+            let mut source = ImageDevice::open(&source_path, 512).unwrap();
+            write_fat16_partition(&mut source, partition_offset, 8192, 32);
+            let root_offset =
+                partition_offset + (1 + 2 * 32) * 512;
+            source.write_at(root_offset, &region).unwrap();
+            source.flush().unwrap();
+        }
+        format_gpt_image(&dest_path, 16 * mib);
+        clone_disk_between_locations(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            false,
+            false,
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        let mut dest = ImageDevice::open(&dest_path, 512).unwrap();
+        let table = TableModel::read_from(&mut dest).unwrap();
+        let parts = table.partitions(512);
+        assert_eq!(parts.len(), 1);
+        let part = &parts[0];
+        assert_eq!(part.offset_bytes, partition_offset);
+        assert_eq!(part.size_bytes, 14 * mib);
+        let mut new_boot_bytes = vec![0u8; 512];
+        dest.read_at(part.offset_bytes, &mut new_boot_bytes).unwrap();
+        let new_boot = crate::fs::fat::parse_boot_sector(&new_boot_bytes).unwrap();
+        assert_eq!(new_boot.total_sectors(), 14 * mib / 512);
+        assert!(new_boot.fat_size_sectors() > 32);
+        let mut fat1 = vec![0u8; new_boot.fat_size_sectors() as usize * 512];
+        dest.read_at(part.offset_bytes + 512, &mut fat1).unwrap();
+        let mut fat2 = vec![0u8; new_boot.fat_size_sectors() as usize * 512];
+        dest.read_at(
+            part.offset_bytes + (1 + new_boot.fat_size_sectors() as u64) * 512,
+            &mut fat2,
+        )
+        .unwrap();
+        assert_eq!(fat1, fat2);
+        let new_root_offset = part.offset_bytes + (1 + 2 * new_boot.fat_size_sectors() as u64) * 512;
+        let mut copied = vec![0u8; region.len()];
+        dest.read_at(new_root_offset, &mut copied).unwrap();
+        assert_eq!(copied, region);
+
+        let _ = std::fs::remove_file(image_journal_path(&source_path));
+        let _ = std::fs::remove_file(image_journal_path(&dest_path));
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&dest_path);
+    }
+
+    #[test]
+    fn clone_disk_shrinks_fat16_filesystem_and_relocates_tail_clusters() {
+        let mib = 1024 * 1024u64;
+        let source_path = temp_path("diskcln-fatshrink-src");
+        let dest_path = temp_path("diskcln-fatshrink-dst");
+        let offsets = create_gpt_partitions_with_types(
+            &source_path,
+            16 * mib,
+            &[(8 * mib, None, "FAT")],
+        );
+        let partition_offset = offsets[0];
+        let tail_cluster = 15000u32;
+        let data_pattern: Vec<u8> = (0..512)
+            .map(|index| ((index * 29 + 11) % 251) as u8)
+            .collect();
+        {
+            let mut source = ImageDevice::open(&source_path, 512).unwrap();
+            write_fat16_partition(&mut source, partition_offset, 16384, 64);
+            let mut fat = vec![0u8; 64 * 512];
+            fat[0..2].copy_from_slice(&0xFFF8u16.to_le_bytes());
+            fat[2..4].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            let entry_offset = tail_cluster as usize * 2;
+            fat[entry_offset..entry_offset + 2].copy_from_slice(&0xFFFFu16.to_le_bytes());
+            source.write_at(partition_offset + 512, &fat).unwrap();
+            source
+                .write_at(partition_offset + (1 + 64) * 512, &fat)
+                .unwrap();
+            let mut root = vec![0u8; 32 * 512];
+            root[0..11].copy_from_slice(b"A          ");
+            root[11] = 0x20;
+            root[26..28].copy_from_slice(&(tail_cluster as u16).to_le_bytes());
+            source
+                .write_at(partition_offset + 129 * 512, &root)
+                .unwrap();
+            let cluster_offset = partition_offset
+                + (161 + (tail_cluster as u64 - 2)) * 512;
+            source.write_at(cluster_offset, &data_pattern).unwrap();
+            source.flush().unwrap();
+        }
+        format_gpt_image(&dest_path, 8 * mib);
+        clone_disk_between_locations(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            false,
+            false,
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        let mut dest = ImageDevice::open(&dest_path, 512).unwrap();
+        let table = TableModel::read_from(&mut dest).unwrap();
+        let parts = table.partitions(512);
+        assert_eq!(parts.len(), 1);
+        let part = &parts[0];
+        assert_eq!(part.offset_bytes, partition_offset);
+        assert_eq!(part.size_bytes, 6 * mib);
+        let mut new_boot_bytes = vec![0u8; 512];
+        dest.read_at(part.offset_bytes, &mut new_boot_bytes).unwrap();
+        let new_boot = crate::fs::fat::parse_boot_sector(&new_boot_bytes).unwrap();
+        assert_eq!(new_boot.total_sectors(), 6 * mib / 512);
+        let new_cluster_count = new_boot.cluster_count().unwrap();
+        let mut root = vec![0u8; 32 * 512];
+        dest.read_at(part.offset_bytes + 129 * 512, &mut root).unwrap();
+        let new_cluster = u16::from_le_bytes([root[26], root[27]]) as u32;
+        assert_ne!(new_cluster, tail_cluster);
+        assert!(new_cluster <= new_cluster_count + 1);
+        let mut relocated = vec![0u8; 512];
+        dest.read_at(
+            part.offset_bytes + (161 + (new_cluster as u64 - 2)) * 512,
+            &mut relocated,
+        )
+        .unwrap();
+        assert_eq!(relocated, data_pattern);
 
         let _ = std::fs::remove_file(image_journal_path(&source_path));
         let _ = std::fs::remove_file(image_journal_path(&dest_path));

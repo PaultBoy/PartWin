@@ -7,6 +7,7 @@ Todos los cambios notables de PartWin se documentan en este archivo. El formato 
 ### Agregado
 
 - `clone-disk` adapta las particiones de datos al tamaño del disco o imagen destino: excluye particiones EFI, MSR, recuperación, arranque/sistema y LDM, y distribuye la expansión o reducción según porcentajes configurables por partición en la app de escritorio y en la GUI WinPE. En MBR con particiones lógicas se conserva la geometría original.
+- El clonado con redimensionado ajusta también el sistema de archivos de las particiones de datos: FAT/FAT32 crece y se reduce (con reubicación de clusters), exFAT crece y se reduce si la cola está libre, y NTFS en destino físico se amplía con Windows tras confirmar la tabla. La reducción NTFS y la ampliación NTFS sobre imágenes siguen requiriendo la acción **Redimensionar**.
 
 ## [0.3.0] - 2027-01-02
 

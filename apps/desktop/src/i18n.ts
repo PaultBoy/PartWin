@@ -260,7 +260,7 @@ const es = {
   "cloneDisk.currentSize": "Actual: {size}",
   "cloneDisk.targetSize": "Nuevo: {size}",
   "cloneDisk.sharePercent": "Porcentaje",
-  "cloneDisk.resizeHint": "Distribuye el espacio entre las particiones de datos; 0 % deja la partición sin cambios. Las particiones EFI, recuperación, arranque y sistema conservan su tamaño.",
+  "cloneDisk.resizeHint": "Distribuye el espacio entre las particiones de datos; 0 % deja la partición sin cambios. Las particiones EFI, recuperación, arranque y sistema conservan su tamaño. El sistema de archivos se redimensiona automáticamente cuando está soportado (FAT/FAT32 y exFAT; NTFS en destino físico al ampliar).",
   "error.invalidPartition": "Introduce un número de partición válido o deja vacío.",
 } as const;
 
@@ -526,7 +526,7 @@ const en: Record<MessageKey, string> = {
   "cloneDisk.currentSize": "Current: {size}",
   "cloneDisk.targetSize": "New: {size}",
   "cloneDisk.sharePercent": "Percentage",
-  "cloneDisk.resizeHint": "Distribute the space among data partitions; 0 % leaves a partition unchanged. EFI, recovery, boot and system partitions keep their size.",
+  "cloneDisk.resizeHint": "Distribute the space among data partitions; 0 % leaves a partition unchanged. EFI, recovery, boot and system partitions keep their size. The filesystem is resized automatically when supported (FAT/FAT32 and exFAT; NTFS on a physical destination when growing).",
   "error.invalidPartition": "Enter a valid partition number or leave empty.",
 };
 
