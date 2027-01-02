@@ -630,3 +630,130 @@ th {
   background-color: #2a2345;
   color: #d9ccff;
 }
+
+.operation-progress {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid #2f3a47;
+  border-radius: 8px;
+  background-color: #141a21;
+}
+
+.resize-bar-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.resize-track {
+  position: relative;
+  height: 54px;
+  border: 1px solid #2a323d;
+  border-radius: 10px;
+  background-color: #111419;
+  overflow: hidden;
+  user-select: none;
+  cursor: ew-resize;
+  touch-action: none;
+  outline: none;
+}
+
+.resize-track:focus-visible {
+  border-color: #5b7cfa;
+  box-shadow: 0 0 0 2px rgba(91, 124, 250, 0.35);
+}
+
+.resize-track.is-disabled {
+  cursor: default;
+  opacity: 0.65;
+}
+
+.resize-current-marker {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 0;
+  border-left: 1px dashed rgba(232, 234, 237, 0.55);
+  z-index: 3;
+  pointer-events: none;
+}
+
+.resize-selected {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  left: 0;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  padding: 0 10px;
+  border: 1px solid #3a4a5c;
+  border-radius: 7px;
+  color: #eef4fb;
+  background-color: #22313f;
+  background-image: linear-gradient(180deg, #2a4052, #1c2c3a);
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.resize-selected-label {
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+.resize-free {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 0 10px;
+  background-image: repeating-linear-gradient(
+    135deg,
+    #14181e,
+    #14181e 6px,
+    #171c23 6px,
+    #171c23 12px
+  );
+  color: #9aa3ad;
+  font-size: 0.76rem;
+  overflow: hidden;
+  white-space: nowrap;
+  pointer-events: none;
+}
+
+.resize-handle {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 14px;
+  margin-left: -7px;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.resize-handle::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  bottom: 7px;
+  left: 5px;
+  width: 4px;
+  border-radius: 2px;
+  background-color: #9bb7ff;
+  box-shadow: 0 0 0 1px rgba(20, 22, 26, 0.8);
+}
+
+.resize-bar-legend {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  color: #9aa3ad;
+  font-size: 0.8rem;
+}

@@ -1116,10 +1116,16 @@ fn copy_clusters(
     device: &mut dyn BlockDevice,
     geom: &Geometry,
     pairs: &[(u32, u32)],
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
     let cluster_size = geom.cluster_size;
     if cluster_size == 0 {
         return Err(Error::InvalidTable("tamaño de cluster FAT en cero".into()));
+    }
+    let total_bytes = pairs.len() as u64 * cluster_size;
+    let mut completed_bytes = 0u64;
+    if total_bytes > 0 {
+        progress(0, total_bytes);
     }
     for &(old, new) in pairs {
         let src = geom.cluster_abs(old)?;
@@ -1142,6 +1148,8 @@ fn copy_clusters(
             write_device_range(device, dst + position, &data)?;
             position += chunk;
         }
+        completed_bytes = completed_bytes.saturating_add(cluster_size);
+        progress(completed_bytes, total_bytes);
     }
     device.flush()?;
     Ok(())
@@ -1375,13 +1383,14 @@ fn resume_or_apply(
     device: &mut dyn BlockDevice,
     journal_path: &Path,
     plan: &FatRelocationPlan,
+    progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
     let (boot, geom) = prepare_plan(plan)?;
     let mapping = Mapping::new(&plan.pairs, geom.first_tail, geom.last_cluster);
     boot_matches_plan(device, plan, &boot, &mapping)?;
     match check_state(device, &boot, &geom, &plan.pairs)? {
         RelocationState::Uncommitted => {
-            copy_clusters(device, &geom, &plan.pairs)?;
+            copy_clusters(device, &geom, &plan.pairs, progress)?;
             apply_relocation_metadata(device, journal_path, plan, &boot, &geom, &mapping)?;
             remove_plan_file(journal_path);
             Ok(())
@@ -1412,7 +1421,18 @@ pub fn execute_relocation(
     journal_path: &Path,
     plan: &FatRelocationPlan,
 ) -> Result<()> {
-    resume_or_apply(device, journal_path, plan)
+    let mut progress = |_done: u64, _total: u64| {};
+    execute_relocation_with_progress(device, journal_path, plan, &mut progress)
+}
+
+/// Like [`execute_relocation`], reporting copied/total bytes.
+pub fn execute_relocation_with_progress(
+    device: &mut dyn BlockDevice,
+    journal_path: &Path,
+    plan: &FatRelocationPlan,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    resume_or_apply(device, journal_path, plan, progress)
 }
 
 /// Replays a persisted FAT relocation plan left by an interrupted shrink.
@@ -1425,7 +1445,8 @@ pub fn recover_fat_relocation_plan(
         return Ok(false);
     }
     let plan = FatRelocationPlan::load(&path)?;
-    resume_or_apply(device, journal_path, &plan)?;
+    let mut progress = |_done: u64, _total: u64| {};
+    resume_or_apply(device, journal_path, &plan, &mut progress)?;
     Ok(true)
 }
 
@@ -1666,7 +1687,19 @@ mod tests {
         );
         let plan_file = plan_path(&journal_path);
         save_relocation_plan(&plan_file, &plan).unwrap();
-        execute_relocation(&mut device, &journal_path, &plan).unwrap();
+        let mut progress_events = Vec::new();
+        execute_relocation_with_progress(
+            &mut device,
+            &journal_path,
+            &plan,
+            &mut |done, total| progress_events.push((done, total)),
+        )
+        .unwrap();
+        assert!(!progress_events.is_empty());
+        assert_eq!(progress_events.first().unwrap().0, 0);
+        let (done, total) = *progress_events.last().unwrap();
+        assert!(total > 0);
+        assert_eq!(done, total);
         assert!(!plan_file.exists());
         verify_fat16_relocated(&mut device, &_boot);
 

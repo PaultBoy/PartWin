@@ -442,6 +442,7 @@ fn move_extent(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn move_extents(
     volume: HANDLE,
     file: HANDLE,
@@ -449,6 +450,9 @@ fn move_extents(
     keep_lcn: u64,
     bitmap: &mut VolumeBitmap,
     cursor: &mut u64,
+    progress: &mut dyn FnMut(u64, u64),
+    total_clusters: u64,
+    moved_clusters: &mut u64,
 ) -> Result<()> {
     let extents = query_extents(file, path)?;
     for (vcn_start, vcn_end, lcn) in extents {
@@ -482,6 +486,8 @@ fn move_extents(
                 },
                 bitmap,
             )?;
+            *moved_clusters = moved_clusters.saturating_add(count);
+            progress(*moved_clusters, total_clusters);
             remaining -= count;
             source += count;
             starting_vcn += count as i64;
@@ -495,6 +501,16 @@ fn move_extents(
 /// Extents can be split across multiple free runs so a subsequent filesystem
 /// shrink succeeds even when free space is fragmented.
 pub fn relocate_volume_tail(volume_path: &str, keep_lcn_exclusive: u64) -> Result<()> {
+    let mut progress = |_done: u64, _total: u64| {};
+    relocate_volume_tail_with_progress(volume_path, keep_lcn_exclusive, &mut progress)
+}
+
+/// Like [`relocate_volume_tail`], reporting moved/total clusters.
+pub fn relocate_volume_tail_with_progress(
+    volume_path: &str,
+    keep_lcn_exclusive: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
     enable_backup_restore_privileges();
     let volume = open_volume_handle(volume_path)?;
     let result = (|| -> Result<()> {
@@ -515,7 +531,15 @@ pub fn relocate_volume_tail(volume_path: &str, keep_lcn_exclusive: u64) -> Resul
         // Move files first, then directories (whose contents stay addressable).
         entries.sort_by_key(|(_, is_dir)| *is_dir);
 
-        let skipped = relocate_partial_entries(volume, entries, keep_lcn_exclusive, &mut bitmap)?;
+        progress(0, tail_allocated);
+        let skipped = relocate_partial_entries(
+            volume,
+            entries,
+            keep_lcn_exclusive,
+            &mut bitmap,
+            progress,
+            tail_allocated,
+        )?;
 
         let refreshed = read_volume_bitmap(volume)?;
         let remaining = refreshed.allocated_at_or_above(keep_lcn_exclusive);
@@ -546,8 +570,11 @@ fn relocate_partial_entries(
     entries: Vec<(String, bool)>,
     keep_lcn_exclusive: u64,
     bitmap: &mut VolumeBitmap,
+    progress: &mut dyn FnMut(u64, u64),
+    total_clusters: u64,
 ) -> Result<Vec<String>> {
     let mut cursor = bitmap.start_lcn;
+    let mut moved_clusters = 0u64;
     let mut skipped = Vec::new();
     for (path, is_dir) in entries {
         let (mut file, mut writable) = match open_entry(&path, is_dir, true) {
@@ -624,6 +651,9 @@ fn relocate_partial_entries(
                 keep_lcn_exclusive,
                 bitmap,
                 &mut cursor,
+                progress,
+                total_clusters,
+                &mut moved_clusters,
             );
             if let Err(err) = move_result {
                 skipped.push(format!("{path} ({err})"));

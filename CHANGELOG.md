@@ -2,6 +2,16 @@
 
 Todos los cambios notables de PartWin se documentan en este archivo. El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Agregado
+
+- La app de escritorio ejecuta clonado de disco/partición, backup, restauración y redimensionado fuera del hilo de la UI y muestra una barra de progreso con fases y bytes transferidos; el redimensionado informa progreso de reubicación de datos y la GUI WinPE también muestra avance al redimensionar.
+
+### Cambiado
+
+- El diálogo **Redimensionar** de escritorio incluye una barra gráfica arrastrable limitada al espacio libre contiguo de la partición, sincronizada con el campo numérico y con validación del rango máximo.
+
 ## [0.2.1] - 2026-12-31
 
 ### Corregido

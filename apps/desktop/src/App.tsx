@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import "./App.css";
 import { DiskBar } from "./DiskBar";
+import { ResizeBar, resizeBounds } from "./ResizeBar";
 import { formatSigned, formatSize } from "./format";
 import {
   detectLocale,
@@ -120,6 +121,13 @@ type PlanProgressEvent = {
   totalBytes: number;
 };
 
+type OperationProgressEvent = {
+  operation: string;
+  phase: string;
+  completedBytes: number;
+  totalBytes: number;
+};
+
 function diskKey(disk: Disk): string {
   return disk.imagePath ? `image:${disk.imagePath}` : `disk:${disk.index}`;
 }
@@ -199,6 +207,10 @@ function schemeLabel(scheme: Disk["scheme"], t: Translate): string {
   }
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.min(max, Math.max(min, value));
+}
+
 function parseSizeInput(value: string, unit: SizeUnit): number | null {
   const numeric = Number(value.replace(",", "."));
   if (!Number.isFinite(numeric) || numeric <= 0) {
@@ -209,6 +221,45 @@ function parseSizeInput(value: string, unit: SizeUnit): number | null {
     return null;
   }
   return bytes;
+}
+
+function sizeInputFromBytes(bytes: number): { value: string; unit: SizeUnit } {
+  if (bytes >= GIB && bytes % MIB === 0) {
+    const gib = Number((bytes / GIB).toFixed(6));
+    if (Math.round(gib * GIB) === bytes) {
+      return { value: String(gib), unit: "GiB" };
+    }
+  }
+  if (bytes % MIB === 0) {
+    return { value: String(bytes / MIB), unit: "MiB" };
+  }
+  return {
+    value: Number((bytes / MIB).toFixed(8)).toString(),
+    unit: "MiB",
+  };
+}
+
+function progressPhaseLabel(phase: string, t: Translate): string {
+  switch (phase) {
+    case "preparing":
+      return t("progress.phase.preparing");
+    case "copying":
+      return t("progress.phase.copying");
+    case "relocating":
+      return t("progress.phase.relocating");
+    case "shrinking":
+      return t("progress.phase.shrinking");
+    case "growing":
+      return t("progress.phase.growing");
+    case "extendingFilesystem":
+      return t("progress.phase.extendingFilesystem");
+    case "updatingTable":
+      return t("progress.phase.updatingTable");
+    case "done":
+      return t("progress.phase.done");
+    default:
+      return phase;
+  }
 }
 
 function isBootPartition(partition: Partition): boolean {
@@ -374,9 +425,13 @@ function App() {
   const [applyError, setApplyError] = useState<string | null>(null);
   const [applyingPlan, setApplyingPlan] = useState(false);
   const [planProgress, setPlanProgress] = useState<PlanProgressEvent | null>(null);
+  const [operationProgress, setOperationProgress] = useState<OperationProgressEvent | null>(
+    null,
+  );
   const [images, setImages] = useState<Disk[]>([]);
   const imagePathsRef = useRef<string[]>([]);
   const [resizeTableOnly, setResizeTableOnly] = useState(false);
+  const [resizeBytes, setResizeBytes] = useState(0);
   const [cloneDestKey, setCloneDestKey] = useState("");
   const [cloneDestPartition, setCloneDestPartition] = useState("");
   const [cloneName, setCloneName] = useState("");
@@ -534,6 +589,26 @@ function App() {
   }, []);
 
   useEffect(() => {
+    let unlisten: (() => void) | undefined;
+    let disposed = false;
+    void listen<OperationProgressEvent>("operation-progress", (event) => {
+      if (!disposed) {
+        setOperationProgress(event.payload);
+      }
+    }).then((fn) => {
+      if (disposed) {
+        fn();
+      } else {
+        unlisten = fn;
+      }
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!dialog) {
       return;
     }
@@ -548,8 +623,15 @@ function App() {
 
   const openDialog = (next: DialogState) => {
     setDialogError(null);
+    setOperationProgress(null);
     setSizeValue("1");
     setSizeUnit("GiB");
+    if (next.kind === "resize") {
+      const formatted = sizeInputFromBytes(next.partition.sizeBytes);
+      setResizeBytes(next.partition.sizeBytes);
+      setSizeValue(formatted.value);
+      setSizeUnit(formatted.unit);
+    }
     setPartitionName("");
     setCreateMbrType("0x07");
     setCreateGptType(GPT_TYPES[0].id);
@@ -955,6 +1037,16 @@ function App() {
           setDialogError(t("error.invalidNewSize"));
           return;
         }
+        const bounds = resizeBounds(dialog.disk, dialog.partition);
+        if (bytes < bounds.minBytes || bytes > bounds.maxBytes) {
+          setDialogError(
+            t("error.resizeOutOfRange", {
+              min: formatSize(bounds.minBytes),
+              max: formatSize(bounds.maxBytes),
+            }),
+          );
+          return;
+        }
         command = "resize_partition";
         args = {
           diskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
@@ -987,6 +1079,23 @@ function App() {
       }
     }
 
+    const progressCommands = new Set([
+      "resize_partition",
+      "clone_partition",
+      "clone_disk",
+      "create_backup",
+      "restore_backup",
+    ]);
+    if (progressCommands.has(command)) {
+      setOperationProgress({
+        operation: command,
+        phase: "preparing",
+        completedBytes: 0,
+        totalBytes: 0,
+      });
+    } else {
+      setOperationProgress(null);
+    }
     setBusy(true);
     try {
       const result = await invoke<unknown>(command, args);
@@ -1061,6 +1170,7 @@ function App() {
       setDialogError(String(err));
     } finally {
       setBusy(false);
+      setOperationProgress(null);
     }
   };
 
@@ -1074,6 +1184,16 @@ function App() {
     dialog?.kind === "restore";
 
   const operations = dialog ? dialogTitle(dialog, t) : null;
+  const resizeDialogBounds =
+    dialog && dialog.kind === "resize" ? resizeBounds(dialog.disk, dialog.partition) : null;
+  const resizeSelectedBytes =
+    dialog && dialog.kind === "resize" && resizeDialogBounds
+      ? clamp(
+          parseSizeInput(sizeValue, sizeUnit) ?? resizeBytes,
+          resizeDialogBounds.minBytes,
+          resizeDialogBounds.maxBytes,
+        )
+      : 0;
 
   return (
     <main className="app">
@@ -1596,6 +1716,38 @@ function App() {
             </header>
 
             <div className="modal-body">
+              {busy && operationProgress && (
+                <div className="operation-progress" role="status" aria-live="polite">
+                  <p className="plan-status">
+                    {progressPhaseLabel(operationProgress.phase, t)}
+                  </p>
+                  <progress
+                    className="plan-progress"
+                    max={
+                      operationProgress.totalBytes > 0
+                        ? operationProgress.totalBytes
+                        : undefined
+                    }
+                    value={
+                      operationProgress.totalBytes > 0
+                        ? Math.min(
+                            operationProgress.completedBytes,
+                            operationProgress.totalBytes,
+                          )
+                        : undefined
+                    }
+                  />
+                  {operationProgress.phase !== "done" &&
+                    operationProgress.totalBytes > 0 && (
+                      <p className="hint">
+                        {t("progress.bytes", {
+                          done: formatSize(operationProgress.completedBytes),
+                          total: formatSize(operationProgress.totalBytes),
+                        })}
+                      </p>
+                    )}
+                </div>
+              )}
               {(dialog.kind === "create" ||
                 dialog.kind === "delete" ||
                 dialog.kind === "edit" ||
@@ -2070,6 +2222,19 @@ function App() {
 
               {dialog.kind === "resize" && (
                 <>
+                  <ResizeBar
+                    disk={dialog.disk}
+                    partition={dialog.partition}
+                    sizeBytes={resizeSelectedBytes}
+                    disabled={busy}
+                    t={t}
+                    onChange={(nextBytes) => {
+                      setResizeBytes(nextBytes);
+                      const formatted = sizeInputFromBytes(nextBytes);
+                      setSizeValue(formatted.value);
+                      setSizeUnit(formatted.unit);
+                    }}
+                  />
                   <div className="field">
                     <label htmlFor="size-input">{t("field.newSize")}</label>
                     <div className="size-input">
@@ -2079,15 +2244,39 @@ function App() {
                         min="0"
                         step="any"
                         value={sizeValue}
-                        onChange={(event) => setSizeValue(event.currentTarget.value)}
+                        onChange={(event) => {
+                          const value = event.currentTarget.value;
+                          setSizeValue(value);
+                          const parsed = parseSizeInput(value, sizeUnit);
+                          if (parsed !== null && resizeDialogBounds) {
+                            setResizeBytes(
+                              clamp(
+                                parsed,
+                                resizeDialogBounds.minBytes,
+                                resizeDialogBounds.maxBytes,
+                              ),
+                            );
+                          }
+                        }}
                         disabled={busy}
                         autoFocus
                       />
                       <select
                         value={sizeUnit}
-                        onChange={(event) =>
-                          setSizeUnit(event.currentTarget.value as SizeUnit)
-                        }
+                        onChange={(event) => {
+                          const unit = event.currentTarget.value as SizeUnit;
+                          setSizeUnit(unit);
+                          const parsed = parseSizeInput(sizeValue, unit);
+                          if (parsed !== null && resizeDialogBounds) {
+                            setResizeBytes(
+                              clamp(
+                                parsed,
+                                resizeDialogBounds.minBytes,
+                                resizeDialogBounds.maxBytes,
+                              ),
+                            );
+                          }
+                        }}
                         disabled={busy}
                         aria-label={t("unit.label")}
                       >

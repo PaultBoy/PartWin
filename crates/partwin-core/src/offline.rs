@@ -387,11 +387,17 @@ fn execute_operation(
             table_only,
         } => {
             let index = resolve_disk_ref(disk)?;
-            service::resize_physical_partition_with_options(
+            let mut resize_progress = |_phase: &'static str, done: u64, total: u64| {
+                if total > 0 {
+                    progress(done, total);
+                }
+            };
+            service::resize_physical_partition_with_progress(
                 index,
                 *partition,
                 *new_size_bytes,
                 *table_only,
+                &mut resize_progress,
             )?;
             Ok(format!(
                 "partición {partition} redimensionada a {new_size_bytes} bytes"

@@ -291,6 +291,26 @@ pub fn resize_physical_partition_with_options(
     new_size_bytes: u64,
     table_only: bool,
 ) -> Result<()> {
+    let mut progress = |_phase: &'static str, _done: u64, _total: u64| {};
+    resize_physical_partition_with_progress(
+        disk_index,
+        partition_number,
+        new_size_bytes,
+        table_only,
+        &mut progress,
+    )
+}
+
+/// Like [`resize_physical_partition_with_options`], reporting phase and
+/// progress units (bytes when a data relocation provides a total).
+pub fn resize_physical_partition_with_progress(
+    disk_index: u32,
+    partition_number: u32,
+    new_size_bytes: u64,
+    table_only: bool,
+    progress: &mut dyn FnMut(&'static str, u64, u64),
+) -> Result<()> {
+    progress("preparing", 0, 0);
     let _ = recover_disk_journal(disk_index)?;
     let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
     let device_sector_size = reader.sector_size();
@@ -314,14 +334,18 @@ pub fn resize_physical_partition_with_options(
 
     if table_only {
         if new_size_bytes == old_size_bytes {
+            progress("done", 1, 1);
             return Ok(());
         }
-        return with_engine(disk_index, |engine| {
+        progress("updatingTable", 0, 0);
+        with_engine(disk_index, |engine| {
             engine.resize_partition(partition_number, new_size_bytes)
-        });
+        })?;
+        progress("done", 1, 1);
+        return Ok(());
     }
 
-    match filesystem {
+    let result = match filesystem {
         FilesystemKind::Ntfs => resize_ntfs_partition(
             disk_index,
             partition_number,
@@ -329,6 +353,7 @@ pub fn resize_physical_partition_with_options(
             old_size_bytes,
             new_size_bytes,
             &boot,
+            progress,
         ),
         FilesystemKind::Fat => resize_fat_partition(
             disk_index,
@@ -337,6 +362,7 @@ pub fn resize_physical_partition_with_options(
             old_size_bytes,
             new_size_bytes,
             &boot,
+            progress,
         ),
         FilesystemKind::ExFat => resize_exfat_partition(
             disk_index,
@@ -345,11 +371,13 @@ pub fn resize_physical_partition_with_options(
             old_size_bytes,
             new_size_bytes,
             &boot,
+            progress,
         ),
         FilesystemKind::Raw => {
             if new_size_bytes == old_size_bytes {
                 return Ok(());
             }
+            progress("updatingTable", 0, 0);
             with_engine(disk_index, |engine| {
                 engine.resize_partition(partition_number, new_size_bytes)
             })
@@ -361,9 +389,13 @@ pub fn resize_physical_partition_with_options(
             "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usá --table-only",
             filesystem.label()
         ))),
-    }
+    };
+    result?;
+    progress("done", 1, 1);
+    Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resize_ntfs_partition(
     disk_index: u32,
     partition_number: u32,
@@ -371,6 +403,7 @@ fn resize_ntfs_partition(
     old_size_bytes: u64,
     new_size_bytes: u64,
     boot_sector: &[u8],
+    progress: &mut dyn FnMut(&'static str, u64, u64),
 ) -> Result<()> {
     let ntfs = fs::ntfs::parse_boot_sector(boot_sector)?;
     let bytes_per_sector = ntfs.bytes_per_sector as u64;
@@ -420,7 +453,22 @@ fn resize_ntfs_partition(
         // region, so the usable cluster count is one less than the partition
         // cluster count.
         let keep_lcn = partition_clusters - 1;
-        fs::relocate::relocate_volume_tail(&volume.path, keep_lcn)?;
+        let cluster_size = ntfs.cluster_size_bytes() as u64;
+        {
+            let mut relocation_progress = |done: u64, total: u64| {
+                progress(
+                    "relocating",
+                    done.saturating_mul(cluster_size),
+                    total.saturating_mul(cluster_size),
+                );
+            };
+            fs::relocate::relocate_volume_tail_with_progress(
+                &volume.path,
+                keep_lcn,
+                &mut relocation_progress,
+            )?;
+        }
+        progress("shrinking", 0, 0);
         let fs_shrunk = new_sectors < current_volume_sectors;
         if fs_shrunk {
             fs::volume::shrink_volume(&volume.path, new_sectors)?;
@@ -429,6 +477,7 @@ fn resize_ntfs_partition(
         let shrink_bytes = i64::try_from(old_size_bytes - new_size_bytes).map_err(|_| {
             Error::Operation("el tamaño de la partición es demasiado grande".into())
         })?;
+        progress("updatingTable", 0, 0);
         match grow_partition_live(
             disk_index,
             partition_number,
@@ -457,6 +506,7 @@ fn resize_ntfs_partition(
         let grow_bytes = i64::try_from(new_size_bytes - old_size_bytes).map_err(|_| {
             Error::Operation("el tamaño de la partición es demasiado grande".into())
         })?;
+        progress("updatingTable", 0, 0);
         grow_partition_live(
             disk_index,
             partition_number,
@@ -464,6 +514,7 @@ fn resize_ntfs_partition(
             grow_bytes,
         )?;
         if new_sectors > current_volume_sectors {
+            progress("extendingFilesystem", 0, 0);
             fs::volume::extend_volume(&volume.path, new_sectors).map_err(|err| {
                 Error::Operation(format!(
                     "la partición se amplió a {new_size_bytes} bytes pero falló extender el sistema de archivos NTFS: {err}. Volvé a ejecutar resize con el mismo tamaño para reintentar."
@@ -625,12 +676,14 @@ fn resize_fat_partition(
     old_size_bytes: u64,
     new_size_bytes: u64,
     boot_sector: &[u8],
+    progress: &mut dyn FnMut(&'static str, u64, u64),
 ) -> Result<()> {
     let mut boot = fs::fat::parse_boot_sector(boot_sector)?;
     if new_size_bytes == old_size_bytes {
         return Ok(());
     }
     if new_size_bytes > old_size_bytes {
+        progress("growing", 0, 0);
         return grow_fat_partition(
             disk_index,
             partition_number,
@@ -698,6 +751,7 @@ fn resize_fat_partition(
             boot_sector,
             &boot,
             new_total_sectors,
+            progress,
         );
     }
     let removed_clusters = old_cluster_count - new_cluster_count;
@@ -715,7 +769,18 @@ fn resize_fat_partition(
     {
         let plan_path = fs::fat_relocate::plan_path(&journal_path);
         fs::fat_relocate::save_relocation_plan(&plan_path, &plan)?;
-        if let Err(err) = fs::fat_relocate::execute_relocation(&mut device, &journal_path, &plan) {
+        let relocation_result = {
+            let mut relocation_progress = |done: u64, total: u64| {
+                progress("relocating", done, total);
+            };
+            fs::fat_relocate::execute_relocation_with_progress(
+                &mut device,
+                &journal_path,
+                &plan,
+                &mut relocation_progress,
+            )
+        };
+        if let Err(err) = relocation_result {
             if plan_path.exists() {
                 return Err(Error::Operation(format!(
                     "{err}; quedó un plan de reubicación FAT pendiente que se reanudará en la próxima recuperación del disco"
@@ -727,6 +792,7 @@ fn resize_fat_partition(
         boot = fs::fat::parse_boot_sector(&refreshed)?;
         relocated = true;
     }
+    progress("shrinking", 0, 0);
     let fsinfo_free_count = if relocated && boot.fat_type == fs::fat::FatType::Fat32 {
         Some(fs::fat_relocate::count_free_clusters(
             &mut device,
@@ -1130,12 +1196,14 @@ fn resize_exfat_partition(
     old_size_bytes: u64,
     new_size_bytes: u64,
     boot_sector: &[u8],
+    progress: &mut dyn FnMut(&'static str, u64, u64),
 ) -> Result<()> {
     let boot = fs::exfat::parse_boot_sector(boot_sector)?;
     if new_size_bytes == old_size_bytes {
         return Ok(());
     }
     if new_size_bytes > old_size_bytes {
+        progress("growing", 0, 0);
         return grow_exfat_partition(
             disk_index,
             partition_number,
@@ -1181,8 +1249,21 @@ fn resize_exfat_partition(
             .into_iter()
             .find(|volume| volume.starting_offset == partition_offset_bytes as i64)
     {
-        fs::relocate::relocate_volume_tail(&volume.path, new_cluster_count as u64)?;
+        let cluster_size = boot.cluster_size_bytes();
+        let mut relocation_progress = |done: u64, total: u64| {
+            progress(
+                "relocating",
+                done.saturating_mul(cluster_size),
+                total.saturating_mul(cluster_size),
+            );
+        };
+        fs::relocate::relocate_volume_tail_with_progress(
+            &volume.path,
+            new_cluster_count as u64,
+            &mut relocation_progress,
+        )?;
     }
+    progress("shrinking", 0, 0);
     let bitmaps = {
         let mut reader = PhysicalDiskDevice::open_read_only(disk_index)?;
         let bitmaps = find_exfat_bitmaps(&mut reader, partition_offset_bytes, &boot)?;
@@ -1315,6 +1396,7 @@ fn shrink_convert_fat_partition(
     boot_sector: &[u8],
     boot: &fs::fat::FatBootSector,
     new_total_sectors: u64,
+    progress: &mut dyn FnMut(&'static str, u64, u64),
 ) -> Result<()> {
     let _ = boot_sector;
     let mut device = PhysicalDiskDevice::open(disk_index)?;
@@ -1396,7 +1478,18 @@ fn shrink_convert_fat_partition(
     )? {
         let plan_path = fs::fat_relocate::plan_path(&journal_path);
         fs::fat_relocate::save_relocation_plan(&plan_path, &plan)?;
-        if let Err(err) = fs::fat_relocate::execute_relocation(&mut device, &journal_path, &plan) {
+        let relocation_result = {
+            let mut relocation_progress = |done: u64, total: u64| {
+                progress("relocating", done, total);
+            };
+            fs::fat_relocate::execute_relocation_with_progress(
+                &mut device,
+                &journal_path,
+                &plan,
+                &mut relocation_progress,
+            )
+        };
+        if let Err(err) = relocation_result {
             if plan_path.exists() {
                 return Err(Error::Operation(format!(
                     "{err}; quedó un plan de reubicación FAT pendiente que se reanudará en la próxima recuperación del disco"
@@ -1406,6 +1499,7 @@ fn shrink_convert_fat_partition(
         }
     }
 
+    progress("shrinking", 0, 0);
     // Reload the boot sector because tail relocation can move root_cluster.
     let refreshed_bytes = read_device_bytes(&mut device, partition_offset_bytes, 512)?;
     let refreshed_boot = fs::fat::parse_boot_sector(&refreshed_bytes)?;

@@ -1,5 +1,6 @@
 use std::path::Path;
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use partwin_core::image as image_service;
 use partwin_core::partition::gpt;
@@ -471,6 +472,76 @@ struct PlanProgressDto {
     total_bytes: u64,
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct OperationProgressDto {
+    operation: String,
+    phase: String,
+    completed_bytes: u64,
+    total_bytes: u64,
+}
+
+struct ProgressEmitter {
+    app: tauri::AppHandle,
+    operation: &'static str,
+    last_emit: Instant,
+    last_completed: u64,
+    last_total: u64,
+    last_phase: &'static str,
+}
+
+impl ProgressEmitter {
+    fn new(app: tauri::AppHandle, operation: &'static str) -> Self {
+        Self {
+            app,
+            operation,
+            last_emit: Instant::now(),
+            last_completed: 0,
+            last_total: 0,
+            last_phase: "",
+        }
+    }
+
+    fn emit(&mut self, phase: &'static str, completed_bytes: u64, total_bytes: u64) {
+        let _ = self.app.emit(
+            "operation-progress",
+            OperationProgressDto {
+                operation: self.operation.to_string(),
+                phase: phase.to_string(),
+                completed_bytes,
+                total_bytes,
+            },
+        );
+        self.last_emit = Instant::now();
+        self.last_completed = completed_bytes;
+        self.last_total = total_bytes;
+        self.last_phase = phase;
+    }
+
+    fn bytes(&mut self, phase: &'static str, completed_bytes: u64, total_bytes: u64) {
+        let now = Instant::now();
+        let finished = total_bytes > 0 && completed_bytes >= total_bytes;
+        let changed_phase = phase != self.last_phase || total_bytes != self.last_total;
+        let enough_progress =
+            completed_bytes.saturating_sub(self.last_completed) >= 16 * 1024 * 1024;
+        if changed_phase
+            || finished
+            || enough_progress
+            || now.duration_since(self.last_emit) >= Duration::from_millis(100)
+        {
+            self.emit(phase, completed_bytes, total_bytes);
+        }
+    }
+
+    fn phase(&mut self, phase: &'static str) {
+        self.bytes(phase, 0, 0);
+    }
+
+    fn finish(&mut self) {
+        self.emit("done", 1, 1);
+    }
+}
+
 #[tauri::command]
 async fn apply_plan(
     disk_index: Option<u32>,
@@ -689,28 +760,54 @@ fn delete_partition(
 }
 
 #[tauri::command]
-fn resize_partition(
+async fn resize_partition(
     disk_index: Option<u32>,
     image_path: Option<String>,
     partition_number: u32,
     new_size_bytes: u64,
     table_only: Option<bool>,
+    app: tauri::AppHandle,
 ) -> Result<(), String> {
-    match resolve_target(disk_index, image_path)? {
-        Target::Disk(index) => service::resize_physical_partition_with_options(
-            index,
-            partition_number,
-            new_size_bytes,
-            table_only.unwrap_or(false),
-        ),
-        Target::Image(path) => image_service::resize_image_partition(
-            Path::new(&path),
-            partition_number,
-            new_size_bytes,
-            table_only.unwrap_or(false),
-        ),
+    let target = resolve_target(disk_index, image_path)?;
+    let table_only = table_only.unwrap_or(false);
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let mut emitter = ProgressEmitter::new(app, "resize_partition");
+        emitter.phase("preparing");
+        let result = match target {
+            Target::Disk(index) => {
+                let mut progress =
+                    |phase: &'static str, done: u64, total: u64| emitter.bytes(phase, done, total);
+                service::resize_physical_partition_with_progress(
+                    index,
+                    partition_number,
+                    new_size_bytes,
+                    table_only,
+                    &mut progress,
+                )
+            }
+            Target::Image(path) => {
+                emitter.phase("updatingTable");
+                image_service::resize_image_partition(
+                    Path::new(&path),
+                    partition_number,
+                    new_size_bytes,
+                    table_only,
+                )
+            }
+        };
+        match result {
+            Ok(()) => {
+                emitter.finish();
+                Ok(())
+            }
+            Err(err) => Err(error_message(err)),
+        }
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(err) => Err(format!("falló el redimensionado: {err}")),
     }
-    .map_err(error_message)
 }
 
 #[tauri::command]
@@ -862,7 +959,7 @@ fn set_partition_drive_letter(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn clone_partition(
+async fn clone_partition(
     source_disk_index: Option<u32>,
     source_image_path: Option<String>,
     source_partition: u32,
@@ -870,6 +967,7 @@ fn clone_partition(
     dest_image_path: Option<String>,
     dest_partition: Option<u32>,
     name: Option<String>,
+    app: tauri::AppHandle,
 ) -> Result<ClonePartitionReportDto, String> {
     let source = resolve_location(source_disk_index, source_image_path)?;
     let dest = resolve_location(dest_disk_index, dest_image_path)?;
@@ -879,71 +977,127 @@ fn clone_partition(
             name: name.filter(|value| !value.trim().is_empty()),
         },
     };
-    let mut progress = |_done: u64, _total: u64| {};
-    partwin_core::clone_partition_between_locations(
-        &source,
-        source_partition,
-        &dest,
-        target,
-        &mut progress,
-        &|| false,
-    )
-    .map(Into::into)
-    .map_err(error_message)
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let mut emitter = ProgressEmitter::new(app, "clone_partition");
+        emitter.phase("preparing");
+        let result = {
+            let mut progress = |done: u64, total: u64| {
+                emitter.bytes("copying", done, total);
+            };
+            partwin_core::clone_partition_between_locations(
+                &source,
+                source_partition,
+                &dest,
+                target,
+                &mut progress,
+                &|| false,
+            )
+        };
+        match result {
+            Ok(report) => {
+                emitter.finish();
+                Ok(report.into())
+            }
+            Err(err) => Err(error_message(err)),
+        }
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(err) => Err(format!("falló el clonado de la partición: {err}")),
+    }
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn clone_disk(
+async fn clone_disk(
     source_disk_index: Option<u32>,
     source_image_path: Option<String>,
     dest_disk_index: Option<u32>,
     dest_image_path: Option<String>,
     new_ids: bool,
     force_new_ids: bool,
+    app: tauri::AppHandle,
 ) -> Result<CloneDiskReportDto, String> {
     let source = resolve_location(source_disk_index, source_image_path)?;
     let dest = resolve_location(dest_disk_index, dest_image_path)?;
-    let mut progress = |_done: u64, _total: u64| {};
-    partwin_core::clone_disk_between_locations(
-        &source,
-        &dest,
-        new_ids,
-        force_new_ids,
-        &mut progress,
-        &|| false,
-    )
-    .map(Into::into)
-    .map_err(error_message)
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let mut emitter = ProgressEmitter::new(app, "clone_disk");
+        emitter.phase("preparing");
+        let result = {
+            let mut progress = |done: u64, total: u64| {
+                emitter.bytes("copying", done, total);
+            };
+            partwin_core::clone_disk_between_locations(
+                &source,
+                &dest,
+                new_ids,
+                force_new_ids,
+                &mut progress,
+                &|| false,
+            )
+        };
+        match result {
+            Ok(report) => {
+                emitter.finish();
+                Ok(report.into())
+            }
+            Err(err) => Err(error_message(err)),
+        }
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(err) => Err(format!("falló el clonado del disco: {err}")),
+    }
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn create_backup(
+async fn create_backup(
     source_disk_index: Option<u32>,
     source_image_path: Option<String>,
     partition: Option<u32>,
     file: String,
     compress: bool,
+    app: tauri::AppHandle,
 ) -> Result<BackupReportDto, String> {
     if file.trim().is_empty() {
         return Err("Elegí un archivo de destino para el backup.".into());
     }
     let source = resolve_location(source_disk_index, source_image_path)?;
-    let mut progress = |_done: u64, _total: u64| {};
-    let report = partwin_core::backup_between_locations(
-        &source,
-        partition,
-        Path::new(&file),
-        compress,
-        &mut progress,
-        &|| false,
-    )
-    .map_err(error_message)?;
-    Ok(BackupReportDto {
-        info: report.info.into(),
-        archive_bytes: report.archive_bytes,
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let mut emitter = ProgressEmitter::new(app, "create_backup");
+        emitter.phase("preparing");
+        let result = {
+            let mut progress = |done: u64, total: u64| {
+                emitter.bytes("copying", done, total);
+            };
+            partwin_core::backup_between_locations(
+                &source,
+                partition,
+                Path::new(&file),
+                compress,
+                &mut progress,
+                &|| false,
+            )
+        };
+        match result {
+            Ok(report) => {
+                emitter.finish();
+                Ok(BackupReportDto {
+                    info: report.info.into(),
+                    archive_bytes: report.archive_bytes,
+                })
+            }
+            Err(err) => Err(error_message(err)),
+        }
     })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(err) => Err(format!("falló el backup: {err}")),
+    }
 }
 
 #[tauri::command]
@@ -954,23 +1108,42 @@ fn inspect_backup_file(path: String) -> Result<BackupInfoDto, String> {
 }
 
 #[tauri::command]
-fn restore_backup(
+async fn restore_backup(
     file: String,
     dest_disk_index: Option<u32>,
     dest_image_path: Option<String>,
     dest_partition: Option<u32>,
+    app: tauri::AppHandle,
 ) -> Result<RestoreReportDto, String> {
     let dest = resolve_location(dest_disk_index, dest_image_path)?;
-    let mut progress = |_done: u64, _total: u64| {};
-    partwin_core::restore_backup_between_locations(
-        Path::new(&file),
-        &dest,
-        dest_partition,
-        &mut progress,
-        &|| false,
-    )
-    .map(Into::into)
-    .map_err(error_message)
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        let mut emitter = ProgressEmitter::new(app, "restore_backup");
+        emitter.phase("preparing");
+        let result = {
+            let mut progress = |done: u64, total: u64| {
+                emitter.bytes("copying", done, total);
+            };
+            partwin_core::restore_backup_between_locations(
+                Path::new(&file),
+                &dest,
+                dest_partition,
+                &mut progress,
+                &|| false,
+            )
+        };
+        match result {
+            Ok(report) => {
+                emitter.finish();
+                Ok(report.into())
+            }
+            Err(err) => Err(error_message(err)),
+        }
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(err) => Err(format!("falló la restauración: {err}")),
+    }
 }
 
 #[tauri::command]
