@@ -260,7 +260,11 @@ const es = {
   "cloneDisk.currentSize": "Actual: {size}",
   "cloneDisk.targetSize": "Nuevo: {size}",
   "cloneDisk.sharePercent": "Porcentaje",
-  "cloneDisk.resizeHint": "Distribuye el espacio entre las particiones de datos; 0 % deja la partición sin cambios. Las particiones EFI, recuperación, arranque y sistema conservan su tamaño. El sistema de archivos se redimensiona automáticamente cuando está soportado (FAT/FAT32 y exFAT; NTFS en destino físico al ampliar).",
+  "cloneDisk.resizeHint": "Distribuye el espacio entre las particiones de datos; 0 % deja la partición sin cambios. Las particiones EFI, recuperación, arranque y sistema conservan su tamaño. El sistema de archivos se redimensiona automáticamente cuando está soportado (FAT/FAT32 y exFAT, incluidas conversiones FAT; NTFS en destino físico al ampliar).",
+  "cloneDisk.issueNtfsShrink": "La partición {partition} usa NTFS y no se puede reducir automáticamente durante el clonado. Reduce la partición desde Windows antes de clonar o desactiva el redimensionado.",
+  "cloneDisk.issueNtfsImageGrow": "La partición {partition} usa NTFS y no se puede ampliar automáticamente su sistema de archivos en una imagen. Usa un disco físico como destino o desactiva el redimensionado.",
+  "cloneDisk.issueExfatTail": "La partición {partition} usa exFAT con clusters asignados al final; reduce menos espacio o libera esos datos antes de clonar.",
+  "cloneDisk.issueUnsupported": "El sistema de archivos de la partición {partition} no se puede redimensionar automáticamente durante el clonado.",
   "error.invalidPartition": "Introduce un número de partición válido o deja vacío.",
 } as const;
 
@@ -526,7 +530,11 @@ const en: Record<MessageKey, string> = {
   "cloneDisk.currentSize": "Current: {size}",
   "cloneDisk.targetSize": "New: {size}",
   "cloneDisk.sharePercent": "Percentage",
-  "cloneDisk.resizeHint": "Distribute the space among data partitions; 0 % leaves a partition unchanged. EFI, recovery, boot and system partitions keep their size. The filesystem is resized automatically when supported (FAT/FAT32 and exFAT; NTFS on a physical destination when growing).",
+  "cloneDisk.resizeHint": "Distribute the space among data partitions; 0 % leaves a partition unchanged. EFI, recovery, boot and system partitions keep their size. The filesystem is resized automatically when supported (FAT/FAT32 and exFAT, including FAT conversions; NTFS on a physical destination when growing).",
+  "cloneDisk.issueNtfsShrink": "Partition {partition} uses NTFS and cannot be shrunk automatically during cloning. Shrink the partition from Windows before cloning or disable resizing.",
+  "cloneDisk.issueNtfsImageGrow": "Partition {partition} uses NTFS and its filesystem cannot be grown automatically on an image. Use a physical disk as the destination or disable resizing.",
+  "cloneDisk.issueExfatTail": "Partition {partition} uses exFAT with allocated clusters at the end; reduce less space or free those data before cloning.",
+  "cloneDisk.issueUnsupported": "The filesystem of partition {partition} cannot be resized automatically during cloning.",
   "error.invalidPartition": "Enter a valid partition number or leave empty.",
 };
 

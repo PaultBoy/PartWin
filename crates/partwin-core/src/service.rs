@@ -986,9 +986,18 @@ pub(crate) fn grow_fat_filesystem_on_device(
         fs::fat::FatType::Fat32
     };
     if target_type != boot.fat_type {
-        return Err(Error::Unsupported(format!(
-            "no se puede convertir automáticamente FAT {label} a otro tipo durante el clonado"
-        )));
+        let geometry = fs::fat_convert::compute_conversion_geometry(
+            boot_sector,
+            &boot,
+            new_total_sectors,
+            target_type,
+        )?;
+        return fs::fat_convert::execute_conversion(
+            device,
+            journal_path,
+            partition_offset_bytes,
+            &geometry,
+        );
     }
     let mut new_fat_size = old_fat_size;
     for _ in 0..16 {
@@ -1167,12 +1176,7 @@ pub(crate) fn shrink_fat_filesystem_on_device(
     let old_total_sectors = boot.total_sectors();
     let new_total_sectors = new_size_bytes / bps;
     if new_total_sectors >= old_total_sectors {
-        if new_total_sectors == old_total_sectors {
-            return Ok(());
-        }
-        return Err(Error::Operation(
-            "el tamaño nuevo debe ser menor que el volumen actual".into(),
-        ));
+        return Ok(());
     }
     let old_cluster_count = boot
         .cluster_count()
@@ -1191,9 +1195,14 @@ pub(crate) fn shrink_fat_filesystem_on_device(
     }
     let target_type = fs::fat::fat_type_for_cluster_count(new_cluster_count);
     if target_type != boot.fat_type {
-        return Err(Error::Unsupported(
-            "no se puede convertir el tipo de FAT automáticamente durante el clonado".into(),
-        ));
+        return shrink_convert_fat_filesystem_on_device(
+            device,
+            partition_offset_bytes,
+            new_total_sectors,
+            boot_sector,
+            &boot,
+            journal_path,
+        );
     }
     let removed_clusters = old_cluster_count - new_cluster_count;
     let mut relocated = false;
@@ -1324,6 +1333,136 @@ pub(crate) fn shrink_fat_filesystem_on_device(
         session.write_at(*offset, buffer)?;
     }
     session.commit()
+}
+
+fn shrink_convert_fat_filesystem_on_device(
+    device: &mut dyn BlockDevice,
+    partition_offset_bytes: u64,
+    new_total_sectors: u64,
+    boot_sector: &[u8],
+    boot: &fs::fat::FatBootSector,
+    journal_path: &std::path::Path,
+) -> Result<()> {
+    let _ = boot_sector;
+    let fresh_bytes = read_device_bytes(device, partition_offset_bytes, 512)?;
+    let fresh_boot = fs::fat::parse_boot_sector(&fresh_bytes)?;
+    if fresh_boot.fat_type != boot.fat_type || fresh_boot.total_sectors() != boot.total_sectors() {
+        return Err(Error::Operation(
+            "el volumen FAT cambió mientras se preparaba la conversión; reintenta la operación"
+                .into(),
+        ));
+    }
+    let rough_clusters = fresh_boot
+        .cluster_count_for_total(new_total_sectors)
+        .ok_or_else(|| {
+            Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el sistema de archivos".into(),
+            )
+        })?;
+    if rough_clusters == 0 {
+        return Err(Error::Operation(
+            "el tamaño nuevo es demasiado pequeño para el sistema de archivos".into(),
+        ));
+    }
+    let root_entries_required = if fresh_boot.fat_type == fs::fat::FatType::Fat32 {
+        Some(fs::fat_convert::required_fixed_root_entries(
+            device,
+            partition_offset_bytes,
+            &fresh_boot,
+        )?)
+    } else {
+        None
+    };
+    let candidates: Vec<fs::fat::FatType> = match fresh_boot.fat_type {
+        fs::fat::FatType::Fat32 => {
+            if rough_clusters >= 4085 {
+                vec![fs::fat::FatType::Fat16, fs::fat::FatType::Fat12]
+            } else {
+                vec![fs::fat::FatType::Fat12, fs::fat::FatType::Fat16]
+            }
+        }
+        fs::fat::FatType::Fat16 => vec![fs::fat::FatType::Fat12],
+        fs::fat::FatType::Fat12 => {
+            return Err(Error::Unsupported(
+                "un volumen FAT12 no puede convertirse a un tipo FAT inferior".into(),
+            ));
+        }
+    };
+    let mut selected = None;
+    let mut last_error = None;
+    for target in candidates {
+        match fs::fat_convert::compute_downward_conversion_geometry(
+            &fresh_bytes,
+            &fresh_boot,
+            new_total_sectors,
+            target,
+            root_entries_required.unwrap_or(0),
+        ) {
+            Ok(geometry) => {
+                selected = Some(geometry);
+                break;
+            }
+            Err(err) => last_error = Some(err),
+        }
+    }
+    let mut geometry = selected.ok_or_else(|| {
+        last_error.unwrap_or_else(|| {
+            Error::Operation("no se encontró una geometría FAT válida para el nuevo tamaño".into())
+        })
+    })?;
+    if let Some(plan) = fs::fat_relocate::plan_shrink_relocation(
+        device,
+        partition_offset_bytes,
+        geometry.new_cluster_count,
+    )? {
+        let plan_path = fs::fat_relocate::plan_path(journal_path);
+        fs::fat_relocate::save_relocation_plan(&plan_path, &plan)?;
+        if let Err(err) = fs::fat_relocate::execute_relocation_with_progress(
+            device,
+            journal_path,
+            &plan,
+            &mut |_, _| {},
+        ) {
+            if plan_path.exists() {
+                return Err(Error::Operation(format!(
+                    "{err}; quedó un plan de reubicación FAT pendiente"
+                )));
+            }
+            return Err(err);
+        }
+    }
+    let refreshed_bytes = read_device_bytes(device, partition_offset_bytes, 512)?;
+    let refreshed_boot = fs::fat::parse_boot_sector(&refreshed_bytes)?;
+    if refreshed_boot.fat_type != fresh_boot.fat_type
+        || refreshed_boot.total_sectors() != fresh_boot.total_sectors()
+    {
+        return Err(Error::Operation(
+            "el volumen FAT cambió durante la reubicación previa a la conversión".into(),
+        ));
+    }
+    let recomputed = fs::fat_convert::compute_downward_conversion_geometry(
+        &refreshed_bytes,
+        &refreshed_boot,
+        new_total_sectors,
+        geometry.target_type,
+        geometry.new_root_entry_count,
+    )?;
+    if recomputed.new_cluster_count != geometry.new_cluster_count
+        || recomputed.new_fat_size != geometry.new_fat_size
+        || recomputed.new_root_entry_count != geometry.new_root_entry_count
+        || recomputed.new_data_start_sector != geometry.new_data_start_sector
+    {
+        return Err(Error::Operation(
+            "la geometría de la conversión FAT cambió durante la reubicación".into(),
+        ));
+    }
+    geometry = recomputed;
+    fs::fat_convert::execute_downward_conversion(
+        device,
+        journal_path,
+        partition_offset_bytes,
+        &geometry,
+    )
 }
 
 /// Grows an exFAT filesystem in place on `device` without changing the
@@ -1498,6 +1637,49 @@ pub(crate) fn grow_exfat_filesystem_on_device(
     session.commit()
 }
 
+/// Checks whether an exFAT volume could be shrunk to `new_size_bytes` without
+/// relocating allocated tail clusters.
+pub(crate) fn validate_exfat_shrink_tail_free(
+    device: &mut dyn BlockDevice,
+    partition_offset_bytes: u64,
+    new_size_bytes: u64,
+    boot_sector: &[u8],
+) -> Result<()> {
+    let boot = fs::exfat::parse_boot_sector(boot_sector)?;
+    let bps = boot.bytes_per_sector() as u64;
+    if !new_size_bytes.is_multiple_of(bps) {
+        return Err(Error::Operation(format!(
+            "el tamaño nuevo debe ser un múltiplo de {bps} bytes"
+        )));
+    }
+    let new_total_sectors = new_size_bytes / bps;
+    if new_total_sectors >= boot.volume_length {
+        return Ok(());
+    }
+    let new_cluster_count = boot
+        .cluster_count_for_volume_length(new_total_sectors)
+        .ok_or_else(|| {
+            Error::Operation(
+                "el tamaño nuevo es demasiado pequeño para el sistema de archivos exFAT".into(),
+            )
+        })?;
+    if new_cluster_count > boot.cluster_count {
+        return Err(Error::Operation(
+            "el tamaño nuevo requiere más clusters que el volumen actual".into(),
+        ));
+    }
+    let bitmaps = find_exfat_bitmaps(device, partition_offset_bytes, &boot)?;
+    let active = exfat_active_fat_index(&boot) as usize;
+    check_exfat_trailing_clusters_free(
+        device,
+        partition_offset_bytes,
+        &boot,
+        &bitmaps[active],
+        new_cluster_count,
+        boot.cluster_count,
+    )
+}
+
 /// Shrinks an exFAT filesystem in place on `device` without changing the
 /// partition table. Only possible when the trailing clusters are free.
 pub(crate) fn shrink_exfat_filesystem_on_device(
@@ -1516,12 +1698,7 @@ pub(crate) fn shrink_exfat_filesystem_on_device(
     }
     let new_total_sectors = new_size_bytes / bps;
     if new_total_sectors >= boot.volume_length {
-        if new_total_sectors == boot.volume_length {
-            return Ok(());
-        }
-        return Err(Error::Operation(
-            "el tamaño nuevo debe ser menor que el volumen actual".into(),
-        ));
+        return Ok(());
     }
     let new_cluster_count = boot
         .cluster_count_for_volume_length(new_total_sectors)

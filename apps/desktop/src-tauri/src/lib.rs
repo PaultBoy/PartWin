@@ -156,6 +156,8 @@ struct CloneDiskPartitionLayoutDto {
     target_offset_bytes: u64,
     target_size_bytes: u64,
     delta_bytes: i64,
+    filesystem: String,
+    resize_issue: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -195,6 +197,8 @@ impl From<partwin_core::CloneDiskPreview> for CloneDiskPreviewDto {
                     target_offset_bytes: partition.target_offset_bytes,
                     target_size_bytes: partition.target_size_bytes,
                     delta_bytes: partition.delta_bytes,
+                    filesystem: partition.filesystem,
+                    resize_issue: partition.resize_issue,
                 })
                 .collect(),
         }

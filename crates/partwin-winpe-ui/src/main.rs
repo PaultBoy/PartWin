@@ -1346,6 +1346,13 @@ impl AppState {
         let dest_error = s.no_destination.to_string();
         let boot_error = s.boot_clone_error.to_string();
         let share_error = s.clone_share_error.to_string();
+        let share_numbers: Vec<u32> = resizable.iter().map(|partition| partition.number).collect();
+        let share_numbers_for_validate = share_numbers.clone();
+        let issue_ntfs_shrink = s.clone_issue_ntfs_shrink;
+        let issue_ntfs_grow = s.clone_issue_ntfs_grow;
+        let issue_exfat_tail = s.clone_issue_exfat_tail;
+        let issue_unsupported = s.clone_issue_unsupported;
+        let preview_error = s.clone_preview_error;
         let validate = move |values: &[String]| {
             if values.first().is_none_or(|value| value.is_empty()) {
                 return Err(dest_error.clone());
@@ -1370,6 +1377,49 @@ impl AppState {
                 }
                 if total == 0 {
                     return Err(share_error.clone());
+                }
+            }
+            if resize_enabled {
+                let Some(dest_index) = values[0].trim().parse::<u32>().ok() else {
+                    return Err(dest_error.clone());
+                };
+                let mut shares = Vec::new();
+                if share_count > 1 {
+                    for (index, partition_number) in share_numbers_for_validate.iter().enumerate() {
+                        let weight = values
+                            .get(4 + index)
+                            .and_then(|value| value.trim().parse::<u64>().ok())
+                            .unwrap_or(0);
+                        shares.push(partwin_core::CloneDiskPartitionShare {
+                            partition_number: *partition_number,
+                            weight,
+                        });
+                    }
+                }
+                let options = partwin_core::CloneDiskResizeOptions {
+                    resize_partitions: true,
+                    shares,
+                };
+                let preview = partwin_core::preview_clone_disk_with_options(
+                    &partwin_core::CloneLocation::Physical(disk_index),
+                    &partwin_core::CloneLocation::Physical(dest_index),
+                    !preserve,
+                    &options,
+                )
+                .map_err(|err| sfmt(preview_error, &[err.to_string()]))?;
+                if let Some((partition, issue)) = preview.layout.iter().find_map(|partition| {
+                    partition
+                        .resize_issue
+                        .as_ref()
+                        .map(|issue| (partition.partition_number, issue.clone()))
+                }) {
+                    let template = match issue.as_str() {
+                        "ntfs_shrink" => issue_ntfs_shrink,
+                        "ntfs_image_grow" => issue_ntfs_grow,
+                        "exfat_tail" => issue_exfat_tail,
+                        _ => issue_unsupported,
+                    };
+                    return Err(sfmt(template, &[partition.to_string()]));
                 }
             }
             Ok(())
@@ -1439,13 +1489,13 @@ impl AppState {
         let resize_enabled = bool_value(&values[3]);
         let mut shares = Vec::new();
         if resize_enabled && share_count > 1 {
-            for (index, partition) in resizable.iter().enumerate() {
+            for (index, partition_number) in share_numbers.iter().enumerate() {
                 let weight = values
                     .get(4 + index)
                     .and_then(|value| value.trim().parse::<u64>().ok())
                     .unwrap_or(0);
                 shares.push(partwin_core::CloneDiskPartitionShare {
-                    partition_number: partition.number,
+                    partition_number: *partition_number,
                     weight,
                 });
             }

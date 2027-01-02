@@ -62,6 +62,8 @@ type CloneDiskPartitionLayout = {
   targetOffsetBytes: number;
   targetSizeBytes: number;
   deltaBytes: number;
+  filesystem: string;
+  resizeIssue: string | null;
 };
 
 type CloneDiskPreview = {
@@ -154,6 +156,25 @@ type OperationProgressEvent = {
 
 function diskKey(disk: Disk): string {
   return disk.imagePath ? `image:${disk.imagePath}` : `disk:${disk.index}`;
+}
+
+function cloneResizeIssueMessage(
+  partition: CloneDiskPartitionLayout,
+  t: Translate,
+): string | null {
+  const vars = { partition: partition.partitionNumber };
+  switch (partition.resizeIssue) {
+    case "ntfs_shrink":
+      return t("cloneDisk.issueNtfsShrink", vars);
+    case "ntfs_image_grow":
+      return t("cloneDisk.issueNtfsImageGrow", vars);
+    case "exfat_tail":
+      return t("cloneDisk.issueExfatTail", vars);
+    case "unsupported_filesystem":
+      return t("cloneDisk.issueUnsupported", vars);
+    default:
+      return null;
+  }
 }
 
 function diskLabel(disk: Disk, t: Translate): string {
@@ -1153,6 +1174,10 @@ function App() {
           setDialogError(cloneDiskPreviewError);
           return;
         }
+        if (cloneResizeEnabled && cloneResizeIssues.length > 0) {
+          setDialogError(cloneResizeIssues[0].message);
+          return;
+        }
         command = "clone_disk";
         args = {
           sourceDiskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
@@ -1424,6 +1449,12 @@ function App() {
     (sum, partition) => sum + (cloneResizeShares[partition.partitionNumber] ?? 0),
     0,
   );
+  const cloneResizeIssues = cloneResizeEnabled
+    ? cloneResizableLayout.flatMap((partition) => {
+        const message = cloneResizeIssueMessage(partition, t);
+        return message ? [{ partition, message }] : [];
+      })
+    : [];
 
   return (
     <main className="app">
@@ -2193,6 +2224,13 @@ function App() {
                                 <p className="hint">{t("cloneDisk.resizeHint")}</p>
                               </div>
                             )}
+                            {cloneResizeIssues.length > 0 && (
+                              <div className="warning-box" role="alert">
+                                {cloneResizeIssues.map(({ partition, message }) => (
+                                  <div key={partition.partitionNumber}>{message}</div>
+                                ))}
+                              </div>
+                            )}
                           </>
                         )}
                       </div>
@@ -2932,7 +2970,12 @@ function App() {
                 type="button"
                 className={dangerDialog ? "danger" : "primary"}
                 onClick={() => void execute()}
-                disabled={busy}
+                disabled={
+                  busy ||
+                  (dialog.kind === "clone-disk" &&
+                    cloneResizeEnabled &&
+                    cloneResizeIssues.length > 0)
+                }
               >
                 {busy ? t("common.running") : confirmLabel(dialog, t)}
               </button>
