@@ -1259,7 +1259,7 @@ fn resolve_restore_target(
                     Err(err) => {
                         if dest.size_bytes() < header.payload_bytes {
                             return Err(Error::Operation(format!(
-                                "no se puede restaurar un backup de disco en un destino más chico: el backup no contiene una tabla de particiones válida ({err})"
+                                "no se puede restaurar un backup de disco en un destino más pequeño: el backup no contiene una tabla de particiones válida ({err})"
                             )));
                         }
                         // Larger destination with a raw/unformatted backup:
@@ -1279,7 +1279,7 @@ fn resolve_restore_target(
         BackupKind::Partition => {
             if dest.size_bytes() < header.payload_bytes {
                 return Err(Error::Operation(format!(
-                    "el destino ({}) es más chico que el contenido del backup ({})",
+                    "el destino ({}) es más pequeño que el contenido del backup ({})",
                     dest.size_bytes(),
                     header.payload_bytes
                 )));
@@ -1299,13 +1299,13 @@ fn resolve_restore_target(
                         && mbr::is_extended_type(kind)
                     {
                         return Err(Error::Operation(
-                            "no se puede restaurar sobre la partición extendida; elegí una partición de datos"
+                            "no se puede restaurar sobre la partición extendida; elige una partición de datos"
                                 .into(),
                         ));
                     }
                     if partition.size_bytes < header.payload_bytes {
                         return Err(Error::Operation(format!(
-                            "la partición destino ({}) es más chica que el backup ({})",
+                            "la partición destino ({}) es más pequeña que el backup ({})",
                             partition.size_bytes, header.payload_bytes
                         )));
                     }
@@ -1321,7 +1321,7 @@ fn resolve_restore_target(
                 None => {
                     let meta = header.partition_meta.as_ref().ok_or_else(|| {
                         Error::Operation(
-                            "el backup no contiene metadatos de partición para crear una partición nueva; indicá --partition N para restaurar sobre una partición existente"
+                            "el backup no contiene metadatos de partición para crear una partición nueva; indica --partition N para restaurar sobre una partición existente"
                                 .into(),
                         )
                     })?;
@@ -1515,7 +1515,7 @@ pub fn recover_restore_plan(dest: &mut dyn BlockDevice, journal_path: &Path) -> 
         .ok_or_else(|| Error::Operation("rango del plan de restore desbordado".into()))?;
     if dest.size_bytes() < end {
         return Err(Error::Operation(
-            "el destino es más chico que el rango del plan de restore".into(),
+            "el destino es más pequeño que el rango del plan de restore".into(),
         ));
     }
     let cancel = || false;

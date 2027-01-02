@@ -68,7 +68,7 @@ fn resolve_target(
     match (disk_index, image_path) {
         (Some(index), None) => Ok(Target::Disk(index)),
         (None, Some(path)) => Ok(Target::Image(path)),
-        _ => Err("Indicá exactamente un disco físico o una imagen.".into()),
+        _ => Err("Indica exactamente un disco físico o una imagen.".into()),
     }
 }
 
@@ -945,7 +945,7 @@ fn set_partition_drive_letter(
                     (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase()),
                     _ => {
                         return Err(format!(
-                            "letra de unidad inválida: '{text}' (usá una letra A-Z)"
+                            "letra de unidad inválida: '{text}' (usa una letra A-Z)"
                         ));
                     }
                 }
@@ -1063,7 +1063,7 @@ async fn create_backup(
     app: tauri::AppHandle,
 ) -> Result<BackupReportDto, String> {
     if file.trim().is_empty() {
-        return Err("Elegí un archivo de destino para el backup.".into());
+        return Err("Elige un archivo de destino para el backup.".into());
     }
     let source = resolve_location(source_disk_index, source_image_path)?;
     let joined = tauri::async_runtime::spawn_blocking(move || {

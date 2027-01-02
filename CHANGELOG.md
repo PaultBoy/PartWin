@@ -11,6 +11,7 @@ Todos los cambios notables de PartWin se documentan en este archivo. El formato 
 ### Cambiado
 
 - El diálogo **Redimensionar** de escritorio incluye una barra gráfica arrastrable limitada al espacio libre contiguo de la partición, sincronizada con el campo numérico y con validación del rango máximo.
+- Traducciones de la interfaz y mensajes de la aplicación pasados a español de España, sin voseo ni términos rioplatenses.
 
 ## [0.2.1] - 2026-12-31
 

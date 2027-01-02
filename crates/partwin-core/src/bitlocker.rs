@@ -98,7 +98,7 @@ fn normalize_volume(volume: &str) -> Result<String> {
     match letter {
         Some(c) if c.is_ascii_alphabetic() => Ok(format!("{}:", c.to_ascii_uppercase())),
         _ => Err(Error::Operation(format!(
-            "volumen inválido para BitLocker: '{volume}' (indicá una letra de unidad, por ejemplo C:)"
+            "volumen inválido para BitLocker: '{volume}' (indica una letra de unidad, por ejemplo C:)"
         ))),
     }
 }

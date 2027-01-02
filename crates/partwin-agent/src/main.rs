@@ -71,7 +71,7 @@ fn parse_args() -> Result<Args, String> {
         }
     }
     if args.queue.is_some() && args.queue_dir.is_some() {
-        return Err("indicá solo uno de --queue o --queue-dir".into());
+        return Err("indica solo uno de --queue o --queue-dir".into());
     }
     Ok(args)
 }

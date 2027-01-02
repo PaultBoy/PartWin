@@ -701,7 +701,7 @@ fn plan_clone_blueprint(
                 && mbr::is_extended_type(kind)
             {
                 return Err(Error::Operation(
-                    "no se puede clonar sobre la partición extendida; elegí una partición de datos"
+                    "no se puede clonar sobre la partición extendida; elige una partición de datos"
                         .into(),
                 ));
             }
@@ -712,7 +712,7 @@ fn plan_clone_blueprint(
             }
             if dest.size_bytes < ident.size_bytes {
                 return Err(Error::Operation(format!(
-                    "la partición destino ({}) es más chica que la partición origen ({})",
+                    "la partición destino ({}) es más pequeña que la partición origen ({})",
                     dest.size_bytes, ident.size_bytes
                 )));
             }
@@ -1157,7 +1157,7 @@ fn clone_partition_on_devices(
     let plan_path = copy_plan_path(journal_path);
     if plan_path.exists() {
         return Err(Error::Operation(
-            "ya existe un plan de clonado pendiente para este destino; abrí o recuperá el destino antes de iniciar otro clonado"
+            "ya existe un plan de clonado pendiente para este destino; abre o recupera el destino antes de iniciar otro clonado"
                 .into(),
         ));
     }
@@ -1900,7 +1900,7 @@ fn clone_disk_on_devices(
     let blueprint = plan_disk_clone_blueprint(source, dest, new_ids)?;
     if new_ids && !force_new_ids && blueprint.boot_partitions {
         return Err(Error::Operation(
-            "el disco origen contiene una partición de arranque (ESP o activa); usá --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD"
+            "el disco origen contiene una partición de arranque (ESP o activa); usa --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD"
                 .into(),
         ));
     }

@@ -386,7 +386,7 @@ pub fn resize_physical_partition_with_progress(
         | FilesystemKind::Refs
         | FilesystemKind::Ext
         | FilesystemKind::Unknown => Err(Error::Unsupported(format!(
-            "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usá --table-only",
+            "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usa --table-only",
             filesystem.label()
         ))),
     };
@@ -517,7 +517,7 @@ fn resize_ntfs_partition(
             progress("extendingFilesystem", 0, 0);
             fs::volume::extend_volume(&volume.path, new_sectors).map_err(|err| {
                 Error::Operation(format!(
-                    "la partición se amplió a {new_size_bytes} bytes pero falló extender el sistema de archivos NTFS: {err}. Volvé a ejecutar resize con el mismo tamaño para reintentar."
+                    "la partición se amplió a {new_size_bytes} bytes pero falló extender el sistema de archivos NTFS: {err}. Vuelve a ejecutar resize con el mismo tamaño para reintentar."
                 ))
             })?;
         }
@@ -1159,7 +1159,7 @@ fn check_exfat_trailing_clusters_free(
                     if (bit_start..bit_end).contains(&bit_index) {
                         let cluster_number = bit_index + 2;
                         return Err(Error::Operation(format!(
-                            "no se puede reducir el volumen exFAT: el cluster {cluster_number} al final está asignado; mové o eliminá los datos antes de reducir"
+                            "no se puede reducir el volumen exFAT: el cluster {cluster_number} al final está asignado; mueve o elimina los datos antes de reducir"
                         )));
                     }
                 }
@@ -1406,7 +1406,7 @@ fn shrink_convert_fat_partition(
     let fresh_boot = fs::fat::parse_boot_sector(&fresh_bytes)?;
     if fresh_boot.fat_type != boot.fat_type || fresh_boot.total_sectors() != boot.total_sectors() {
         return Err(Error::Operation(
-            "el volumen FAT cambió mientras se preparaba la conversión; reintentá la operación"
+            "el volumen FAT cambió mientras se preparaba la conversión; reintenta la operación"
                 .into(),
         ));
     }
@@ -1555,7 +1555,7 @@ fn shrink_convert_fat_partition(
         })?;
     if let Err(err) = device.grow_partition(windows_partition_number, -shrink_bytes) {
         return Err(Error::Operation(format!(
-            "el sistema de archivos se convirtió y redujo pero no se pudo actualizar la tabla de particiones: {err}; reintentá resize con el mismo tamaño para completar la reducción"
+            "el sistema de archivos se convirtió y redujo pero no se pudo actualizar la tabla de particiones: {err}; reintenta resize con el mismo tamaño para completar la reducción"
         )));
     }
     Ok(())
@@ -3293,7 +3293,7 @@ pub fn format_partition_filesystem_with_options(
                 && !holders.is_empty()
             {
                 message.push_str(&format!(
-                    "; procesos que usan el volumen: {} (podés usar --close-handles o cerrarlos manualmente)",
+                    "; procesos que usan el volumen: {} (puedes usar --close-handles o cerrarlos manualmente)",
                     holders.join(", ")
                 ));
             }

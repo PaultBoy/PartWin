@@ -246,7 +246,7 @@ fn gpt_to_mbr(model: &GptModel, total_sectors: u64, _sector_size: u32) -> Result
         .collect();
     if partitions.len() > 4 {
         return Err(Error::Unsupported(format!(
-            "el GPT tiene {} particiones y MBR solo admite 4 particiones primarias; eliminá o fusioná particiones antes de convertir",
+            "el GPT tiene {} particiones y MBR solo admite 4 particiones primarias; elimina o fusiona particiones antes de convertir",
             partitions.len()
         )));
     }

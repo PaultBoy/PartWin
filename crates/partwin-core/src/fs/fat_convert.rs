@@ -229,11 +229,11 @@ pub fn compute_conversion_geometry(
     if actual_type != target_type {
         let message = if target_type == FatType::Fat32 && new_cluster_count_u32 < 65525 {
             format!(
-                "el tamaño nuevo no alcanza el mínimo de FAT32 tras convertir (se necesitan al menos 65525 clusters y quedarían {new_cluster_count_u32}); ampliá más el tamaño"
+                "el tamaño nuevo no alcanza el mínimo de FAT32 tras convertir (se necesitan al menos 65525 clusters y quedarían {new_cluster_count_u32}); amplía más el tamaño"
             )
         } else if target_type == FatType::Fat16 && new_cluster_count_u32 < 4085 {
             format!(
-                "el tamaño nuevo no alcanza el mínimo de FAT16 tras convertir (se necesitan al menos 4085 clusters y quedarían {new_cluster_count_u32}); ampliá más el tamaño"
+                "el tamaño nuevo no alcanza el mínimo de FAT16 tras convertir (se necesitan al menos 4085 clusters y quedarían {new_cluster_count_u32}); amplía más el tamaño"
             )
         } else {
             format!(
@@ -259,7 +259,7 @@ pub fn compute_conversion_geometry(
             .ok_or_else(|| Error::Operation("cantidad de clusters desbordada".into()))?;
         if new_cluster_count_u32 < required {
             return Err(Error::Operation(format!(
-                "el crecimiento no deja suficientes clusters nuevos para alojar el directorio raíz FAT32 ({root_clusters} clusters); ampliá más el tamaño"
+                "el crecimiento no deja suficientes clusters nuevos para alojar el directorio raíz FAT32 ({root_clusters} clusters); amplía más el tamaño"
             )));
         }
         let root_cluster = old_cluster_count

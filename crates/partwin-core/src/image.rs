@@ -135,7 +135,7 @@ pub fn resize_image_partition(
     let kind = fs::detect_partition(&mut device, partition.offset_bytes)?;
     if !table_only && kind != FilesystemKind::Raw {
         return Err(Error::Operation(format!(
-            "sistema de archivos {} no soportado para resize en imágenes; usá --table-only para modificar solo la tabla de particiones",
+            "sistema de archivos {} no soportado para resize en imágenes; usa --table-only para modificar solo la tabla de particiones",
             kind.label()
         )));
     }

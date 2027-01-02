@@ -72,7 +72,7 @@ fn normalize_firmware(firmware: Option<&str>, default: &str) -> Result<String> {
         Some("bios") => Ok("BIOS".into()),
         Some("all") => Ok("ALL".into()),
         Some(other) => Err(Error::Operation(format!(
-            "firmware inválido: '{other}' (usá uefi, bios o all)"
+            "firmware inválido: '{other}' (usa uefi, bios o all)"
         ))),
     }
 }
@@ -167,7 +167,7 @@ fn find_windows_volume(
     // Fall back to the largest non-boot partition containing an NTFS boot
     // sector, useful when the volume GUID path is not directly accessible.
     Err(Error::Operation(format!(
-        "no se encontró una instalación de Windows (\\Windows\\System32\\ntoskrnl.exe) en el disco {disk_index}; indicá --windows-partition o --windows-dir"
+        "no se encontró una instalación de Windows (\\Windows\\System32\\ntoskrnl.exe) en el disco {disk_index}; indica --windows-partition o --windows-dir"
     )))
 }
 

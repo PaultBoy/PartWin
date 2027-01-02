@@ -537,7 +537,7 @@ impl VssDiskDevice {
             let spec = format!("{letter}:\\");
             let snapshot = VssSnapshot::create(&spec).map_err(|err| {
                 Error::Operation(format!(
-                    "no se pudo crear el snapshot VSS del volumen {letter}: durante el clonado/backup en caliente del disco {disk_index}: {err}. Para disco completo probá desde WinPE offline"
+                    "no se pudo crear el snapshot VSS del volumen {letter}: durante el clonado/backup en caliente del disco {disk_index}: {err}. Para disco completo prueba desde WinPE offline"
                 ))
             })?;
             let file = open_device_file(snapshot.device_path())?;

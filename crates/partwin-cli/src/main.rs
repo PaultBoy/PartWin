@@ -603,7 +603,7 @@ impl DeviceArgs {
         match (&self.disk, &self.image) {
             (Some(index), None) => Ok(Target::Disk(*index)),
             (None, Some(path)) => Ok(Target::Image(path.clone())),
-            _ => Err("Indicá exactamente uno de --disk N o --image PATH.".into()),
+            _ => Err("Indica exactamente uno de --disk N o --image PATH.".into()),
         }
     }
 }
@@ -1061,10 +1061,10 @@ fn boot_winpe_command(args: BootWinpeArgs) -> Result<(), String> {
     }
     let wim = args
         .wim
-        .ok_or_else(|| "Indicá --wim PATH o usá --remove.".to_string())?;
+        .ok_or_else(|| "Indica --wim PATH o usa --remove.".to_string())?;
     let sdi = args
         .sdi
-        .ok_or_else(|| "Indicá --sdi PATH.".to_string())?;
+        .ok_or_else(|| "Indica --sdi PATH.".to_string())?;
     if !args.dry_run {
         require_yes(args.yes, "programar el próximo arranque en WinPE")?;
     }
@@ -1172,7 +1172,7 @@ fn bitlocker_command(args: BitLockerArgs) -> Result<(), String> {
             recovery_password_stdin,
         } => {
             if recovery_password.is_some() && recovery_password_stdin {
-                return Err("Usá solo uno de --recovery-password o --recovery-password-stdin.".into());
+                return Err("Usa solo uno de --recovery-password o --recovery-password-stdin.".into());
             }
             let mut secret = if recovery_password_stdin {
                 let mut line = String::new();
@@ -1182,7 +1182,7 @@ fn bitlocker_command(args: BitLockerArgs) -> Result<(), String> {
                 line
             } else {
                 recovery_password.ok_or_else(|| {
-                    "Indicá --recovery-password o --recovery-password-stdin.".to_string()
+                    "Indica --recovery-password o --recovery-password-stdin.".to_string()
                 })?
             };
             let result = partwin_core::bitlocker::unlock_volume(&volume, &secret);
@@ -1258,7 +1258,7 @@ fn offline_command(args: OfflineArgs) -> Result<(), String> {
         }
         if !args.yes {
             return Err(
-                "encolar una operación offline es destructiva cuando la ejecute el agente; volvé a ejecutar con --yes para confirmar."
+                "encolar una operación offline es destructiva cuando la ejecute el agente; vuelve a ejecutar con --yes para confirmar."
                     .into(),
             );
         }
@@ -1525,7 +1525,7 @@ fn resolve_destination(
     match (to_disk, to_image) {
         (Some(index), None) => Ok(Target::Disk(*index)),
         (None, Some(path)) => Ok(Target::Image(path.clone())),
-        _ => Err("Indicá exactamente uno de --to-disk N o --to-image PATH.".into()),
+        _ => Err("Indica exactamente uno de --to-disk N o --to-image PATH.".into()),
     }
 }
 
@@ -1565,7 +1565,7 @@ fn backup_command(args: BackupArgs) -> Result<(), String> {
     }
     if args.file.exists() && !args.yes {
         return Err(format!(
-            "el archivo de backup {} ya existe; volvé a ejecutar con --yes para sobrescribirlo.",
+            "el archivo de backup {} ya existe; vuelve a ejecutar con --yes para sobrescribirlo.",
             args.file.display()
         ));
     }
@@ -1612,7 +1612,7 @@ fn restore_command(args: RestoreArgs) -> Result<(), String> {
                 );
                 if preview.copy_bytes < preview.payload_bytes {
                     println!(
-                        "[dry-run] El destino es más chico que el disco de origen: se restaurarán {} (tabla y particiones que entran) y se descartará la cola no particionada.",
+                        "[dry-run] El destino es más pequeño que el disco de origen: se restaurarán {} (tabla y particiones que entran) y se descartará la cola no particionada.",
                         format_size(preview.copy_bytes)
                     );
                 }
@@ -1687,7 +1687,7 @@ fn clone_disk_command(args: CloneDiskArgs) -> Result<(), String> {
     let dest_target = match (&args.to_disk, &args.to_image) {
         (Some(index), None) => Target::Disk(*index),
         (None, Some(path)) => Target::Image(path.clone()),
-        _ => return Err("Indicá exactamente uno de --to-disk N o --to-image PATH.".into()),
+        _ => return Err("Indica exactamente uno de --to-disk N o --to-image PATH.".into()),
     };
     let source_location = match &source_target {
         Target::Disk(index) => partwin_core::CloneLocation::Physical(*index),
@@ -1717,14 +1717,14 @@ fn clone_disk_command(args: CloneDiskArgs) -> Result<(), String> {
             println!(
                 "[dry-run] Aviso: el disco origen contiene una partición de arranque (ESP o activa).{}",
                 if preview.new_ids && !args.force_new_ids {
-                    " Con identificadores nuevos habría que reparar el BCD; usá --preserve-ids o --force-new-ids."
+                    " Con identificadores nuevos habría que reparar el BCD; usa --preserve-ids o --force-new-ids."
                 } else {
                     ""
                 }
             );
         }
         if preview.boot_partitions && preview.new_ids && !args.force_new_ids {
-            return Err("el disco origen contiene una partición de arranque (ESP o activa); usá --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD.".into());
+            return Err("el disco origen contiene una partición de arranque (ESP o activa); usa --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD.".into());
         }
         return Ok(());
     }
@@ -1753,7 +1753,7 @@ fn clone_command(args: CloneArgs) -> Result<(), String> {
     let dest_target = match (&args.to_disk, &args.to_image) {
         (Some(index), None) => Target::Disk(*index),
         (None, Some(path)) => Target::Image(path.clone()),
-        _ => return Err("Indicá exactamente uno de --to-disk N o --to-image PATH.".into()),
+        _ => return Err("Indica exactamente uno de --to-disk N o --to-image PATH.".into()),
     };
     let source_location = match &source_target {
         Target::Disk(index) => partwin_core::CloneLocation::Physical(*index),
@@ -2048,7 +2048,7 @@ fn resize_command(args: ResizeArgs) -> Result<(), String> {
                 ),
                 other => {
                     return Err(format!(
-                        "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usá --table-only",
+                        "sistema de archivos no soportado o no reconocido ({}); para modificar solo la tabla de particiones usa --table-only",
                         other.label()
                     ));
                 }
@@ -2098,7 +2098,7 @@ fn resize_image_partition(
         .map_err(|err| err.to_string())?;
     if !table_only && kind != FilesystemKind::Raw {
         return Err(format!(
-            "sistema de archivos {} no soportado para resize en imágenes; usá --table-only para modificar solo la tabla de particiones",
+            "sistema de archivos {} no soportado para resize en imágenes; usa --table-only para modificar solo la tabla de particiones",
             kind.label()
         ));
     }
@@ -2180,7 +2180,7 @@ fn require_yes(yes: bool, action: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "{action} es una operación destructiva. Volvé a ejecutar con --yes para confirmar."
+            "{action} es una operación destructiva. Vuelve a ejecutar con --yes para confirmar."
         ))
     }
 }
@@ -2218,7 +2218,7 @@ fn parse_size(text: &str) -> Result<u64, String> {
         "T" | "TB" | "TIB" => 1024u64.pow(4),
         _ => {
             return Err(format!(
-                "unidad inválida en '{text}' (usá B, K, M, G o T)"
+                "unidad inválida en '{text}' (usa B, K, M, G o T)"
             ));
         }
     };
@@ -2611,7 +2611,7 @@ fn mkfs_command(args: MkfsArgs) -> Result<(), String> {
         }
         Target::Image(_) => {
             return Err(
-                "el formateo con sistema de archivos sobre imágenes todavía no está soportado; usá un disco físico (o un VHD montado)"
+                "el formateo con sistema de archivos sobre imágenes todavía no está soportado; usa un disco físico (o un VHD montado)"
                     .into(),
             );
         }
@@ -2630,7 +2630,7 @@ fn letter_command(args: LetterArgs) -> Result<(), String> {
         return Err("No se pueden usar --drive y --remove a la vez.".into());
     }
     if !args.remove && args.drive.is_none() {
-        return Err("Indicá --drive <LETRA> o --remove.".into());
+        return Err("Indica --drive <LETRA> o --remove.".into());
     }
     let letter = match &args.drive {
         Some(text) => {
@@ -2638,7 +2638,7 @@ fn letter_command(args: LetterArgs) -> Result<(), String> {
             let mut chars = trimmed.chars();
             match (chars.next(), chars.next()) {
                 (Some(c), None) if c.is_ascii_alphabetic() => Some(c.to_ascii_uppercase()),
-                _ => return Err(format!("letra de unidad inválida: '{text}' (usá una letra A-Z)")),
+                _ => return Err(format!("letra de unidad inválida: '{text}' (usa una letra A-Z)")),
             }
         }
         None => None,
@@ -2725,7 +2725,7 @@ fn label_command(args: LabelArgs) -> Result<(), String> {
     let partition = args.partition;
     if let Target::Image(_) = target {
         return Err(
-            "la edición de la etiqueta de volumen solo está soportada para discos físicos (volúmenes montados); usá mkfs para formatear con etiqueta en una imagen"
+            "la edición de la etiqueta de volumen solo está soportada para discos físicos (volúmenes montados); usa mkfs para formatear con etiqueta en una imagen"
                 .into(),
         );
     }

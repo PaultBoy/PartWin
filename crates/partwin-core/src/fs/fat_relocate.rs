@@ -1402,7 +1402,7 @@ fn resume_or_apply(
         RelocationState::Stale => {
             remove_plan_file(journal_path);
             Err(Error::Operation(
-                "el volumen cambió desde que se preparó la reubicación FAT; se descartó el plan, reintentá la operación"
+                "el volumen cambió desde que se preparó la reubicación FAT; se descartó el plan, reintenta la operación"
                     .into(),
             ))
         }

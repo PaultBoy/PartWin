@@ -350,7 +350,7 @@ impl<'a> DiskEngine<'a> {
                     if mbr::is_extended_type(entry.partition_type) {
                         if !model.logicals.is_empty() {
                             return Err(Error::Operation(
-                                "la partición extendida contiene particiones lógicas; eliminá primero las particiones lógicas"
+                                "la partición extendida contiene particiones lógicas; elimina primero las particiones lógicas"
                                     .into(),
                             ));
                         }
@@ -480,7 +480,7 @@ impl<'a> DiskEngine<'a> {
                         model.raw.entries[index].as_ref().unwrap().partition_type,
                     ) {
                         return Err(Error::Operation(
-                            "no se puede editar la partición extendida; editá sus particiones lógicas"
+                            "no se puede editar la partición extendida; edita sus particiones lógicas"
                                 .into(),
                         ));
                     }
@@ -933,7 +933,7 @@ impl<'a> DiskEngine<'a> {
                     .ok_or_else(|| Error::Operation(format!("partition {number} does not exist")))?;
                 if mbr::is_extended_type(entry.partition_type) {
                     return Err(Error::Operation(
-                        "no se puede mover la partición extendida; mové sus particiones lógicas"
+                        "no se puede mover la partición extendida; mueve sus particiones lógicas"
                             .into(),
                     ));
                 }
@@ -1146,7 +1146,7 @@ pub fn plan_partition_placement(
                 }
                 let ext_slot = model.extended_slot.ok_or_else(|| {
                     Error::Operation(
-                        "no hay una partición extendida; creá primero una partición extendida (por ejemplo tipo 0x0F)"
+                        "no hay una partición extendida; crea primero una partición extendida (por ejemplo tipo 0x0F)"
                             .into(),
                     )
                 })?;

@@ -367,7 +367,7 @@ fn resolve_letter(letter: &Option<String>) -> Result<Option<char>> {
             match (chars.next(), chars.next()) {
                 (Some(c), None) if c.is_ascii_alphabetic() => Ok(Some(c.to_ascii_uppercase())),
                 _ => Err(Error::Operation(format!(
-                    "letra de unidad inválida: '{text}' (usá una letra A-Z)"
+                    "letra de unidad inválida: '{text}' (usa una letra A-Z)"
                 ))),
             }
         }
@@ -839,7 +839,7 @@ fn resume_suspended_bitlocker(options: &OfflineRunOptions, log: &mut dyn FnMut(&
             }
             Err(err) => {
                 log(&format!(
-                    "Aviso: no se pudo reactivar BitLocker en {volume}: {err}; reintentá con 'partwin bitlocker resume --volume {volume}'"
+                    "Aviso: no se pudo reactivar BitLocker en {volume}: {err}; reintenta con 'partwin bitlocker resume --volume {volume}'"
                 ));
                 remaining.push(volume);
             }
