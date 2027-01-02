@@ -1430,6 +1430,8 @@ fn offline_command(args: OfflineArgs) -> Result<(), String> {
                 dest_disk,
                 new_ids: !a.preserve_ids,
                 force_new_ids: a.force_new_ids,
+                resize_partitions: true,
+                shares: Vec::new(),
             })?;
         }
         OfflineCommand::AddBackup(a) => {

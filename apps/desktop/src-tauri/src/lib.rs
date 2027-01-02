@@ -136,6 +136,88 @@ impl From<CloneDiskReport> for CloneDiskReportDto {
     }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct CloneDiskShareDto {
+    partition_number: u32,
+    weight: u64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloneDiskPartitionLayoutDto {
+    partition_number: u32,
+    name: Option<String>,
+    type_id: String,
+    type_name: Option<String>,
+    resizable: bool,
+    source_offset_bytes: u64,
+    source_size_bytes: u64,
+    target_offset_bytes: u64,
+    target_size_bytes: u64,
+    delta_bytes: i64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CloneDiskPreviewDto {
+    partitions: usize,
+    bytes_copied: u64,
+    source_size_bytes: u64,
+    dest_size_bytes: u64,
+    new_ids: bool,
+    boot_partitions: bool,
+    resize_bytes: i64,
+    layout: Vec<CloneDiskPartitionLayoutDto>,
+}
+
+impl From<partwin_core::CloneDiskPreview> for CloneDiskPreviewDto {
+    fn from(preview: partwin_core::CloneDiskPreview) -> Self {
+        Self {
+            partitions: preview.partitions,
+            bytes_copied: preview.bytes_copied,
+            source_size_bytes: preview.source_size_bytes,
+            dest_size_bytes: preview.dest_size_bytes,
+            new_ids: preview.new_ids,
+            boot_partitions: preview.boot_partitions,
+            resize_bytes: preview.resize_bytes,
+            layout: preview
+                .layout
+                .into_iter()
+                .map(|partition| CloneDiskPartitionLayoutDto {
+                    partition_number: partition.partition_number,
+                    name: partition.name,
+                    type_id: partition.type_id,
+                    type_name: partition.type_name,
+                    resizable: partition.resizable,
+                    source_offset_bytes: partition.source_offset_bytes,
+                    source_size_bytes: partition.source_size_bytes,
+                    target_offset_bytes: partition.target_offset_bytes,
+                    target_size_bytes: partition.target_size_bytes,
+                    delta_bytes: partition.delta_bytes,
+                })
+                .collect(),
+        }
+    }
+}
+
+fn clone_disk_resize_options(
+    resize_partitions: Option<bool>,
+    shares: Option<Vec<CloneDiskShareDto>>,
+) -> partwin_core::CloneDiskResizeOptions {
+    partwin_core::CloneDiskResizeOptions {
+        resize_partitions: resize_partitions.unwrap_or(true),
+        shares: shares
+            .unwrap_or_default()
+            .into_iter()
+            .map(|share| partwin_core::CloneDiskPartitionShare {
+                partition_number: share.partition_number,
+                weight: share.weight,
+            })
+            .collect(),
+    }
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupInfoDto {
@@ -1010,6 +1092,32 @@ async fn clone_partition(
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
+async fn preview_clone_disk(
+    source_disk_index: Option<u32>,
+    source_image_path: Option<String>,
+    dest_disk_index: Option<u32>,
+    dest_image_path: Option<String>,
+    new_ids: bool,
+    resize_partitions: Option<bool>,
+    shares: Option<Vec<CloneDiskShareDto>>,
+) -> Result<CloneDiskPreviewDto, String> {
+    let source = resolve_location(source_disk_index, source_image_path)?;
+    let dest = resolve_location(dest_disk_index, dest_image_path)?;
+    let options = clone_disk_resize_options(resize_partitions, shares);
+    let joined = tauri::async_runtime::spawn_blocking(move || {
+        partwin_core::preview_clone_disk_with_options(&source, &dest, new_ids, &options)
+            .map(Into::into)
+            .map_err(error_message)
+    })
+    .await;
+    match joined {
+        Ok(result) => result,
+        Err(err) => Err(format!("falló la vista previa del clonado: {err}")),
+    }
+}
+
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn clone_disk(
     source_disk_index: Option<u32>,
     source_image_path: Option<String>,
@@ -1017,10 +1125,13 @@ async fn clone_disk(
     dest_image_path: Option<String>,
     new_ids: bool,
     force_new_ids: bool,
+    resize_partitions: Option<bool>,
+    shares: Option<Vec<CloneDiskShareDto>>,
     app: tauri::AppHandle,
 ) -> Result<CloneDiskReportDto, String> {
     let source = resolve_location(source_disk_index, source_image_path)?;
     let dest = resolve_location(dest_disk_index, dest_image_path)?;
+    let options = clone_disk_resize_options(resize_partitions, shares);
     let joined = tauri::async_runtime::spawn_blocking(move || {
         let mut emitter = ProgressEmitter::new(app, "clone_disk");
         emitter.phase("preparing");
@@ -1028,11 +1139,12 @@ async fn clone_disk(
             let mut progress = |done: u64, total: u64| {
                 emitter.bytes("copying", done, total);
             };
-            partwin_core::clone_disk_between_locations(
+            partwin_core::clone_disk_between_locations_with_options(
                 &source,
                 &dest,
                 new_ids,
                 force_new_ids,
+                &options,
                 &mut progress,
                 &|| false,
             )
@@ -1287,6 +1399,7 @@ pub fn run() {
             set_partition_volume_label,
             set_partition_drive_letter,
             clone_partition,
+            preview_clone_disk,
             clone_disk,
             create_backup,
             inspect_backup_file,

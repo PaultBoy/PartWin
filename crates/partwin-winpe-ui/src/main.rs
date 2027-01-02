@@ -1339,9 +1339,13 @@ impl AppState {
         }
         let default_dest = destinations[0].value.clone();
         let boot_disk = ops::is_boot_disk(&disk);
+        let resizable = ops::clone_resizable_partitions(&disk);
+        let default_weights = ops::default_clone_share_weights(&resizable);
+        let share_count = resizable.len();
         let default_preserve = if boot_disk { "true" } else { "false" }.to_string();
         let dest_error = s.no_destination.to_string();
         let boot_error = s.boot_clone_error.to_string();
+        let share_error = s.clone_share_error.to_string();
         let validate = move |values: &[String]| {
             if values.first().is_none_or(|value| value.is_empty()) {
                 return Err(dest_error.clone());
@@ -1351,27 +1355,66 @@ impl AppState {
             if boot_disk && !preserve && !force {
                 return Err(boot_error.clone());
             }
+            let resize_enabled = bool_value(values.get(3).map(String::as_str).unwrap_or(""));
+            if resize_enabled && share_count > 1 {
+                let mut total = 0u64;
+                for index in 0..share_count {
+                    let Some(weight) = values
+                        .get(4 + index)
+                        .and_then(|value| value.trim().parse::<u64>().ok())
+                        .filter(|weight| *weight <= 100)
+                    else {
+                        return Err(share_error.clone());
+                    };
+                    total += weight;
+                }
+                if total == 0 {
+                    return Err(share_error.clone());
+                }
+            }
             Ok(())
         };
+        let mut fields = vec![
+            FieldSpec {
+                label: s.destination_disk.to_string(),
+                kind: FieldKind::Combo(destinations),
+                default: default_dest,
+            },
+            FieldSpec {
+                label: s.preserve_ids.to_string(),
+                kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                default: default_preserve,
+            },
+            FieldSpec {
+                label: s.force_new_ids.to_string(),
+                kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                default: "false".to_string(),
+            },
+            FieldSpec {
+                label: s.clone_resize_partitions.to_string(),
+                kind: FieldKind::Combo(yes_no((s.yes, s.no))),
+                default: "true".to_string(),
+            },
+        ];
+        if share_count > 1 {
+            for (index, partition) in resizable.iter().enumerate() {
+                fields.push(FieldSpec {
+                    label: sfmt(
+                        s.clone_share_percent,
+                        &[partition.number.to_string(), partition.label(self.lang)],
+                    ),
+                    kind: FieldKind::Text,
+                    default: default_weights
+                        .get(index)
+                        .copied()
+                        .unwrap_or(0)
+                        .to_string(),
+                });
+            }
+        }
         let spec = DialogSpec {
             title: sfmt(s.clone_disk_title, &[disk.index.to_string()]),
-            fields: vec![
-                FieldSpec {
-                    label: s.destination_disk.to_string(),
-                    kind: FieldKind::Combo(destinations),
-                    default: default_dest,
-                },
-                FieldSpec {
-                    label: s.preserve_ids.to_string(),
-                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
-                    default: default_preserve,
-                },
-                FieldSpec {
-                    label: s.force_new_ids.to_string(),
-                    kind: FieldKind::Combo(yes_no((s.yes, s.no))),
-                    default: "false".to_string(),
-                },
-            ],
+            fields,
             ok: s.ok.to_string(),
             cancel: s.cancel.to_string(),
             error_title: s.error_title.to_string(),
@@ -1393,6 +1436,20 @@ impl AppState {
         };
         let preserve = bool_value(&values[1]);
         let force = bool_value(&values[2]);
+        let resize_enabled = bool_value(&values[3]);
+        let mut shares = Vec::new();
+        if resize_enabled && share_count > 1 {
+            for (index, partition) in resizable.iter().enumerate() {
+                let weight = values
+                    .get(4 + index)
+                    .and_then(|value| value.trim().parse::<u64>().ok())
+                    .unwrap_or(0);
+                shares.push(partwin_core::CloneDiskPartitionShare {
+                    partition_number: partition.number,
+                    weight,
+                });
+            }
+        }
         let source_desc = format!(
             "{} ({})",
             disk.name(self.lang),
@@ -1408,6 +1465,8 @@ impl AppState {
             dest_disk: dest_reference,
             new_ids: !preserve,
             force_new_ids: force,
+            resize_partitions: resize_enabled,
+            shares,
         });
     }
 

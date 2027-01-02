@@ -757,3 +757,90 @@ th {
   color: #9aa3ad;
   font-size: 0.8rem;
 }
+
+.clone-resize-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  border: 1px solid #2f3a47;
+  border-radius: 8px;
+  background-color: #141a21;
+}
+
+.clone-resize-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.clone-resize-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.5fr) auto minmax(0, 1.2fr);
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border: 1px solid #262f3a;
+  border-radius: 7px;
+  background-color: #181e26;
+}
+
+.clone-resize-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.clone-resize-info strong {
+  font-size: 0.86rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.clone-resize-share {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.82rem;
+  color: #c3cad2;
+}
+
+.clone-resize-share input {
+  width: 64px;
+  border: 1px solid #2f3742;
+  border-radius: 6px;
+  padding: 5px 6px;
+  font: inherit;
+  color: #e8eaed;
+  background-color: #14161a;
+}
+
+.clone-resize-target {
+  font-size: 0.82rem;
+  color: #c3cad2;
+  text-align: right;
+}
+
+.clone-resize-target .meta {
+  color: #8b949e;
+}
+
+.delta-positive {
+  color: #7fd39b;
+}
+
+.delta-negative {
+  color: #ffb4b4;
+}
+
+@media (max-width: 560px) {
+  .clone-resize-row {
+    grid-template-columns: 1fr;
+  }
+
+  .clone-resize-target {
+    text-align: left;
+  }
+}

@@ -2,6 +2,12 @@
 
 Todos los cambios notables de PartWin se documentan en este archivo. El formato se basa en [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto sigue [Versionado Semántico](https://semver.org/lang/es/).
 
+## [Unreleased]
+
+### Agregado
+
+- `clone-disk` adapta las particiones de datos al tamaño del disco o imagen destino: excluye particiones EFI, MSR, recuperación, arranque/sistema y LDM, y distribuye la expansión o reducción según porcentajes configurables por partición en la app de escritorio y en la GUI WinPE. En MBR con particiones lógicas se conserva la geometría original.
+
 ## [0.3.0] - 2027-01-02
 
 ### Agregado

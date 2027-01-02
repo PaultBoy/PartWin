@@ -3,6 +3,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 use crc32fast::Hasher;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::block::{BlockDevice, ImageDevice};
@@ -1377,6 +1378,48 @@ pub struct CloneDiskReport {
     pub sha256: String,
 }
 
+/// Relative weight used to distribute clone expansion/reduction among
+/// resizable partitions. A zero weight leaves the partition at source size.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneDiskPartitionShare {
+    pub partition_number: u32,
+    pub weight: u64,
+}
+
+/// Options controlling how a whole-disk clone adapts partitions to the
+/// destination size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneDiskResizeOptions {
+    /// Resize eligible data partitions to use the destination capacity.
+    pub resize_partitions: bool,
+    /// Optional per-partition weights; empty means proportional to source size.
+    pub shares: Vec<CloneDiskPartitionShare>,
+}
+
+impl Default for CloneDiskResizeOptions {
+    fn default() -> Self {
+        Self {
+            resize_partitions: true,
+            shares: Vec::new(),
+        }
+    }
+}
+
+/// Per-partition source/target geometry for a whole-disk clone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneDiskPartitionLayout {
+    pub partition_number: u32,
+    pub name: Option<String>,
+    pub type_id: String,
+    pub type_name: Option<String>,
+    pub resizable: bool,
+    pub source_offset_bytes: u64,
+    pub source_size_bytes: u64,
+    pub target_offset_bytes: u64,
+    pub target_size_bytes: u64,
+    pub delta_bytes: i64,
+}
+
 /// Geometry preview for a whole-disk clone without writing to the devices.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CloneDiskPreview {
@@ -1388,14 +1431,22 @@ pub struct CloneDiskPreview {
     /// True when the source disk contains an EFI System Partition or an MBR
     /// active/ESP partition, so regenerating identifiers can break booting.
     pub boot_partitions: bool,
+    /// Signed total space added (positive) or removed (negative) from the
+    /// resized partitions.
+    pub resize_bytes: i64,
+    pub layout: Vec<CloneDiskPartitionLayout>,
 }
 
-const DISK_CLONE_MAGIC: &[u8; 8] = b"PWDCLN01";
+const DISK_CLONE_MAGIC: &[u8; 8] = b"PWDCLN02";
+const DISK_CLONE_MAGIC_V1: &[u8; 8] = b"PWDCLN01";
 
 #[derive(Debug, Clone)]
 struct DiskCloneSegment {
-    offset: u64,
-    size: u64,
+    source_offset: u64,
+    dest_offset: u64,
+    source_size: u64,
+    dest_size: u64,
+    copy_size: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -1419,8 +1470,11 @@ impl DiskClonePlan {
         bytes.extend_from_slice(&self.table_blob);
         bytes.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
         for segment in &self.segments {
-            bytes.extend_from_slice(&segment.offset.to_le_bytes());
-            bytes.extend_from_slice(&segment.size.to_le_bytes());
+            bytes.extend_from_slice(&segment.source_offset.to_le_bytes());
+            bytes.extend_from_slice(&segment.dest_offset.to_le_bytes());
+            bytes.extend_from_slice(&segment.source_size.to_le_bytes());
+            bytes.extend_from_slice(&segment.dest_size.to_le_bytes());
+            bytes.extend_from_slice(&segment.copy_size.to_le_bytes());
         }
         bytes.extend_from_slice(&self.next_partition.to_le_bytes());
         let crc = crc32(&bytes);
@@ -1432,9 +1486,14 @@ impl DiskClonePlan {
         if bytes.len() < 8 + 4 + 1 + 4 + 8 + 4 + 4 + 4 {
             return Err(Error::Operation("disk clone plan is truncated".into()));
         }
-        if &bytes[..8] != DISK_CLONE_MAGIC {
+        let magic: [u8; 8] = bytes[..8].try_into().unwrap();
+        let legacy_segments = if &magic == DISK_CLONE_MAGIC {
+            false
+        } else if &magic == DISK_CLONE_MAGIC_V1 {
+            true
+        } else {
             return Err(Error::Operation("invalid disk clone plan magic".into()));
-        }
+        };
         let body_len = bytes.len() - 4;
         let stored_crc = u32::from_le_bytes(bytes[body_len..].try_into().unwrap());
         if crc32(&bytes[..body_len]) != stored_crc {
@@ -1450,9 +1509,40 @@ impl DiskClonePlan {
         let segment_count = cursor.u32()? as usize;
         let mut segments = Vec::with_capacity(segment_count);
         for _ in 0..segment_count {
-            let offset = cursor.u64()?;
-            let size = cursor.u64()?;
-            segments.push(DiskCloneSegment { offset, size });
+            if legacy_segments {
+                let offset = cursor.u64()?;
+                let size = cursor.u64()?;
+                segments.push(DiskCloneSegment {
+                    source_offset: offset,
+                    dest_offset: offset,
+                    source_size: size,
+                    dest_size: size,
+                    copy_size: size,
+                });
+            } else {
+                let source_offset = cursor.u64()?;
+                let dest_offset = cursor.u64()?;
+                let source_size = cursor.u64()?;
+                let dest_size = cursor.u64()?;
+                let copy_size = cursor.u64()?;
+                if copy_size == 0
+                    || copy_size > source_size
+                    || copy_size > dest_size
+                    || source_size == 0
+                    || dest_size == 0
+                {
+                    return Err(Error::Operation(
+                        "invalid disk clone segment sizes".into(),
+                    ));
+                }
+                segments.push(DiskCloneSegment {
+                    source_offset,
+                    dest_offset,
+                    source_size,
+                    dest_size,
+                    copy_size,
+                });
+            }
         }
         let next_partition = cursor.u32()?;
         if cursor.offset != body_len {
@@ -1749,36 +1839,71 @@ fn source_has_boot_partitions(table: &TableModel) -> bool {
     }
 }
 
-struct DiskCloneBlueprint {
+fn gpt_partition_is_resizable(entry: &GptEntry) -> bool {
+    let type_id = entry.type_id();
+    !matches!(
+        type_id.as_str(),
+        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B" // EFI System Partition
+            | "E3C9E316-0B5C-4DB8-817D-F92DF00215AE" // Microsoft Reserved
+            | "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC" // Windows Recovery
+            | "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3" // LDM metadata
+            | "AF9B60A0-1431-4F62-BC68-3311714A69AD" // LDM data
+            | "21686148-6449-6E6F-744E-656564454649" // BIOS Boot Partition
+    )
+}
+
+fn mbr_partition_is_resizable(entry: &MbrEntry, size_bytes: u64) -> bool {
+    if matches!(entry.partition_type, 0x05 | 0x0F | 0x85 | 0xEF | 0x27) {
+        return false;
+    }
+    // A small active MBR partition is typically the bootloader/System Reserved
+    // partition; larger active partitions (for example C:) stay resizable.
+    if entry.boot_indicator == 0x80 && size_bytes < 1024 * 1024 * 1024 {
+        return false;
+    }
+    true
+}
+
+struct LayoutPartition {
+    number: u32,
+    name: Option<String>,
+    type_id: String,
+    type_name: Option<String>,
+    source_offset: u64,
+    source_size: u64,
+    resizable: bool,
+    target_offset: u64,
+    target_size: u64,
+}
+
+struct DiskCloneLayout {
+    table: TableModel,
+    segments: Vec<DiskCloneSegment>,
+    layout: Vec<CloneDiskPartitionLayout>,
+    resize_bytes: i64,
+}
+
+fn plan_disk_clone_layout(
+    source_table: &TableModel,
     source_size_bytes: u64,
     dest_size_bytes: u64,
     sector_size: u32,
-    table_blob: Vec<u8>,
-    segments: Vec<DiskCloneSegment>,
-    boot_partitions: bool,
-}
-
-fn plan_disk_clone_blueprint(
-    source: &mut dyn BlockDevice,
-    dest: &mut dyn BlockDevice,
     new_ids: bool,
-) -> Result<DiskCloneBlueprint> {
-    let source_ss = source.sector_size();
-    let dest_ss = dest.sector_size();
-    if source_ss != dest_ss {
-        return Err(Error::Operation(format!(
-            "los discos origen y destino tienen tamaños de sector distintos ({source_ss} y {dest_ss}); el clonado requiere el mismo tamaño"
-        )));
-    }
-    let sector_size = source_ss;
+    options: &CloneDiskResizeOptions,
+) -> Result<DiskCloneLayout> {
     let ss = sector_size as u64;
-    let source_table = TableModel::read_from(source)?;
-    let dest_size_bytes = dest.size_bytes();
-    let dest_total_sectors = dest_size_bytes / ss;
-    let table = build_disk_clone_table(&source_table, dest_size_bytes, sector_size, new_ids)?;
-    table.validate(dest_total_sectors, sector_size)?;
-    let source_size_bytes = source.size_bytes();
-    let mut segments = Vec::new();
+    let alignment = DEFAULT_ALIGNMENT_BYTES;
+    if let TableModel::Gpt(source_gpt) = source_table {
+        let target = table::GptModel::format(dest_size_bytes, sector_size)?;
+        if source_gpt.entries.len() != target.entries.len() {
+            return Err(Error::Unsupported(
+                "las tablas GPT con una cantidad de entradas distinta a la estándar no se pueden clonar"
+                    .into(),
+            ));
+        }
+    }
+
+    let mut partitions: Vec<LayoutPartition> = Vec::new();
     for partition in source_table.partitions(sector_size) {
         if let Some(hex) = partition.type_id.strip_prefix("0x")
             && let Ok(kind) = u8::from_str_radix(hex, 16)
@@ -1807,26 +1932,396 @@ fn plan_disk_clone_blueprint(
                 partition.number
             )));
         }
-        if end > dest_size_bytes {
+        let resizable = match source_table {
+            TableModel::Gpt(gpt) => gpt
+                .entries
+                .get(partition.number.saturating_sub(1) as usize)
+                .and_then(Option::as_ref)
+                .is_some_and(gpt_partition_is_resizable),
+            TableModel::Mbr(mbr) => {
+                if mbr.extended_slot.is_some() || !mbr.logicals.is_empty() {
+                    false
+                } else {
+                    mbr.raw
+                        .entries
+                        .get(partition.number.saturating_sub(1) as usize)
+                        .and_then(Option::as_ref)
+                        .is_some_and(|entry| {
+                            mbr_partition_is_resizable(entry, partition.size_bytes)
+                        })
+                }
+            }
+        };
+        partitions.push(LayoutPartition {
+            number: partition.number,
+            name: partition.name,
+            type_id: partition.type_id,
+            type_name: partition.type_name,
+            source_offset: partition.offset_bytes,
+            source_size: partition.size_bytes,
+            resizable,
+            target_offset: partition.offset_bytes,
+            target_size: partition.size_bytes,
+        });
+    }
+    partitions.sort_by_key(|partition| (partition.source_offset, partition.number));
+
+    let (usable_start, usable_end) = match source_table {
+        TableModel::Gpt(_) => {
+            let target = table::GptModel::format(dest_size_bytes, sector_size)?;
+            (
+                target.header.first_usable_lba.saturating_mul(ss),
+                target
+                    .header
+                    .last_usable_lba
+                    .saturating_add(1)
+                    .saturating_mul(ss)
+                    .min(dest_size_bytes),
+            )
+        }
+        TableModel::Mbr(_) => (0, dest_size_bytes),
+    };
+
+    let source_layout_end = partitions
+        .iter()
+        .map(|partition| partition.source_offset + partition.source_size)
+        .max()
+        .unwrap_or(0);
+    let mut resize_bytes = 0i64;
+    if options.resize_partitions
+        && dest_size_bytes != source_size_bytes
+        && partitions.iter().any(|partition| partition.resizable)
+    {
+        let desired_end = usable_end;
+        let (grow, units) = if desired_end > source_layout_end {
+            (true, (desired_end - source_layout_end) / alignment)
+        } else if desired_end < source_layout_end {
+            (
+                false,
+                (source_layout_end - desired_end).div_ceil(alignment),
+            )
+        } else {
+            (true, 0)
+        };
+        if units > 0 {
+            let mut weights = vec![0u64; partitions.len()];
+            let default_weights = options.shares.is_empty();
+            for (index, partition) in partitions.iter().enumerate() {
+                if !partition.resizable {
+                    continue;
+                }
+                weights[index] = if default_weights {
+                    (partition.source_size / alignment).max(1)
+                } else {
+                    options
+                        .shares
+                        .iter()
+                        .find(|share| share.partition_number == partition.number)
+                        .map(|share| share.weight)
+                        .unwrap_or(0)
+                };
+            }
+            let total_weight: u64 = weights.iter().sum();
+            if total_weight == 0 {
+                return Err(Error::Operation(
+                    "ninguna partición seleccionada para redimensionar".into(),
+                ));
+            }
+            let mut allocations = vec![0u64; partitions.len()];
+            if grow {
+                let mut assigned = 0u64;
+                for index in 0..partitions.len() {
+                    if weights[index] == 0 {
+                        continue;
+                    }
+                    let share =
+                        ((units as u128 * weights[index] as u128) / total_weight as u128) as u64;
+                    allocations[index] = share;
+                    assigned += share;
+                }
+                let remainder = units - assigned;
+                if remainder > 0
+                    && let Some(index) = (0..partitions.len())
+                        .rev()
+                        .find(|&index| weights[index] > 0)
+                {
+                    allocations[index] += remainder;
+                }
+            } else {
+                let mut caps = vec![0u64; partitions.len()];
+                for (index, partition) in partitions.iter().enumerate() {
+                    if partition.resizable && weights[index] > 0 {
+                        caps[index] = if partition.source_size > alignment {
+                            (partition.source_size - alignment) / alignment
+                        } else {
+                            0
+                        };
+                    }
+                }
+                let total_cap: u64 = caps.iter().sum();
+                if total_cap < units {
+                    return Err(Error::Operation(format!(
+                        "el destino es más pequeño y las particiones redimensionables no tienen espacio suficiente para reducir {} bytes",
+                        units.saturating_mul(alignment)
+                    )));
+                }
+                let mut remaining = units;
+                while remaining > 0 {
+                    let active_weight: u64 = (0..partitions.len())
+                        .filter(|&index| caps[index] > 0 && weights[index] > 0)
+                        .map(|index| weights[index])
+                        .sum();
+                    if active_weight == 0 {
+                        return Err(Error::Operation(
+                            "el destino es más pequeño y las particiones redimensionables no tienen espacio suficiente para reducir"
+                                .into(),
+                        ));
+                    }
+                    let mut grants = vec![0u64; partitions.len()];
+                    let mut granted = 0u64;
+                    for index in 0..partitions.len() {
+                        if caps[index] == 0 || weights[index] == 0 {
+                            continue;
+                        }
+                        let share = ((remaining as u128 * weights[index] as u128)
+                            / active_weight as u128) as u64;
+                        let grant = share.min(caps[index]);
+                        if grant > 0 {
+                            grants[index] = grant;
+                            granted += grant;
+                        }
+                    }
+                    if granted == 0
+                        && let Some(index) = (0..partitions.len())
+                            .find(|&index| caps[index] > 0 && weights[index] > 0)
+                    {
+                        grants[index] = 1;
+                        granted = 1;
+                    }
+                    for index in 0..partitions.len() {
+                        if grants[index] > 0 {
+                            allocations[index] += grants[index];
+                            caps[index] -= grants[index];
+                        }
+                    }
+                    remaining -= granted;
+                }
+            }
+
+            let mut prev_source_end = 0u64;
+            let mut prev_target_end = 0u64;
+            for (index, partition) in partitions.iter_mut().enumerate() {
+                let gap = if index == 0 {
+                    partition.source_offset
+                } else {
+                    partition
+                        .source_offset
+                        .saturating_sub(prev_source_end)
+                };
+                partition.target_offset = if index == 0 {
+                    partition.source_offset
+                } else {
+                    prev_target_end.saturating_add(gap)
+                };
+                let delta = allocations[index].saturating_mul(alignment);
+                partition.target_size = if grow {
+                    partition.source_size.saturating_add(delta)
+                } else {
+                    partition.source_size.saturating_sub(delta)
+                };
+                prev_source_end = partition.source_offset + partition.source_size;
+                prev_target_end = partition.target_offset + partition.target_size;
+            }
+            resize_bytes = i64::try_from(
+                partitions
+                    .iter()
+                    .map(|partition| {
+                        partition.target_size as i128 - partition.source_size as i128
+                    })
+                    .sum::<i128>(),
+            )
+            .unwrap_or(if grow { i64::MAX } else { i64::MIN });
+        }
+    }
+
+    for partition in &partitions {
+        if partition.target_offset < usable_start {
+            return Err(Error::Operation(format!(
+                "la partición {} queda fuera del área utilizable del disco destino",
+                partition.number
+            )));
+        }
+        let target_end = partition
+            .target_offset
+            .checked_add(partition.target_size)
+            .ok_or_else(|| Error::Operation("rango de partición desbordado".into()))?;
+        if target_end > usable_end {
             return Err(Error::Operation(format!(
                 "la partición {} excede el tamaño del disco destino",
                 partition.number
             )));
         }
-        segments.push(DiskCloneSegment {
-            offset: partition.offset_bytes,
-            size: partition.size_bytes,
-        });
     }
-    let table_blob = encode_table_blob(&table);
+
+    let table = match source_table {
+        TableModel::Gpt(source_gpt) => {
+            let mut target = table::GptModel::format(dest_size_bytes, sector_size)?;
+            if !new_ids {
+                target.header.disk_guid = source_gpt.header.disk_guid;
+            }
+            for (index, slot) in source_gpt.entries.iter().enumerate() {
+                let Some(entry) = slot else {
+                    continue;
+                };
+                let number = (index + 1) as u32;
+                let Some(layout) = partitions.iter().find(|partition| partition.number == number)
+                else {
+                    continue;
+                };
+                target.entries[index] = Some(GptEntry {
+                    type_guid: entry.type_guid,
+                    unique_guid: if new_ids {
+                        table::new_guid()
+                    } else {
+                        entry.unique_guid
+                    },
+                    first_lba: layout.target_offset / ss,
+                    last_lba: (layout.target_offset + layout.target_size) / ss - 1,
+                    attributes: entry.attributes,
+                    name: entry.name.clone(),
+                });
+            }
+            TableModel::Gpt(target)
+        }
+        TableModel::Mbr(source_mbr) => {
+            let mut target = source_mbr.clone();
+            if new_ids {
+                let bytes = table::new_guid();
+                let mut signature = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                if signature == 0 {
+                    signature = 1;
+                }
+                target.raw.disk_signature = signature;
+            }
+            for (index, slot) in source_mbr.raw.entries.iter().enumerate() {
+                let Some(entry) = slot else {
+                    continue;
+                };
+                let number = (index + 1) as u32;
+                let Some(layout) = partitions.iter().find(|partition| partition.number == number)
+                else {
+                    continue;
+                };
+                let start_lba = layout.target_offset / ss;
+                let sector_count = layout.target_size / ss;
+                if start_lba != entry.start_lba as u64 || sector_count != entry.sector_count as u64
+                {
+                    let start_lba = u32::try_from(start_lba).map_err(|_| {
+                        Error::Operation("LBA de inicio de partición fuera de rango".into())
+                    })?;
+                    let sector_count = u32::try_from(sector_count).map_err(|_| {
+                        Error::Operation("tamaño de partición fuera de rango".into())
+                    })?;
+                    let mut updated =
+                        MbrEntry::new_lba(entry.partition_type, start_lba, sector_count);
+                    updated.boot_indicator = entry.boot_indicator;
+                    target.raw.entries[index] = Some(updated);
+                }
+            }
+            TableModel::Mbr(target)
+        }
+    };
+
+    let segments = partitions
+        .iter()
+        .map(|partition| DiskCloneSegment {
+            source_offset: partition.source_offset,
+            dest_offset: partition.target_offset,
+            source_size: partition.source_size,
+            dest_size: partition.target_size,
+            copy_size: partition.source_size.min(partition.target_size),
+        })
+        .collect();
+    let layout = partitions
+        .into_iter()
+        .map(|partition| CloneDiskPartitionLayout {
+            partition_number: partition.number,
+            name: partition.name,
+            type_id: partition.type_id,
+            type_name: partition.type_name,
+            resizable: partition.resizable,
+            source_offset_bytes: partition.source_offset,
+            source_size_bytes: partition.source_size,
+            target_offset_bytes: partition.target_offset,
+            target_size_bytes: partition.target_size,
+            delta_bytes: i64::try_from(
+                partition.target_size as i128 - partition.source_size as i128,
+            )
+            .unwrap_or(if partition.target_size >= partition.source_size {
+                i64::MAX
+            } else {
+                i64::MIN
+            }),
+        })
+        .collect();
+    Ok(DiskCloneLayout {
+        table,
+        segments,
+        layout,
+        resize_bytes,
+    })
+}
+
+struct DiskCloneBlueprint {
+    source_size_bytes: u64,
+    dest_size_bytes: u64,
+    sector_size: u32,
+    table_blob: Vec<u8>,
+    segments: Vec<DiskCloneSegment>,
+    boot_partitions: bool,
+    layout: Vec<CloneDiskPartitionLayout>,
+    resize_bytes: i64,
+}
+
+fn plan_disk_clone_blueprint(
+    source: &mut dyn BlockDevice,
+    dest: &mut dyn BlockDevice,
+    new_ids: bool,
+    resize: &CloneDiskResizeOptions,
+) -> Result<DiskCloneBlueprint> {
+    let source_ss = source.sector_size();
+    let dest_ss = dest.sector_size();
+    if source_ss != dest_ss {
+        return Err(Error::Operation(format!(
+            "los discos origen y destino tienen tamaños de sector distintos ({source_ss} y {dest_ss}); el clonado requiere el mismo tamaño"
+        )));
+    }
+    let sector_size = source_ss;
+    let ss = sector_size as u64;
+    let source_table = TableModel::read_from(source)?;
+    let dest_size_bytes = dest.size_bytes();
+    let dest_total_sectors = dest_size_bytes / ss;
+    let source_size_bytes = source.size_bytes();
+    let layout = plan_disk_clone_layout(
+        &source_table,
+        source_size_bytes,
+        dest_size_bytes,
+        sector_size,
+        new_ids,
+        resize,
+    )?;
+    layout.table.validate(dest_total_sectors, sector_size)?;
+    let table_blob = encode_table_blob(&layout.table);
     let boot_partitions = source_has_boot_partitions(&source_table);
     Ok(DiskCloneBlueprint {
         source_size_bytes,
         dest_size_bytes,
         sector_size,
         table_blob,
-        segments,
+        segments: layout.segments,
         boot_partitions,
+        layout: layout.layout,
+        resize_bytes: layout.resize_bytes,
     })
 }
 
@@ -1849,9 +2344,9 @@ fn copy_disk_segment(
         finalize: CloneFinalize::Plain,
     });
     let mut plan = CopyPlan::new(
-        segment.offset,
-        segment.offset,
-        segment.size,
+        segment.source_offset,
+        segment.dest_offset,
+        segment.copy_size,
         sector_size,
         chunk_size,
         context,
@@ -1894,17 +2389,22 @@ fn clone_disk_on_devices(
     source_location: &CloneLocation,
     new_ids: bool,
     force_new_ids: bool,
+    resize: &CloneDiskResizeOptions,
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<CloneDiskReport> {
-    let blueprint = plan_disk_clone_blueprint(source, dest, new_ids)?;
+    let blueprint = plan_disk_clone_blueprint(source, dest, new_ids, resize)?;
     if new_ids && !force_new_ids && blueprint.boot_partitions {
         return Err(Error::Operation(
             "el disco origen contiene una partición de arranque (ESP o activa); usa --preserve-ids para conservar los identificadores o --force-new-ids para regenerarlos asumiendo que habrá que reparar el BCD"
                 .into(),
         ));
     }
-    let total_bytes: u64 = blueprint.segments.iter().map(|segment| segment.size).sum();
+    let total_bytes: u64 = blueprint
+        .segments
+        .iter()
+        .map(|segment| segment.copy_size)
+        .sum();
     let plan_path = disk_clone_plan_path(journal_path);
     if plan_path.exists() {
         return Err(Error::Operation(
@@ -1941,7 +2441,7 @@ fn clone_disk_on_devices(
                 cancel,
                 &mut hasher,
             )?;
-            base += segment.size;
+            base += segment.copy_size;
             manifest.next_partition = (index + 1) as u32;
             manifest.save_atomic(&plan_path)?;
         }
@@ -1989,15 +2489,39 @@ fn locations_equal(a: &CloneLocation, b: &CloneLocation) -> bool {
 /// Clones the partition table and all partition contents from one disk/image
 /// to another, verifying every copied partition with SHA-256.
 ///
-/// The destination may be larger or smaller than the source as long as every
-/// partition fits. With `new_ids`, GPT disk/partition GUIDs and the MBR disk
-/// signature are regenerated; otherwise identifiers are preserved so existing
-/// boot references (BCD) keep pointing at the same disk/partitions.
+/// The destination may be larger or smaller than the source. Eligible data
+/// partitions (excluding EFI, recovery, bootloader and similar system
+/// partitions) are resized to adapt to the destination capacity using
+/// proportional weights. With `new_ids`, GPT disk/partition GUIDs and the MBR
+/// disk signature are regenerated; otherwise identifiers are preserved so
+/// existing boot references (BCD) keep pointing at the same disk/partitions.
 pub fn clone_disk_between_locations(
     source_location: &CloneLocation,
     dest_location: &CloneLocation,
     new_ids: bool,
     force_new_ids: bool,
+    progress: &mut dyn FnMut(u64, u64),
+    cancel: &dyn Fn() -> bool,
+) -> Result<CloneDiskReport> {
+    clone_disk_between_locations_with_options(
+        source_location,
+        dest_location,
+        new_ids,
+        force_new_ids,
+        &CloneDiskResizeOptions::default(),
+        progress,
+        cancel,
+    )
+}
+
+/// Like [`clone_disk_between_locations`] with explicit partition resize
+/// options and per-partition weights.
+pub fn clone_disk_between_locations_with_options(
+    source_location: &CloneLocation,
+    dest_location: &CloneLocation,
+    new_ids: bool,
+    force_new_ids: bool,
+    resize: &CloneDiskResizeOptions,
     progress: &mut dyn FnMut(u64, u64),
     cancel: &dyn Fn() -> bool,
 ) -> Result<CloneDiskReport> {
@@ -2021,6 +2545,7 @@ pub fn clone_disk_between_locations(
                 source_location,
                 new_ids,
                 force_new_ids,
+                resize,
                 progress,
                 cancel,
             )
@@ -2039,6 +2564,7 @@ pub fn clone_disk_between_locations(
                 source_location,
                 new_ids,
                 force_new_ids,
+                resize,
                 progress,
                 cancel,
             )?;
@@ -2055,6 +2581,21 @@ pub fn preview_clone_disk(
     dest_location: &CloneLocation,
     new_ids: bool,
 ) -> Result<CloneDiskPreview> {
+    preview_clone_disk_with_options(
+        source_location,
+        dest_location,
+        new_ids,
+        &CloneDiskResizeOptions::default(),
+    )
+}
+
+/// Like [`preview_clone_disk`] with explicit partition resize options.
+pub fn preview_clone_disk_with_options(
+    source_location: &CloneLocation,
+    dest_location: &CloneLocation,
+    new_ids: bool,
+    resize: &CloneDiskResizeOptions,
+) -> Result<CloneDiskPreview> {
     if locations_equal(source_location, dest_location) {
         return Err(Error::Operation(
             "el disco origen y el destino son el mismo dispositivo".into(),
@@ -2062,14 +2603,20 @@ pub fn preview_clone_disk(
     }
     let mut source = open_source_location(source_location)?;
     let mut dest = open_source_location(dest_location)?;
-    let blueprint = plan_disk_clone_blueprint(&mut *source, &mut *dest, new_ids)?;
+    let blueprint = plan_disk_clone_blueprint(&mut *source, &mut *dest, new_ids, resize)?;
     Ok(CloneDiskPreview {
         partitions: blueprint.segments.len(),
-        bytes_copied: blueprint.segments.iter().map(|segment| segment.size).sum(),
+        bytes_copied: blueprint
+            .segments
+            .iter()
+            .map(|segment| segment.copy_size)
+            .sum(),
         source_size_bytes: blueprint.source_size_bytes,
         dest_size_bytes: blueprint.dest_size_bytes,
         new_ids,
         boot_partitions: blueprint.boot_partitions,
+        resize_bytes: blueprint.resize_bytes,
+        layout: blueprint.layout,
     })
 }
 
@@ -2563,8 +3110,10 @@ mod tests {
         assert_eq!(dest_parts.len(), 2);
         assert_eq!(dest_parts[0].name.as_deref(), Some("Uno"));
         assert_eq!(dest_parts[1].name.as_deref(), Some("Dos"));
-        assert_eq!(dest_parts[0].size_bytes, 2 * 1024 * 1024);
-        assert_eq!(dest_parts[1].size_bytes, 4 * 1024 * 1024);
+        assert_eq!(dest_parts[0].offset_bytes, 1024 * 1024);
+        assert_eq!(dest_parts[0].size_bytes, 10 * 1024 * 1024);
+        assert_eq!(dest_parts[1].offset_bytes, 11 * 1024 * 1024);
+        assert_eq!(dest_parts[1].size_bytes, 20 * 1024 * 1024);
         for (source_slot, dest_slot) in source_gpt
             .entries
             .iter()
@@ -2573,7 +3122,6 @@ mod tests {
         {
             assert_ne!(source_slot.unique_guid, dest_slot.unique_guid);
             assert_eq!(source_slot.type_guid, dest_slot.type_guid);
-            assert_eq!(source_slot.first_lba, dest_slot.first_lba);
         }
         let mut copied_one = vec![0u8; data_one.len()];
         dest.read_at(dest_parts[0].offset_bytes, &mut copied_one)
@@ -2583,6 +3131,222 @@ mod tests {
         dest.read_at(dest_parts[1].offset_bytes, &mut copied_two)
             .unwrap();
         assert_eq!(copied_two, data_two);
+
+        let _ = std::fs::remove_file(image_journal_path(&source_path));
+        let _ = std::fs::remove_file(image_journal_path(&dest_path));
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&dest_path);
+    }
+
+    fn create_gpt_partitions_with_types(
+        path: &Path,
+        size_bytes: u64,
+        specs: &[(u64, Option<&str>, &str)],
+    ) -> Vec<u64> {
+        format_gpt_image(path, size_bytes);
+        let journal = image_journal_path(path);
+        let mut device = ImageDevice::open(path, 512).unwrap();
+        let mut engine = DiskEngine::open(&mut device, Some(journal)).unwrap();
+        for (size, type_guid, name) in specs {
+            let mut options = CreatePartitionOptions::new(*size);
+            options.name = Some((*name).to_string());
+            if let Some(guid) = type_guid {
+                options.gpt_type_guid =
+                    Some(crate::partition::gpt::parse_guid(guid).unwrap());
+            }
+            engine.create_partition(&options).unwrap();
+        }
+        engine.commit().unwrap();
+        TableModel::read_from(&mut device)
+            .unwrap()
+            .partitions(512)
+            .iter()
+            .map(|partition| partition.offset_bytes)
+            .collect()
+    }
+
+    #[test]
+    fn clone_disk_resizes_data_partitions_with_custom_shares() {
+        let mib = 1024 * 1024u64;
+        let esp = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+        let recovery = "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC";
+        let source_path = temp_path("diskcln-resize-src");
+        let dest_path = temp_path("diskcln-resize-dst");
+        let offsets = create_gpt_partitions_with_types(
+            &source_path,
+            32 * mib,
+            &[
+                (mib, Some(esp), "EFI"),
+                (4 * mib, None, "C"),
+                (6 * mib, None, "D"),
+                (mib, Some(recovery), "Recovery"),
+            ],
+        );
+        let c_data: Vec<u8> = (0..(4 * mib as usize))
+            .map(|index| ((index * 11 + 3) % 251) as u8)
+            .collect();
+        let d_data: Vec<u8> = (0..(6 * mib as usize))
+            .map(|index| ((index * 23 + 7) % 251) as u8)
+            .collect();
+        {
+            let mut source = ImageDevice::open(&source_path, 512).unwrap();
+            source.write_at(offsets[1], &c_data).unwrap();
+            source.write_at(offsets[2], &d_data).unwrap();
+            source.flush().unwrap();
+        }
+        format_gpt_image(&dest_path, 64 * mib);
+        let options = CloneDiskResizeOptions {
+            resize_partitions: true,
+            shares: vec![
+                CloneDiskPartitionShare {
+                    partition_number: 2,
+                    weight: 1,
+                },
+                CloneDiskPartitionShare {
+                    partition_number: 3,
+                    weight: 3,
+                },
+            ],
+        };
+        let preview = preview_clone_disk_with_options(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            false,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(preview.resize_bytes, 50 * mib as i64);
+        let resizable: Vec<u32> = preview
+            .layout
+            .iter()
+            .filter(|partition| partition.resizable)
+            .map(|partition| partition.partition_number)
+            .collect();
+        assert_eq!(resizable, vec![2, 3]);
+
+        clone_disk_between_locations_with_options(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            false,
+            false,
+            &options,
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        let mut dest = ImageDevice::open(&dest_path, 512).unwrap();
+        let table = TableModel::read_from(&mut dest).unwrap();
+        let parts = table.partitions(512);
+        assert_eq!(parts.len(), 4);
+        assert_eq!(parts[0].offset_bytes, mib);
+        assert_eq!(parts[0].size_bytes, mib);
+        assert_eq!(parts[1].offset_bytes, 2 * mib);
+        assert_eq!(parts[1].size_bytes, 16 * mib);
+        assert_eq!(parts[2].offset_bytes, 18 * mib);
+        assert_eq!(parts[2].size_bytes, 44 * mib);
+        assert_eq!(parts[3].offset_bytes, 62 * mib);
+        assert_eq!(parts[3].size_bytes, mib);
+        let mut copied_c = vec![0u8; c_data.len()];
+        dest.read_at(parts[1].offset_bytes, &mut copied_c).unwrap();
+        assert_eq!(copied_c, c_data);
+        let mut copied_d = vec![0u8; d_data.len()];
+        dest.read_at(parts[2].offset_bytes, &mut copied_d).unwrap();
+        assert_eq!(copied_d, d_data);
+
+        let _ = std::fs::remove_file(image_journal_path(&source_path));
+        let _ = std::fs::remove_file(image_journal_path(&dest_path));
+        let _ = std::fs::remove_file(&source_path);
+        let _ = std::fs::remove_file(&dest_path);
+    }
+
+    #[test]
+    fn clone_disk_shrinks_data_partitions_for_smaller_destination() {
+        let mib = 1024 * 1024u64;
+        let esp = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B";
+        let source_path = temp_path("diskcln-shrink-src");
+        let dest_path = temp_path("diskcln-shrink-dst");
+        let offsets = create_gpt_partitions_with_types(
+            &source_path,
+            16 * mib,
+            &[
+                (mib, Some(esp), "EFI"),
+                (8 * mib, None, "C"),
+                (2 * mib, None, "D"),
+            ],
+        );
+        let c_data: Vec<u8> = (0..(8 * mib as usize))
+            .map(|index| ((index * 13 + 5) % 251) as u8)
+            .collect();
+        let d_data: Vec<u8> = (0..(2 * mib as usize))
+            .map(|index| ((index * 17 + 1) % 251) as u8)
+            .collect();
+        {
+            let mut source = ImageDevice::open(&source_path, 512).unwrap();
+            source.write_at(offsets[1], &c_data).unwrap();
+            source.write_at(offsets[2], &d_data).unwrap();
+            source.flush().unwrap();
+        }
+        format_gpt_image(&dest_path, 8 * mib);
+        let options = CloneDiskResizeOptions {
+            resize_partitions: true,
+            shares: vec![
+                CloneDiskPartitionShare {
+                    partition_number: 2,
+                    weight: 1,
+                },
+                CloneDiskPartitionShare {
+                    partition_number: 3,
+                    weight: 1,
+                },
+            ],
+        };
+        let disabled = CloneDiskResizeOptions {
+            resize_partitions: false,
+            shares: Vec::new(),
+        };
+        assert!(
+            preview_clone_disk_with_options(
+                &CloneLocation::Image(source_path.clone()),
+                &CloneLocation::Image(dest_path.clone()),
+                false,
+                &disabled,
+            )
+            .is_err()
+        );
+        let preview = preview_clone_disk_with_options(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            false,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(preview.resize_bytes, -5 * mib as i64);
+        clone_disk_between_locations_with_options(
+            &CloneLocation::Image(source_path.clone()),
+            &CloneLocation::Image(dest_path.clone()),
+            false,
+            false,
+            &options,
+            &mut |_, _| {},
+            &|| false,
+        )
+        .unwrap();
+        let mut dest = ImageDevice::open(&dest_path, 512).unwrap();
+        let table = TableModel::read_from(&mut dest).unwrap();
+        let parts = table.partitions(512);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].offset_bytes, mib);
+        assert_eq!(parts[0].size_bytes, mib);
+        assert_eq!(parts[1].offset_bytes, 2 * mib);
+        assert_eq!(parts[1].size_bytes, 4 * mib);
+        assert_eq!(parts[2].offset_bytes, 6 * mib);
+        assert_eq!(parts[2].size_bytes, mib);
+        let mut copied_c = vec![0u8; (4 * mib) as usize];
+        dest.read_at(parts[1].offset_bytes, &mut copied_c).unwrap();
+        assert_eq!(copied_c, c_data[..(4 * mib) as usize]);
+        let mut copied_d = vec![0u8; mib as usize];
+        dest.read_at(parts[2].offset_bytes, &mut copied_d).unwrap();
+        assert_eq!(copied_d, d_data[..mib as usize]);
 
         let _ = std::fs::remove_file(image_journal_path(&source_path));
         let _ = std::fs::remove_file(image_journal_path(&dest_path));
@@ -2740,7 +3504,9 @@ mod tests {
         let source_location = CloneLocation::Image(source_path.clone());
         let dest_journal = image_journal_path(&dest_path);
         let mut source = ImageDevice::open(&source_path, 512).unwrap();
-        let blueprint = plan_disk_clone_blueprint(&mut source, &mut dest, false).unwrap();
+        let blueprint =
+            plan_disk_clone_blueprint(&mut source, &mut dest, false, &CloneDiskResizeOptions::default())
+                .unwrap();
         let manifest_path = disk_clone_plan_path(&dest_journal);
         let manifest = DiskClonePlan {
             source: source_location.clone(),
@@ -2756,9 +3522,9 @@ mod tests {
         let segment = blueprint.segments[0].clone();
         let chunk_size = 512 * 1024u64;
         let mut copy_plan = CopyPlan::new(
-            segment.offset,
-            segment.offset,
-            segment.size,
+            segment.source_offset,
+            segment.dest_offset,
+            segment.copy_size,
             blueprint.sector_size,
             chunk_size,
             encode_context(&CloneContext {
@@ -2769,8 +3535,8 @@ mod tests {
         .unwrap();
         let copy_path = copy_plan_path(&dest_journal);
         let mut first = vec![0u8; chunk_size as usize];
-        source.read_at(segment.offset, &mut first).unwrap();
-        dest.write_at(segment.offset, &first).unwrap();
+        source.read_at(segment.source_offset, &mut first).unwrap();
+        dest.write_at(segment.dest_offset, &first).unwrap();
         dest.flush().unwrap();
         copy_plan.next_chunk = 1;
         copy_plan.save_atomic(&copy_path).unwrap();
@@ -2809,7 +3575,9 @@ mod tests {
         let dest_journal = image_journal_path(&dest_path);
         let mut source = ImageDevice::open(&source_path, 512).unwrap();
         let mut dest = ImageDevice::open(&dest_path, 512).unwrap();
-        let blueprint = plan_disk_clone_blueprint(&mut source, &mut dest, false).unwrap();
+        let blueprint =
+            plan_disk_clone_blueprint(&mut source, &mut dest, false, &CloneDiskResizeOptions::default())
+                .unwrap();
         let manifest_path = disk_clone_plan_path(&dest_journal);
         let manifest = DiskClonePlan {
             source: source_location.clone(),

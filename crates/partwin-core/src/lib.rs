@@ -32,9 +32,11 @@ pub use bitlocker::{
 };
 pub use block::{BlockDevice, ImageDevice};
 pub use clone::{
-    CloneDiskPreview, CloneDiskReport, CloneLocation, ClonePartitionReport, ClonePartitionTarget,
-    ClonePreview, clone_disk_between_locations, clone_partition_between_locations,
-    preview_clone_disk, preview_clone_partition, recover_clone_plan, recover_disk_clone_plan,
+    CloneDiskPartitionLayout, CloneDiskPartitionShare, CloneDiskPreview, CloneDiskReport,
+    CloneDiskResizeOptions, CloneLocation, ClonePartitionReport, ClonePartitionTarget,
+    ClonePreview, clone_disk_between_locations, clone_disk_between_locations_with_options,
+    clone_partition_between_locations, preview_clone_disk, preview_clone_disk_with_options,
+    preview_clone_partition, recover_clone_plan, recover_disk_clone_plan,
 };
 pub use disk::{DiskInfo, enumerate_disks};
 pub use engine::{

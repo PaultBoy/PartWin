@@ -51,6 +51,30 @@ type CloneDiskResult = {
   sha256: string;
 };
 
+type CloneDiskPartitionLayout = {
+  partitionNumber: number;
+  name: string | null;
+  typeId: string;
+  typeName: string | null;
+  resizable: boolean;
+  sourceOffsetBytes: number;
+  sourceSizeBytes: number;
+  targetOffsetBytes: number;
+  targetSizeBytes: number;
+  deltaBytes: number;
+};
+
+type CloneDiskPreview = {
+  partitions: number;
+  bytesCopied: number;
+  sourceSizeBytes: number;
+  destSizeBytes: number;
+  newIds: boolean;
+  bootPartitions: boolean;
+  resizeBytes: number;
+  layout: CloneDiskPartitionLayout[];
+};
+
 type BackupResult = {
   info: BackupInfo;
   archiveBytes: number;
@@ -437,6 +461,10 @@ function App() {
   const [cloneName, setCloneName] = useState("");
   const [clonePreserveIds, setClonePreserveIds] = useState(false);
   const [cloneForceNewIds, setCloneForceNewIds] = useState(false);
+  const [cloneResizeEnabled, setCloneResizeEnabled] = useState(true);
+  const [cloneResizeShares, setCloneResizeShares] = useState<Record<number, number>>({});
+  const [cloneDiskPreview, setCloneDiskPreview] = useState<CloneDiskPreview | null>(null);
+  const [cloneDiskPreviewError, setCloneDiskPreviewError] = useState<string | null>(null);
   const [backupFile, setBackupFile] = useState("");
   const [backupCompress, setBackupCompress] = useState(true);
   const [restoreFile, setRestoreFile] = useState("");
@@ -609,6 +637,142 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!dialog || dialog.kind !== "clone-disk") {
+      setCloneDiskPreview(null);
+      setCloneDiskPreviewError(null);
+      return;
+    }
+    const dest = [...disks, ...images].find(
+      (target) => diskKey(target) === cloneDestKey,
+    );
+    if (!dest) {
+      setCloneDiskPreview(null);
+      setCloneDiskPreviewError(null);
+      return;
+    }
+    let cancelled = false;
+    const shares = Object.entries(cloneResizeShares).map(
+      ([partitionNumber, weight]) => ({
+        partitionNumber: Number(partitionNumber),
+        weight,
+      }),
+    );
+    const timer = window.setTimeout(() => {
+      void invoke<CloneDiskPreview>("preview_clone_disk", {
+        sourceDiskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
+        sourceImagePath: dialog.disk.imagePath,
+        destDiskIndex: dest.imagePath ? null : dest.index,
+        destImagePath: dest.imagePath,
+        newIds: !clonePreserveIds,
+        resizePartitions: cloneResizeEnabled,
+        shares,
+      })
+        .then((preview) => {
+          if (!cancelled) {
+            setCloneDiskPreview(preview);
+            setCloneDiskPreviewError(null);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setCloneDiskPreview(null);
+            setCloneDiskPreviewError(String(err));
+          }
+        });
+    }, 120);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    dialog,
+    cloneDestKey,
+    clonePreserveIds,
+    cloneResizeEnabled,
+    cloneResizeShares,
+    disks,
+    images,
+  ]);
+
+  useEffect(() => {
+    if (!dialog || dialog.kind !== "clone-disk" || !cloneDiskPreview) {
+      return;
+    }
+    const resizable = cloneDiskPreview.layout.filter(
+      (partition) => partition.resizable,
+    );
+    const expectedKeys = resizable
+      .map((partition) => partition.partitionNumber)
+      .sort((a, b) => a - b);
+    const currentKeys = Object.keys(cloneResizeShares)
+      .map(Number)
+      .sort((a, b) => a - b);
+    if (
+      expectedKeys.length === currentKeys.length &&
+      expectedKeys.every((number, index) => number === currentKeys[index])
+    ) {
+      return;
+    }
+    if (expectedKeys.length === 0) {
+      if (currentKeys.length > 0) {
+        setCloneResizeShares({});
+      }
+      return;
+    }
+    if (expectedKeys.length === 1) {
+      setCloneResizeShares({ [expectedKeys[0]]: 100 });
+      return;
+    }
+    const totalSize = resizable.reduce(
+      (sum, partition) => sum + partition.sourceSizeBytes,
+      0,
+    );
+    const next: Record<number, number> = {};
+    if (totalSize <= 0) {
+      const base = Math.floor(100 / resizable.length);
+      const remainder = 100 - base * resizable.length;
+      resizable.forEach((partition, index) => {
+        next[partition.partitionNumber] =
+          base + (index === resizable.length - 1 ? remainder : 0);
+      });
+    } else {
+      const raw = resizable.map((partition) => ({
+        number: partition.partitionNumber,
+        value: (partition.sourceSizeBytes / totalSize) * 100,
+      }));
+      const floors = raw.map((entry) => Math.floor(entry.value));
+      const remainder = 100 - floors.reduce((sum, value) => sum + value, 0);
+      const order = raw
+        .map((entry, index) => ({
+          index,
+          fraction: entry.value - Math.floor(entry.value),
+        }))
+        .sort((a, b) => b.fraction - a.fraction);
+      for (let index = 0; index < remainder; index += 1) {
+        floors[order[index % order.length].index] += 1;
+      }
+      for (let index = 0; index < floors.length; index += 1) {
+        if (floors[index] === 0) {
+          let donor = 0;
+          for (let candidate = 1; candidate < floors.length; candidate += 1) {
+            if (floors[candidate] > floors[donor]) {
+              donor = candidate;
+            }
+          }
+          if (floors[donor] > 1) {
+            floors[donor] -= 1;
+            floors[index] = 1;
+          }
+        }
+      }
+      resizable.forEach((partition, index) => {
+        next[partition.partitionNumber] = floors[index];
+      });
+    }
+    setCloneResizeShares(next);
+  }, [dialog, cloneDiskPreview, cloneResizeShares]);
+
+  useEffect(() => {
     if (!dialog) {
       return;
     }
@@ -668,6 +832,12 @@ function App() {
       setClonePreserveIds(isBootDisk(next.disk));
       setCloneForceNewIds(false);
     }
+    if (next.kind === "clone-disk") {
+      setCloneResizeEnabled(true);
+      setCloneResizeShares({});
+      setCloneDiskPreview(null);
+      setCloneDiskPreviewError(null);
+    }
     if (next.kind === "backup") {
       setBackupFile("");
       setBackupCompress(true);
@@ -691,6 +861,51 @@ function App() {
       setDialog(null);
       setDialogError(null);
     }
+  };
+
+  const updateCloneResizeShare = (partitionNumber: number, value: number) => {
+    if (!dialog || dialog.kind !== "clone-disk" || !cloneDiskPreview) {
+      return;
+    }
+    const resizable = cloneDiskPreview.layout
+      .filter((partition) => partition.resizable)
+      .map((partition) => partition.partitionNumber);
+    if (resizable.length <= 1) {
+      setCloneResizeShares({ [partitionNumber]: 100 });
+      return;
+    }
+    const target = Math.min(100, Math.max(0, Math.round(value)));
+    const others = resizable.filter((number) => number !== partitionNumber);
+    const remaining = 100 - target;
+    const currentOthers = others.map((number) => cloneResizeShares[number] ?? 0);
+    const sumOthers = currentOthers.reduce((sum, weight) => sum + weight, 0);
+    let allocations: number[];
+    if (sumOthers <= 0) {
+      const base = Math.floor(remaining / others.length);
+      const remainder = remaining - base * others.length;
+      allocations = others.map((_, index) =>
+        base + (index === others.length - 1 ? remainder : 0),
+      );
+    } else {
+      const raw = currentOthers.map((weight) => (weight / sumOthers) * remaining);
+      const floors = raw.map((value) => Math.floor(value));
+      const remainder = remaining - floors.reduce((sum, weight) => sum + weight, 0);
+      const order = raw
+        .map((value, index) => ({
+          index,
+          fraction: value - Math.floor(value),
+        }))
+        .sort((a, b) => b.fraction - a.fraction);
+      for (let index = 0; index < remainder; index += 1) {
+        floors[order[index % order.length].index] += 1;
+      }
+      allocations = floors;
+    }
+    const next: Record<number, number> = { [partitionNumber]: target };
+    others.forEach((number, index) => {
+      next[number] = allocations[index];
+    });
+    setCloneResizeShares(next);
   };
 
   const enqueueOperation = (
@@ -934,6 +1149,10 @@ function App() {
           setDialogError(t("error.pickCloneDest"));
           return;
         }
+        if (cloneResizeEnabled && cloneDiskPreviewError) {
+          setDialogError(cloneDiskPreviewError);
+          return;
+        }
         command = "clone_disk";
         args = {
           sourceDiskIndex: dialog.disk.imagePath ? null : dialog.disk.index,
@@ -942,6 +1161,11 @@ function App() {
           destImagePath: dest.imagePath,
           newIds: !clonePreserveIds,
           forceNewIds: cloneForceNewIds,
+          resizePartitions: cloneResizeEnabled,
+          shares: Object.entries(cloneResizeShares).map(([partitionNumber, weight]) => ({
+            partitionNumber: Number(partitionNumber),
+            weight,
+          })),
         };
         break;
       }
@@ -1194,6 +1418,12 @@ function App() {
           resizeDialogBounds.maxBytes,
         )
       : 0;
+  const cloneResizableLayout =
+    cloneDiskPreview?.layout.filter((partition) => partition.resizable) ?? [];
+  const cloneShareTotal = cloneResizableLayout.reduce(
+    (sum, partition) => sum + (cloneResizeShares[partition.partitionNumber] ?? 0),
+    0,
+  );
 
   return (
     <main className="app">
@@ -1842,6 +2072,131 @@ function App() {
                         ))}
                     </select>
                   </div>
+                  {cloneDiskPreviewError && (
+                    <div className="error" role="alert">
+                      {cloneDiskPreviewError}
+                    </div>
+                  )}
+                  {cloneDiskPreview &&
+                    cloneDiskPreview.sourceSizeBytes !== cloneDiskPreview.destSizeBytes &&
+                    cloneDiskPreview.layout.length > 0 && (
+                      <div className="clone-resize-panel">
+                        <label className="checkbox-field">
+                          <input
+                            type="checkbox"
+                            checked={cloneResizeEnabled}
+                            onChange={(event) =>
+                              setCloneResizeEnabled(event.currentTarget.checked)
+                            }
+                            disabled={busy}
+                          />
+                          {t("cloneDisk.resizePartitions")}
+                        </label>
+                        {cloneResizeEnabled && (
+                          <>
+                            <p className="hint">
+                              {cloneDiskPreview.resizeBytes > 0
+                                ? t("cloneDisk.resizeExpand", {
+                                    amount: formatSize(cloneDiskPreview.resizeBytes),
+                                  })
+                                : cloneDiskPreview.resizeBytes < 0
+                                  ? t("cloneDisk.resizeShrink", {
+                                      amount: formatSize(Math.abs(cloneDiskPreview.resizeBytes)),
+                                    })
+                                  : t("cloneDisk.resizeNone")}
+                            </p>
+                            {cloneResizableLayout.length === 0 ? (
+                              <p className="hint">{t("cloneDisk.noResizable")}</p>
+                            ) : (
+                              <div className="clone-resize-list">
+                                {cloneResizableLayout.map((partition) => {
+                                  const weight =
+                                    cloneResizeShares[partition.partitionNumber] ?? 0;
+                                  const percent =
+                                    cloneShareTotal > 0
+                                      ? Math.round((weight / cloneShareTotal) * 1000) / 10
+                                      : 0;
+                                  const label =
+                                    partition.name ??
+                                    partition.typeName ??
+                                    t("partition.title", {
+                                      number: partition.partitionNumber,
+                                    });
+                                  return (
+                                    <div
+                                      className="clone-resize-row"
+                                      key={partition.partitionNumber}
+                                    >
+                                      <div className="clone-resize-info">
+                                        <strong>
+                                          #{partition.partitionNumber} · {label}
+                                        </strong>
+                                        <span className="meta">
+                                          {t("cloneDisk.currentSize", {
+                                            size: formatSize(partition.sourceSizeBytes),
+                                          })}
+                                        </span>
+                                      </div>
+                                      <div className="clone-resize-share">
+                                        <label
+                                          htmlFor={`clone-share-${partition.partitionNumber}`}
+                                        >
+                                          {t("cloneDisk.sharePercent")}
+                                        </label>
+                                        <input
+                                          id={`clone-share-${partition.partitionNumber}`}
+                                          type="number"
+                                          min={0}
+                                          max={100}
+                                          step={1}
+                                          value={weight}
+                                          onChange={(event) =>
+                                            updateCloneResizeShare(
+                                              partition.partitionNumber,
+                                              Number(event.currentTarget.value),
+                                            )
+                                          }
+                                          disabled={
+                                            busy || cloneResizableLayout.length <= 1
+                                          }
+                                        />
+                                        <span>%</span>
+                                      </div>
+                                      <div className="clone-resize-target">
+                                        <span>
+                                          {t("cloneDisk.targetSize", {
+                                            size: formatSize(partition.targetSizeBytes),
+                                          })}
+                                        </span>
+                                        {partition.deltaBytes !== 0 && (
+                                          <span
+                                            className={
+                                              partition.deltaBytes > 0
+                                                ? "delta-positive"
+                                                : "delta-negative"
+                                            }
+                                          >
+                                            {" "}
+                                            ({formatSigned(partition.deltaBytes)})
+                                          </span>
+                                        )}
+                                        {cloneResizableLayout.length > 1 && (
+                                          <span className="meta">
+                                            {" "}
+                                            · {percent.toLocaleString(locale)} %
+                                          </span>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                                <p className="hint">{t("cloneDisk.resizeHint")}</p>
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
                   {isBootDisk(dialog.disk) && !clonePreserveIds && (
                     <div className="warning-box">{t("cloneDisk.bootWarning")}</div>
                   )}

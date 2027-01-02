@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 use crate::backup::{backup_between_locations, restore_backup_between_locations};
 use crate::block::BlockDevice;
 use crate::clone::{
-    CloneLocation, ClonePartitionTarget, clone_disk_between_locations,
-    clone_partition_between_locations,
+    CloneDiskPartitionShare, CloneDiskResizeOptions, CloneLocation, ClonePartitionTarget,
+    clone_disk_between_locations_with_options, clone_partition_between_locations,
 };
 use crate::disk::enumerate_disks;
 use crate::engine::{CreatePartitionOptions, PartitionMetadataUpdate};
@@ -137,6 +137,10 @@ pub fn resolve_disk_ref(reference: &OfflineDiskRef) -> Result<u32> {
     }
 }
 
+fn default_resize_partitions() -> bool {
+    true
+}
+
 /// One operation scheduled for the offline agent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
@@ -204,6 +208,10 @@ pub enum OfflineOperation {
         dest_disk: OfflineDiskRef,
         new_ids: bool,
         force_new_ids: bool,
+        #[serde(default = "default_resize_partitions")]
+        resize_partitions: bool,
+        #[serde(default)]
+        shares: Vec<CloneDiskPartitionShare>,
     },
     Backup {
         source_disk: OfflineDiskRef,
@@ -539,14 +547,21 @@ fn execute_operation(
             dest_disk,
             new_ids,
             force_new_ids,
+            resize_partitions,
+            shares,
         } => {
             let source_index = resolve_disk_ref(source_disk)?;
             let dest_index = resolve_disk_ref(dest_disk)?;
-            let report = clone_disk_between_locations(
+            let options = CloneDiskResizeOptions {
+                resize_partitions: *resize_partitions,
+                shares: shares.clone(),
+            };
+            let report = clone_disk_between_locations_with_options(
                 &CloneLocation::Physical(source_index),
                 &CloneLocation::Physical(dest_index),
                 *new_ids,
                 *force_new_ids,
+                &options,
                 progress,
                 cancel,
             )?;

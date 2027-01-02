@@ -534,6 +534,110 @@ pub fn is_boot_disk(disk: &DiskView) -> bool {
     disk.partitions.iter().any(|part| part.is_boot())
 }
 
+fn is_special_gpt_type(type_id: &str) -> bool {
+    matches!(
+        type_id.to_ascii_uppercase().as_str(),
+        "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
+            | "E3C9E316-0B5C-4DB8-817D-F92DF00215AE"
+            | "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC"
+            | "5808C8AA-7E8F-42E0-85D2-E1E90434CFB3"
+            | "AF9B60A0-1431-4F62-BC68-3311714A69AD"
+            | "21686148-6449-6E6F-744E-656564454649"
+    )
+}
+
+fn clone_partition_resizable(disk: &DiskView, partition: &PartitionView) -> bool {
+    if partition.is_extended || partition.is_logical || partition.size_bytes == 0 {
+        return false;
+    }
+    match disk.scheme {
+        Scheme::Gpt => !is_special_gpt_type(&partition.type_id),
+        Scheme::Mbr => {
+            if matches!(
+                partition.type_id.to_ascii_uppercase().as_str(),
+                "0X05" | "0X0F" | "0X85" | "0XEF" | "0X27"
+            ) {
+                return false;
+            }
+            !(partition.active == Some(true) && partition.size_bytes < 1024 * 1024 * 1024)
+        }
+        Scheme::Unknown => false,
+    }
+}
+
+/// Partitions eligible for clone resize (data partitions, excluding EFI,
+/// recovery, bootloader and other system partitions).
+pub fn clone_resizable_partitions(disk: &DiskView) -> Vec<PartitionView> {
+    if disk.scheme == Scheme::Mbr
+        && disk
+            .partitions
+            .iter()
+            .any(|partition| partition.is_extended || partition.is_logical)
+    {
+        return Vec::new();
+    }
+    let mut partitions: Vec<PartitionView> = disk
+        .partitions
+        .iter()
+        .filter(|partition| clone_partition_resizable(disk, partition))
+        .cloned()
+        .collect();
+    partitions.sort_by_key(|partition| partition.offset_bytes);
+    partitions
+}
+
+/// Default percentage weights proportional to source partition sizes.
+pub fn default_clone_share_weights(partitions: &[PartitionView]) -> Vec<u64> {
+    if partitions.is_empty() {
+        return Vec::new();
+    }
+    if partitions.len() == 1 {
+        return vec![100];
+    }
+    let total_size: u128 = partitions
+        .iter()
+        .map(|partition| partition.size_bytes as u128)
+        .sum();
+    if total_size == 0 {
+        let base = 100 / partitions.len() as u64;
+        let remainder = 100 - base * partitions.len() as u64;
+        return partitions
+            .iter()
+            .enumerate()
+            .map(|(index, _)| base + u64::from(index + 1 == partitions.len()) * remainder)
+            .collect();
+    }
+    let raw: Vec<f64> = partitions
+        .iter()
+        .map(|partition| (partition.size_bytes as f64 / total_size as f64) * 100.0)
+        .collect();
+    let mut weights: Vec<u64> = raw.iter().map(|value| value.floor() as u64).collect();
+    let assigned: u64 = weights.iter().sum();
+    let mut order: Vec<usize> = (0..raw.len()).collect();
+    order.sort_by(|&a, &b| {
+        (raw[b] - raw[b].floor())
+            .partial_cmp(&(raw[a] - raw[a].floor()))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let mut remainder = 100 - assigned;
+    let mut index = 0usize;
+    while remainder > 0 && !order.is_empty() {
+        weights[order[index % order.len()]] += 1;
+        remainder -= 1;
+        index += 1;
+    }
+    for i in 0..weights.len() {
+        if weights[i] == 0
+            && let Some(donor) = (0..weights.len()).max_by_key(|&candidate| weights[candidate])
+            && weights[donor] > 1
+        {
+            weights[donor] -= 1;
+            weights[i] = 1;
+        }
+    }
+    weights
+}
+
 pub fn gpt_types(lang: Lang) -> Vec<(String, String)> {
     let data_label = match lang {
         Lang::Es => "Datos básicos (Microsoft)",
@@ -654,6 +758,49 @@ mod tests {
         let (min_delta, max_delta) = move_bounds(&disk, &parts[1], 200 * mib, &parts);
         assert_eq!(min_delta, -(100 * mib as i64));
         assert_eq!(max_delta, (799 * mib - 100 * mib) as i64);
+    }
+
+    #[test]
+    fn clone_resizable_partitions_exclude_system_roles_and_compute_weights() {
+        let mib = MIB;
+        let disk = DiskView {
+            index: 0,
+            path: "test".to_string(),
+            size_bytes: 1000 * mib,
+            usable_start_bytes: mib,
+            usable_end_bytes: 999 * mib,
+            sector_size: 512,
+            scheme: Scheme::Gpt,
+            disk_guid: None,
+            disk_signature: None,
+            partitions: vec![
+                PartitionView {
+                    type_id: "C12A7328-F81F-11D2-BA4B-00A0C93EC93B".to_string(),
+                    ..partition(1, mib, 100 * mib)
+                },
+                partition(2, 101 * mib, 300 * mib),
+                PartitionView {
+                    type_id: "DE94BBA4-06D1-4D40-A16A-BFD50179D6AC".to_string(),
+                    ..partition(3, 401 * mib, 50 * mib)
+                },
+                partition(4, 451 * mib, 100 * mib),
+            ],
+            reference: Some(OfflineDiskRef::Unknown {
+                index: 0,
+                size_bytes: 1000 * mib,
+            }),
+        };
+        let resizable = clone_resizable_partitions(&disk);
+        assert_eq!(
+            resizable
+                .iter()
+                .map(|partition| partition.number)
+                .collect::<Vec<_>>(),
+            vec![2, 4]
+        );
+        let weights = default_clone_share_weights(&resizable);
+        assert_eq!(weights.iter().sum::<u64>(), 100);
+        assert_eq!(weights, vec![75, 25]);
     }
 
     #[test]
